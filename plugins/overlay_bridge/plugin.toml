@@ -1,0 +1,17 @@
+[plugin]
+name = "overlay_bridge"
+version = "1.0.0"
+runtime = "uv_python"
+entry = "worker.py"
+python = ">=3.11"
+platforms = ["darwin-arm64", "darwin-x86_64", "linux-x86_64"]
+timeout_default_s = 600
+
+[capabilities]
+actions = ["probe", "compile", "ffmpeg_fx", "qc", "render_still", "render_windows", "export_preview"]
+
+[secrets]
+optional = []
+
+[mirrors]
+needs = ["pypi", "npm"]

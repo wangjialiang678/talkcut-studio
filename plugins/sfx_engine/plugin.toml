@@ -1,0 +1,5 @@
+[plugin]
+name = "sfx_engine"
+version = "1.0.0"
+entry = "worker.py"
+description = "自研 CC0 拟音音效包、Freesound CC0 补充检索、反吵闹编排与 BGM 侧链混音引擎"

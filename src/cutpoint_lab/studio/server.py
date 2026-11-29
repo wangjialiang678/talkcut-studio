@@ -1,0 +1,5583 @@
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import logging
+import mimetypes
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import Request, urlopen
+
+from ..asr_cache import CachingAsrRunner
+from ..asr_local import (
+    DEFAULT_MODELS as LOCAL_ASR_DEFAULT_MODELS,
+    LocalSubprocessAsrRunner,
+    resolve_local_engine,
+)
+from ..brand_profile import list_brands, load_brand_profile
+from ..broll import plan_broll
+from ..contracts import atomic_write_json, file_sha256
+from ..export.audio_master import (
+    AudioMasterConfig,
+    AudioMasterResult,
+    assemble_pcm_segments,
+    ensure_source_pcm48k,
+    master_audio_linear,
+)
+from ..export.handoff import build_handoff_v1, update_handoff_qc, write_handoff_v1
+from ..export.pacing import (
+    build_audio_speed_filter,
+    build_video_speed_filter,
+    project_output_timeline,
+    validate_speed,
+    validate_speed_with_mode,
+    write_retimed_srt,
+)
+from ..export.subtitles import write_srt
+from ..export.video import export_video_plan, ffprobe_duration_ms
+from ..features import AudioFrame, load_rms_frames
+from ..hw_encoder import pick_video_encoder
+from ..io import load_transcript, load_vad, read_json, write_json
+from ..paper_edit.gap_compact import GapCompactConfig, compact_plan_gaps
+from ..paper_edit.retake_align import (
+    align_retakes_with_script,
+    detect_scriptless_retakes,
+    parse_script_lines,
+    write_retake_report,
+)
+from ..paper_edit.state import (
+    apply_editor_rows,
+    build_editor_state,
+    build_plan_from_selection,
+)
+from ..planning import (
+    accept_quote,
+    analyze_content_map,
+    analyze_quote_candidates,
+    budget_report,
+    build_export_checklist,
+    fit_budget,
+    merge_topic_candidates,
+    update_brief,
+    update_candidate_status,
+    validate_content_map,
+)
+from ..planning.budget import EDL_ROLES
+from ..planning.pipeline import (
+    CutNameConflict,
+    INTENT_PRESETS,
+    PlanPipelineError,
+    generate_plans,
+    validate_plan_request,
+)
+from ..polish import PolishError, PolishOrchestrator
+from ..prep.probe import probe_media, resolve_media_tool
+from ..quality import (
+    CorrectionSet,
+    align_reference,
+    apply_corrections,
+    compose,
+    load_changeset,
+    load_report,
+    merge_report,
+    parse_reference,
+    preview_corrections,
+    review_quality,
+    save_changeset,
+    save_report,
+    scan_confidence,
+    undo_changeset,
+)
+from ..quality.export_qa import run_export_qa
+from ..quality.semantic_review import (
+    SemanticReviewPolicy,
+    apply_semantic_restores,
+    build_semantic_review_payload,
+    run_semantic_review,
+)
+from ..version import get_version_info
+from .ai_selector import HARD_CONSTRAINTS, AiSelector, save_suggestion
+from .asr_runner import DEFAULT_ASR_MODEL, Qwen3AsrRunner, ShellAsrRunner, Video2mdAsrRunner, default_asr_runner
+from .config import (
+    DEFAULT_API_VAULT_PATH,
+    EnvStore,
+    mask_api_key,
+    resolve_llm_api_key,
+    resolve_secret_key,
+    resolve_transcript_cache_dir,
+)
+from .diagnostics import (
+    build_diagnostics,
+    diagnostics_extra_json,
+    diagnostics_logs_text,
+    selected_diagnostics,
+)
+from .filler_detect import detect as detect_filler_cuts
+from .llm_client import DEFAULT_BASE_URL as DEFAULT_LLM_BASE_URL, LlmClient, LlmConfig
+from .pipeline import PipelineManager
+from .plans import apply_manual_nudges, build_ordered_plan, silence_gaps
+from .prompt_store import PromptStore
+from .span_match import join_tokens, sanitize_cut
+from .vocabulary import VocabularyClient, VocabularyError, VocabularyHttpError
+from .workspace import Project, Workspace
+
+logger = logging.getLogger("studio.server")
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+STATIC_DIR = Path(__file__).parent / "static"
+DEFAULT_PROMPTS_DIR = _REPO_ROOT / "prompts"
+
+_SEMANTIC_RISK_LABELS: dict[str, str] = {
+    "subject": "主语漂移",
+    "negation": "否定反转",
+    "condition": "前提遗漏",
+    "scope": "范围失真",
+    "contrast": "转折缺失",
+    "causation": "因果断层",
+    "attribution": "归属错位",
+    "reference": "指代悬空",
+}
+
+_DEFAULT_SEMANTIC_REVIEW_PROMPT = (
+    "你是口播剪辑的独立语义反审员。请对照原始字幕窗口 source 与剪后实际播出文本 playback、"
+    "删减空隙 gaps 和句内删词 token_cuts，仅排查 8 类真实语义失真风险："
+    "subject、negation、condition、scope、contrast、causation、attribution、reference。\n"
+    "铁律：1. 绝不改写任何原句文本，禁止返回 new_text/rewrite 等字段；"
+    "2. 仅允许最小捞回被删原句 ID（来自 restorable_ids）或撤销句内删词（来自 restorable_token_cuts）；"
+    "3. 严格返回 JSON 对象：{\"verdict\": \"pass|repair|manual\", \"issues\": ["
+    "{\"kind\": \"...\", \"evidence_segment_ids\": [...], \"original_meaning\": \"...\", "
+    "\"edited_meaning\": \"...\", \"restore_segment_ids\": [...], \"restore_token_cuts\": [...]}], "
+    "\"reason\": \"...\"}。"
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _normalize_speaker_id(raw: Any) -> str:
+    if raw is None or not str(raw).strip():
+        return "spk_0"
+    text = str(raw).strip()
+    return text if text.startswith("spk_") else f"spk_{text}"
+
+
+def _describe_asr_runner_meta(runner: Any, *, cache_status: str | None = None) -> dict[str, Any]:
+    inner = getattr(runner, "inner", runner)
+    is_local = isinstance(inner, LocalSubprocessAsrRunner)
+    mode = "local" if is_local else "cloud"
+    engine = (
+        str(getattr(inner, "resolved_engine", "local"))
+        if is_local
+        else ("video2md" if isinstance(inner, Video2mdAsrRunner) else "dashscope-qwen3-asr")
+    )
+    model = str(getattr(inner, "model", "") or ("fun-asr" if isinstance(inner, Video2mdAsrRunner) else DEFAULT_ASR_MODEL))
+    namespace = getattr(runner, "cache_namespace", None) or getattr(inner, "cache_namespace", None)
+    diarize = bool(getattr(inner, "diarize", getattr(inner, "diarization_enabled", True)))
+    meta: dict[str, Any] = {
+        "mode": mode,
+        "engine": engine,
+        "model": model,
+        "cache_namespace": str(namespace) if namespace else "default",
+        "diarize": diarize,
+    }
+    if cache_status is not None:
+        meta["cache"] = cache_status
+    return meta
+
+
+class _StudioAsrDispatcher:
+    """支持项目级双模 ASR 切换与命名空间缓存隔离的薄调度器（无需改动 pipeline.py）。"""
+
+    def __init__(
+        self,
+        *,
+        default_cached_runner: CachingAsrRunner,
+        explicit_runner: Any | None,
+        cache_dir: Path,
+        settings_resolver,
+    ) -> None:
+        self._default_cached = default_cached_runner
+        self._explicit_runner = explicit_runner
+        self._cache_dir = cache_dir
+        self._settings_resolver = settings_resolver
+        self._overrides: dict[str, tuple[CachingAsrRunner, dict[str, Any]]] = {}
+        self._last_meta: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def display_name(self) -> str:
+        return str(getattr(self._default_cached, "display_name", "DashScope ASR"))
+
+    def set_project_override(
+        self,
+        project_id: str,
+        cached_runner: CachingAsrRunner,
+        meta: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            self._overrides[project_id] = (cached_runner, dict(meta))
+            self._last_meta[project_id] = dict(meta)
+
+    def last_meta(self, project_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            meta = self._last_meta.get(project_id)
+            return dict(meta) if meta is not None else None
+
+    def _active_runner_for(self, project_id: str) -> tuple[CachingAsrRunner, dict[str, Any]]:
+        with self._lock:
+            override = self._overrides.get(project_id)
+        if override is not None:
+            return override
+        if self._explicit_runner is None:
+            dynamic = self._settings_resolver()
+            if dynamic is not None:
+                return dynamic
+        return self._default_cached, _describe_asr_runner_meta(self._default_cached)
+
+    def for_project(
+        self,
+        project_id: str,
+        *,
+        update_last_meta: bool = False,
+    ) -> "_ProjectBoundAsrRunner":
+        return _ProjectBoundAsrRunner(self, project_id, update_last_meta=update_last_meta)
+
+    def transcribe_for_project(
+        self,
+        project_id: str,
+        media_path: Path,
+        run_root: Path,
+        *,
+        source_video: str,
+        force: bool = False,
+        update_last_meta: bool = True,
+    ) -> dict[str, Any]:
+        cached_runner, meta = self._active_runner_for(project_id)
+        analysis_wav = Path(run_root).parent / "analysis_16k.wav"
+        result = cached_runner.transcribe(
+            media_path,
+            run_root,
+            source_video=source_video,
+            force=force,
+            analysis_wav=analysis_wav if analysis_wav.is_file() else None,
+        )
+        if update_last_meta:
+            updated = dict(meta)
+            updated["cache"] = str(result.get("cache") or "miss")
+            with self._lock:
+                self._last_meta[project_id] = updated
+        return result
+
+    def transcribe(
+        self,
+        media_path: Path,
+        run_root: Path,
+        *,
+        source_video: str,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        project_id = Path(run_root).parent.name
+        return self.transcribe_for_project(
+            project_id,
+            media_path,
+            run_root,
+            source_video=source_video,
+            force=force,
+            update_last_meta=True,
+        )
+
+
+class _ProjectBoundAsrRunner:
+    """显式绑定 project_id 的 ASR 适配器，防止 QA 等临时目录回检绕过项目级本地引擎覆盖。"""
+
+    def __init__(
+        self,
+        dispatcher: _StudioAsrDispatcher,
+        project_id: str,
+        *,
+        update_last_meta: bool = False,
+    ) -> None:
+        self._dispatcher = dispatcher
+        self._project_id = project_id
+        self._update_last_meta = update_last_meta
+
+    @property
+    def display_name(self) -> str:
+        runner, _ = self._dispatcher._active_runner_for(self._project_id)
+        return str(getattr(runner, "display_name", self._dispatcher.display_name))
+
+    def transcribe(
+        self,
+        media_path: Path,
+        run_root: Path,
+        *,
+        source_video: str,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        return self._dispatcher.transcribe_for_project(
+            self._project_id,
+            media_path,
+            run_root,
+            source_video=source_video,
+            force=force,
+            update_last_meta=self._update_last_meta,
+        )
+
+
+# 反馈闭环入口：默认空字符串（隐藏 UI 入口），仅通过环境变量 STUDIO_FEEDBACK_URL / FEEDBACK_URL 注入。
+DEFAULT_FEEDBACK_URL = ""
+FEEDBACK_RESPONSE_LIMIT = 1024 * 1024
+
+
+def _feedback_url_from_env() -> str:
+    if "STUDIO_FEEDBACK_URL" in os.environ:
+        return os.environ["STUDIO_FEEDBACK_URL"]
+    if "FEEDBACK_URL" in os.environ:
+        return os.environ["FEEDBACK_URL"]
+    return DEFAULT_FEEDBACK_URL
+
+
+def _feedback_api_url(feedback_url: str) -> str:
+    parsed = urlparse(feedback_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("反馈地址必须是有效的 HTTP/HTTPS URL")
+    path = parsed.path.rstrip("/")
+    if path == "/api/report":
+        api_path = path
+    elif path.endswith("/report"):
+        api_path = f"{path.removesuffix('/report')}/api/report"
+    else:
+        raise ValueError("反馈地址路径必须以 /report 或 /api/report 结尾")
+    return parsed._replace(path=api_path, params="", query="", fragment="").geturl()
+
+
+def _post_feedback_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    request = Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=15) as response:
+            raw = response.read(FEEDBACK_RESPONSE_LIMIT + 1)
+    except HTTPError as exc:
+        logger.warning(
+            "feedback endpoint returned HTTP error",
+            extra={"diagnostic_code": "feedback_http_error", "http_status": exc.code},
+        )
+        detail = exc.read(1000).decode("utf-8", errors="replace")
+        raise ValueError(f"反馈系统拒绝提交（HTTP {exc.code}）：{detail[:300]}") from exc
+    except URLError as exc:
+        logger.warning("feedback endpoint unavailable", extra={"diagnostic_code": "feedback_unavailable"})
+        raise ValueError(f"无法连接反馈系统：{exc.reason}") from exc
+    if len(raw) > FEEDBACK_RESPONSE_LIMIT:
+        raise ValueError("反馈系统响应过大")
+    try:
+        result = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("反馈系统返回了无效响应") from exc
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        detail = result.get("error") if isinstance(result, dict) else "反馈提交失败"
+        raise ValueError(str(detail))
+    return result
+
+
+def _safe_ticket_url(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    parsed = urlparse(value)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    return value
+
+
+STUDIO_STRATEGIES = [
+    "hybrid_valley",
+    "token_padding",
+    "anchored_rms",
+    "visual_waveform",
+    "rms_snap",
+    "vad_snap",
+]
+FRAME_STRATEGIES = {"rms_snap", "anchored_rms", "visual_waveform", "hybrid_valley"}
+AI_MODES = ["koubo_tighten"]
+FILLER_SWEEP_MODE = "filler_sweep"
+RETIRED_AI_MODES = {"topic_slicing", "highlight_remix"}
+
+
+class ConflictError(ValueError):
+    """请求与当前 Cut 状态冲突。"""
+
+
+class NotFoundError(ValueError):
+    """请求的项目内资源不存在。"""
+
+
+class GoneError(ValueError):
+    """请求的旧能力已经被新管线替代。"""
+
+
+class StudioApplication:
+    def __init__(
+        self,
+        workspace: Workspace,
+        *,
+        prompts_dir: Path = DEFAULT_PROMPTS_DIR,
+        asr_runner=None,
+        selector: AiSelector | None = None,
+        auto_ai: bool = True,
+        feedback_url: str | None = None,
+        env_store: EnvStore | None = None,
+        api_vault_path: str | Path = DEFAULT_API_VAULT_PATH,
+        vocabulary_transport=None,
+        feedback_transport=None,
+    ):
+        self.workspace = workspace
+        self.feedback_url = _feedback_url_from_env() if feedback_url is None else feedback_url
+        self.env_store = env_store or EnvStore()
+        self.api_vault_path = Path(api_vault_path).expanduser()
+        self.feedback_transport = feedback_transport or _post_feedback_json
+        self.started_at = time.time()
+        self.transcript_cache_dir = resolve_transcript_cache_dir(
+            self.workspace.root,
+            self.env_store,
+        )
+        self.vocabulary_transport = vocabulary_transport
+        self.prompts_dir = Path(prompts_dir)
+        self.prompt_store = PromptStore(prompts_dir, self.workspace.root / "_settings" / "prompts")
+        self.selector = (
+            selector
+            if selector is not None
+            else AiSelector(
+                prompts_dir,
+                client=LlmClient(env_store=self.env_store, api_vault_path=self.api_vault_path),
+                prompt_store=self.prompt_store,
+            )
+        )
+        self.quality_llm = getattr(
+            self.selector,
+            "client",
+            LlmClient(env_store=self.env_store, api_vault_path=self.api_vault_path),
+        )
+        self._explicit_asr_runner = asr_runner
+        default_cached = CachingAsrRunner(
+            asr_runner or default_asr_runner(api_vault_path=self.api_vault_path),
+            self.transcript_cache_dir,
+        )
+        self._asr_dispatcher = _StudioAsrDispatcher(
+            default_cached_runner=default_cached,
+            explicit_runner=asr_runner,
+            cache_dir=self.transcript_cache_dir,
+            settings_resolver=self._build_configured_cached_asr_runner,
+        )
+        self.pipeline = PipelineManager(
+            self._asr_dispatcher,
+            auto_ai=self._auto_ai if auto_ai else None,
+        )
+        self._frames_cache: dict[str, list[AudioFrame]] = {}
+        self._ai_threads: dict[str, threading.Thread] = {}
+        self._quality_threads: dict[str, threading.Thread] = {}
+        self._filler_sweep_threads: dict[str, threading.Thread] = {}
+        self._content_map_threads: dict[str, threading.Thread] = {}
+        self._quotes_threads: dict[str, threading.Thread] = {}
+        self._plan_threads: dict[str, threading.Thread] = {}
+        self._export_threads: dict[str, threading.Thread] = {}
+        self._semantic_threads: dict[str, threading.Thread] = {}
+        self._polish_threads: dict[str, threading.Thread] = {}
+        self._lock = threading.Lock()
+        self._quality_io_lock = threading.RLock()
+        # EDL、内容地图与金句候选的读改写共用一把进程内锁，避免 Web
+        # 后台任务和手工保存互相覆盖。
+        self._planning_io_lock = self._quality_io_lock
+
+    def diagnostics(self, *, service_port: int | None = None) -> dict[str, Any]:
+        return build_diagnostics(
+            started_at=self.started_at,
+            service_port=service_port,
+            env_store=self.env_store,
+            api_vault_path=self.api_vault_path,
+        )
+
+    def submit_feedback(
+        self,
+        payload: dict[str, Any],
+        *,
+        service_port: int | None = None,
+    ) -> dict[str, Any]:
+        title = str(payload.get("title") or "").strip()
+        if not title:
+            raise ValueError("反馈标题不能为空")
+        if len(title) > 200:
+            raise ValueError("反馈标题不能超过 200 个字符")
+        body = str(payload.get("body") or "").strip()
+        if len(body) > 20_000:
+            raise ValueError("反馈描述不能超过 20000 个字符")
+        snapshot = payload.get("diagnostic_snapshot")
+        if not isinstance(snapshot, dict):
+            raise ValueError("diagnostic_snapshot 必须是对象")
+        sections = payload.get("diagnostic_sections")
+        if sections is not None and not isinstance(sections, list):
+            raise ValueError("diagnostic_sections 必须是数组")
+        diagnostics = selected_diagnostics(
+            snapshot,
+            [str(item) for item in sections] if sections is not None else None,
+        )
+        product = diagnostics.get("product") or {}
+        system = diagnostics.get("system") or {}
+        outgoing = {
+            "type": str(payload.get("type") or "bug").strip()[:40],
+            "title": title,
+            "body": body,
+            "contact": str(payload.get("contact") or "").strip()[:500],
+            "appVersion": " ".join(
+                str(part).strip()
+                for part in (product.get("version"), product.get("commit"))
+                if part
+            ),
+            "os": " ".join(
+                str(part).strip()
+                for part in (system.get("os"), system.get("release"), system.get("architecture"))
+                if part
+            ),
+            "logs": diagnostics_logs_text(diagnostics),
+            "extra": {
+                "diagnostics": diagnostics_extra_json(diagnostics),
+                "source": "paper-edit-studio/local-feedback",
+            },
+        }
+        result = self.feedback_transport(_feedback_api_url(self.feedback_url), outgoing)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise ValueError("反馈提交失败")
+        response: dict[str, Any] = {
+            "ok": True,
+            "ticketId": result.get("ticketId"),
+        }
+        ticket_url = _safe_ticket_url(result.get("ticketUrl"))
+        if ticket_url is not None:
+            response["ticketUrl"] = ticket_url
+        confirm_url = _safe_ticket_url(result.get("confirmUrl"))
+        if confirm_url is not None:
+            response["confirmUrl"] = confirm_url
+        return response
+
+    # ---------- 设置与提示词 ----------
+    def settings(self) -> dict[str, Any]:
+        dashscope_key, dashscope_source = resolve_secret_key(
+            "DASHSCOPE_API_KEY",
+            self.env_store,
+            api_vault_path=self.api_vault_path,
+        )
+        _, key_name, key_source = resolve_llm_api_key(
+            self.env_store,
+            api_vault_path=self.api_vault_path,
+        )
+        llm = LlmConfig.from_env(self.env_store, api_vault_path=self.api_vault_path)
+        vocabulary_id, _ = self.env_store.effective("ASR_BASE_VOCABULARY_ID")
+        return {
+            "dashscope_key": {
+                "masked": mask_api_key(dashscope_key),
+                "source": dashscope_source,
+            },
+            "llm": {
+                "model": llm.model,
+                "base_url": llm.base_url,
+                "key_name": key_name,
+                "key_source": key_source,
+            },
+            "vocabulary_id": vocabulary_id or None,
+            "env_path": str(self.env_store.path),
+            "transcript_cache_dir": str(self.transcript_cache_dir),
+        }
+
+    def _asr_settings_path(self) -> Path:
+        return self.workspace.root / "_settings" / "asr.json"
+
+    def _read_asr_config(self) -> dict[str, Any]:
+        default_cfg: dict[str, Any] = {
+            "mode": "cloud",
+            "local_engine": "auto",
+            "local_model": LOCAL_ASR_DEFAULT_MODELS.get(resolve_local_engine("auto"), "0.6b-8bit"),
+            "diarize": True,
+            "local_hotwords": [],
+        }
+        path = self._asr_settings_path()
+        if path.is_file():
+            try:
+                loaded = read_json(path)
+                if isinstance(loaded, dict):
+                    default_cfg.update(loaded)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+        return default_cfg
+
+    def _asr_capabilities(self) -> dict[str, Any]:
+        """探测本机双模 ASR 能力与云端 Key 存在态（严禁返回任何密钥明文）。"""
+        dashscope_key, dashscope_source = resolve_secret_key(
+            "DASHSCOPE_API_KEY",
+            self.env_store,
+            api_vault_path=self.api_vault_path,
+        )
+        plat = sys.platform
+        arch = platform.machine().lower()
+        mlx_supported = plat == "darwin" and arch in {"arm64", "aarch64"}
+        plugin_ready = (_REPO_ROOT / "plugins" / "asr_local" / "run.py").is_file()
+        uv_installed = bool(shutil.which("uv"))
+        model_cache_dir = Path(
+            os.environ.get("TALKCUT_MODEL_CACHE_DIR") or (Path.home() / ".talkcut" / "cache" / "models")
+        ).expanduser()
+        cached_models = (
+            sorted(p.name for p in model_cache_dir.iterdir() if not p.name.startswith("."))
+            if model_cache_dir.is_dir()
+            else []
+        )
+        return {
+            "platform": plat,
+            "arch": arch,
+            "mlx_supported": mlx_supported,
+            "mlx_qwen3_available": bool(mlx_supported and plugin_ready),
+            "sherpa_paraformer_available": bool(plugin_ready),
+            "resolved_auto_engine": resolve_local_engine("auto"),
+            "default_models": dict(LOCAL_ASR_DEFAULT_MODELS),
+            "uv_installed": uv_installed,
+            "plugin_ready": plugin_ready,
+            "cached_models": cached_models,
+            "hf_endpoint": os.environ.get("HF_ENDPOINT") or "https://hf-mirror.com",
+            "cloud_key_ready": bool(dashscope_key and dashscope_key.strip()),
+            "cloud_key_source": dashscope_source,
+        }
+
+    def settings_asr(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "config": self._read_asr_config(),
+            "capabilities": self._asr_capabilities(),
+        }
+
+    def save_settings_asr(self, payload: dict[str, Any]) -> dict[str, Any]:
+        current = self._read_asr_config()
+        mode = str(payload.get("mode", current["mode"]) or "cloud").strip().lower()
+        if mode not in {"cloud", "local", "auto"}:
+            raise ValueError(f"mode 必须为 cloud / local / auto，收到：{mode!r}")
+
+        local_engine = str(payload.get("local_engine", current["local_engine"]) or "auto").strip().lower()
+        if local_engine not in {"auto", "mlx-qwen3", "sherpa-paraformer"}:
+            raise ValueError(f"local_engine 必须为 auto / mlx-qwen3 / sherpa-paraformer，收到：{local_engine!r}")
+        if local_engine == "mlx-qwen3":
+            # 校验当前平台是否支持 mlx-qwen3
+            resolve_local_engine("mlx-qwen3")
+
+        local_model = payload.get("local_model", current.get("local_model"))
+        if local_model is not None:
+            local_model = str(local_model).strip() or None
+
+        diarize = payload.get("diarize", current.get("diarize", True))
+        if not isinstance(diarize, bool):
+            raise ValueError("diarize 必须是 JSON boolean")
+
+        hotwords_raw = payload.get("local_hotwords", current.get("local_hotwords", []))
+        if not isinstance(hotwords_raw, list):
+            raise ValueError("local_hotwords 必须是数组")
+        cleaned_hotwords: list[dict[str, Any]] = []
+        for entry in hotwords_raw:
+            if isinstance(entry, str) and entry.strip():
+                cleaned_hotwords.append({"text": entry.strip(), "weight": 2.0})
+            elif isinstance(entry, dict) and str(entry.get("text") or "").strip():
+                cleaned_hotwords.append(
+                    {
+                        "text": str(entry["text"]).strip(),
+                        "weight": max(0.5, min(10.0, float(entry.get("weight", 2.0)))),
+                    }
+                )
+
+        updated = {
+            "mode": mode,
+            "local_engine": local_engine,
+            "local_model": local_model,
+            "diarize": diarize,
+            "local_hotwords": cleaned_hotwords,
+        }
+        atomic_write_json(self._asr_settings_path(), updated)
+        return {
+            "ok": True,
+            "config": updated,
+            "capabilities": self._asr_capabilities(),
+        }
+
+    def _build_configured_cached_asr_runner(self) -> tuple[CachingAsrRunner, dict[str, Any]] | None:
+        path = self._asr_settings_path()
+        if not path.is_file():
+            return None
+        cfg = self._read_asr_config()
+        corrections_file = self._corrections_path()
+        runner = default_asr_runner(
+            env_file=self.env_store.path,
+            asr_mode=cfg["mode"],
+            local_engine=cfg["local_engine"],
+            local_model=cfg.get("local_model"),
+            diarization=bool(cfg.get("diarize", True)),
+            corrections_path=corrections_file if corrections_file.is_file() else None,
+            api_vault_path=self.api_vault_path,
+        )
+        cached = CachingAsrRunner(runner, self.transcript_cache_dir)
+        return cached, _describe_asr_runner_meta(cached)
+
+    def corrections(self) -> dict[str, Any]:
+        return CorrectionSet.load(self._corrections_path()).to_dict()
+
+    def save_corrections(self, payload: dict[str, Any]) -> dict[str, Any]:
+        correction_set = CorrectionSet.from_dict(payload)
+        correction_set.save(self._corrections_path())
+        return correction_set.to_dict()
+
+    def save_api_key(self, payload: dict[str, Any]) -> dict[str, Any]:
+        key = _validated_api_key(payload.get("key"))
+        self.env_store.write_key("DASHSCOPE_API_KEY", key)
+        result: dict[str, Any] = {"ok": True}
+        if "DASHSCOPE_API_KEY" in os.environ:
+            result["warning"] = (
+                "进程环境变量 DASHSCOPE_API_KEY 会覆盖 .env，本次修改在当前会话可能不生效"
+            )
+        return result
+
+    def test_api_key(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if "key" in payload:
+            key = _validated_api_key(payload.get("key"))
+        else:
+            key, _ = resolve_secret_key(
+                "DASHSCOPE_API_KEY",
+                self.env_store,
+                api_vault_path=self.api_vault_path,
+            )
+        if not key:
+            return {"ok": False, "detail": "尚未配置 API Key", "vocab_access": None}
+
+        request = Request(
+            f"{DEFAULT_LLM_BASE_URL}/models",
+            headers={"Authorization": f"Bearer {key}"},
+            method="GET",
+        )
+        try:
+            with urlopen(request, timeout=10) as response:
+                response.read(1024)
+        except HTTPError as exc:
+            if exc.code in (401, 403):
+                detail = f"API Key 无效或无访问权限（HTTP {exc.code}）"
+            else:
+                detail = f"服务返回 HTTP {exc.code}"
+            return {"ok": False, "detail": detail, "vocab_access": None}
+        except (URLError, TimeoutError, OSError) as exc:
+            detail = _redacted_network_error(exc, key)
+            return {"ok": False, "detail": detail, "vocab_access": None}
+        vocab_access: bool | None
+        try:
+            self._vocabulary_client(key).list_page_one()
+        except VocabularyHttpError as exc:
+            vocab_access = False if exc.status in (401, 403) else None
+        except VocabularyError:
+            vocab_access = None
+        else:
+            vocab_access = True
+        return {"ok": True, "detail": "API Key 验证成功", "vocab_access": vocab_access}
+
+    def vocabulary(self) -> dict[str, Any]:
+        vocabulary_id, _ = self.env_store.effective("ASR_BASE_VOCABULARY_ID")
+        if not vocabulary_id:
+            return {"vocabulary_id": None, "items": [], "exists": False}
+        details = self._vocabulary_client().query(vocabulary_id)
+        return {
+            "vocabulary_id": vocabulary_id,
+            "items": list(details.get("vocabulary") or []),
+            "exists": True,
+            "status": details.get("status"),
+            "target_model": details.get("target_model"),
+        }
+
+    def save_vocabulary(self, payload: dict[str, Any]) -> dict[str, Any]:
+        items = payload.get("items")
+        create = payload.get("create", False)
+        if not isinstance(create, bool):
+            raise ValueError("create 必须是 JSON boolean")
+        if create:
+            client = self._vocabulary_client()
+            raw_model, _ = self.env_store.effective("ASR_MODEL")
+            target_model = (raw_model or "").strip() or DEFAULT_ASR_MODEL
+            created = client.create("pes", target_model, items)
+            vocabulary_id = created.get("vocabulary_id")
+            if not isinstance(vocabulary_id, str) or not vocabulary_id:
+                raise VocabularyError("Vocabulary 创建响应缺少 vocabulary_id")
+            self.env_store.write_key("ASR_BASE_VOCABULARY_ID", vocabulary_id)
+            for attempt in range(5):
+                details = client.query(vocabulary_id)
+                if details.get("status") == "OK":
+                    return {"ok": True, "vocabulary_id": vocabulary_id}
+                if attempt < 4:
+                    time.sleep(1)
+            raise VocabularyError("Vocabulary 创建后未在规定时间内就绪")
+
+        vocabulary_id, _ = self.env_store.effective("ASR_BASE_VOCABULARY_ID")
+        if not vocabulary_id:
+            raise ValueError("尚未配置 ASR_BASE_VOCABULARY_ID，无法更新 vocabulary")
+        client = self._vocabulary_client()
+        client.update(vocabulary_id, items)
+        details = client.query(vocabulary_id)
+        status = details.get("status")
+        if status != "OK":
+            raise VocabularyError("Vocabulary 更新后状态不是 OK")
+        return {"ok": True, "vocabulary_id": vocabulary_id, "status": status}
+
+    def _vocabulary_client(self, key: str | None = None) -> VocabularyClient:
+        if key is None:
+            key, _ = resolve_secret_key(
+                "DASHSCOPE_API_KEY",
+                self.env_store,
+                api_vault_path=self.api_vault_path,
+            )
+        if not key:
+            raise ValueError("尚未配置 DASHSCOPE_API_KEY")
+        if self.vocabulary_transport is None:
+            return VocabularyClient(key)
+        return VocabularyClient(key, transport=self.vocabulary_transport)
+
+    def prompt(self, mode: str) -> dict[str, Any]:
+        result = self.prompt_store.get(mode)
+        result["hard_constraints"] = HARD_CONSTRAINTS
+        return result
+
+    def save_prompt(self, mode: str, payload: dict[str, Any]) -> dict[str, Any]:
+        result = self.prompt_store.write(mode, payload.get("content"))
+        result["hard_constraints"] = HARD_CONSTRAINTS
+        return result
+
+    def reset_prompt(self, mode: str) -> None:
+        self.prompt_store.reset(mode)
+
+    # ---------- 导入 ----------
+    def import_path(self, raw_path: str, name: str | None = None) -> dict[str, Any]:
+        source = Path(raw_path).expanduser().resolve()
+        if not source.is_file():
+            raise ValueError(f"文件不存在：{source}")
+        project = self.workspace.create_project(name or source.stem, source_path=source, imported_via="path")
+        self.pipeline.start(project)
+        return project.read_state()
+
+    def import_upload(self, filename: str, body_stream, content_length: int) -> dict[str, Any]:
+        # filename 来自 parse_qs，已完成 URL 解码；这里不再 unquote，避免含 % 的文件名被二次解码。
+        safe_name = Path(filename).name
+        if not safe_name:
+            raise ValueError("缺少文件名")
+        if content_length <= 0:
+            raise ValueError("上传内容为空")
+        # 先落到临时名，成功后再建项目，避免半截文件成为项目源。
+        project = self.workspace.create_project(Path(safe_name).stem, source_path=Path("/dev/null"), imported_via="upload")
+        project.uploads_dir.mkdir(parents=True, exist_ok=True)
+        target = project.uploads_dir / safe_name
+        remaining = content_length
+        with target.open("wb") as file_obj:
+            while remaining > 0:
+                chunk = body_stream.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise ValueError("上传中断")
+                file_obj.write(chunk)
+                remaining -= len(chunk)
+        state = project.read_state()
+        state_source = state.get("source") or {}
+        state_source.update({"path": str(target), "filename": safe_name})
+        project.update_state(source=state_source)
+        self.pipeline.start(project)
+        return project.read_state()
+
+    def retry(self, project: Project) -> dict[str, Any]:
+        if self.pipeline.is_running(project):
+            raise ValueError("流水线正在运行")
+        project.set_stage("imported", "重新处理", error=None)
+        self.pipeline.start(project)
+        return project.read_state()
+
+    def retranscribe(
+        self,
+        project: Project,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if self.pipeline.is_running(project):
+            raise ValueError("流水线正在运行")
+        body = payload if isinstance(payload, dict) else {}
+        has_override = any(
+            body.get(key) is not None
+            for key in ("asr_mode", "mode", "local_engine", "local_model", "diarize")
+        )
+        asr_meta: dict[str, Any] | None = None
+        if has_override:
+            cfg = self._read_asr_config()
+            asr_mode = body.get("asr_mode", body.get("mode", cfg["mode"]))
+            local_engine = body.get("local_engine", cfg["local_engine"])
+            local_model = body.get("local_model", cfg.get("local_model"))
+            diarize_val = body.get("diarize", cfg.get("diarize", True))
+            if diarize_val is not None and not isinstance(diarize_val, bool):
+                raise ValueError("diarize 必须是 JSON boolean")
+            corrections_file = self._corrections_path()
+            runner = default_asr_runner(
+                env_file=self.env_store.path,
+                asr_mode=str(asr_mode),
+                local_engine=str(local_engine) if local_engine is not None else None,
+                local_model=str(local_model) if local_model is not None else None,
+                diarization=diarize_val,
+                corrections_path=corrections_file if corrections_file.is_file() else None,
+                api_vault_path=self.api_vault_path,
+            )
+            cached = CachingAsrRunner(runner, self.transcript_cache_dir)
+            asr_meta = _describe_asr_runner_meta(cached)
+            self._asr_dispatcher.set_project_override(project.id, cached, asr_meta)
+            project.update_state(asr_config=asr_meta)
+
+        logger.info(
+            "retranscribe requested: project=%s force=true override=%s",
+            project.id,
+            has_override,
+        )
+        project.set_stage("imported", "重新转写", error=None)
+        self.pipeline.start(project, force=True)
+        detail = self.project_detail(project)
+        if asr_meta is not None:
+            detail["asr"] = {**(detail.get("asr") or {}), **asr_meta}
+        return {"ok": True, **detail}
+
+    # ---------- 编辑器 ----------
+    @staticmethod
+    def _transcript_sha256(project: Project) -> str | None:
+        if not project.transcript_path.is_file():
+            return None
+        try:
+            return file_sha256(project.transcript_path)
+        except OSError:
+            return None
+
+    def project_detail(self, project: Project, *, cut: str | None = None) -> dict[str, Any]:
+        state = project.read_state()
+        state["transcript_ready"] = project.transcript_ready()
+        state["pipeline_running"] = self.pipeline.is_running(project)
+        exports_by_cut = dict(state.get("exports_by_cut") or {})
+        state["exports_by_cut"] = exports_by_cut
+        if cut is not None:
+            if cut in exports_by_cut:
+                state["export"] = copy.deepcopy(exports_by_cut[cut])
+            else:
+                legacy_exp = state.get("export")
+                if isinstance(legacy_exp, dict) and (
+                    legacy_exp.get("cut") == cut or ("cut" not in legacy_exp and cut == "default")
+                ):
+                    state["export"] = copy.deepcopy(legacy_exp)
+                else:
+                    state["export"] = None
+        merged_asr: dict[str, Any] = {}
+        if isinstance(state.get("asr_config"), dict):
+            merged_asr.update(state["asr_config"])
+        last_meta = self._asr_dispatcher.last_meta(project.id)
+        if isinstance(last_meta, dict):
+            merged_asr.update(last_meta)
+        if isinstance(state.get("asr"), dict):
+            merged_asr.update(state["asr"])
+        if merged_asr:
+            state["asr"] = merged_asr
+        return state
+
+    def _build_ui_rows_for_edl(
+        self,
+        project: Project,
+        transcript,
+        edl: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        state = build_editor_state(
+            transcript,
+            transcript_path=str(project.transcript_path),
+            source_video=self._source_str(project),
+        )
+        rows = state["rows"]
+        segs_by_id = {seg.id: seg for seg in transcript.segments}
+        for row in rows:
+            seg = segs_by_id.get(row["id"])
+            row["speaker_id"] = _normalize_speaker_id(seg.speaker_id if seg is not None else row.get("speaker_id"))
+            row["suggested_cuts"] = (
+                detect_filler_cuts(row["tokens"])
+                if row.get("has_word_timestamps")
+                else []
+            )
+        if edl:
+            saved = {str(r.get("id")): r for r in (edl.get("rows") or []) if isinstance(r, dict)}
+            ordered_ids = set(edl.get("order") or [])
+            for row in rows:
+                update = saved.get(row["id"])
+                if update is not None:
+                    row["checked"] = (
+                        row["id"] in ordered_ids
+                        if ordered_ids
+                        else bool(update.get("checked", row["checked"]))
+                    )
+                    row["text"] = str(update.get("text", row["text"]))
+                    if update.get("trim"):
+                        row["trim"] = copy.deepcopy(update["trim"])
+                    if update.get("nudge"):
+                        row["nudge"] = copy.deepcopy(update["nudge"])
+                    if "cuts" in update:
+                        row["cuts"] = copy.deepcopy(update["cuts"])
+                    role = update.get("role")
+                    if role in EDL_ROLES:
+                        row["role"] = role
+                    if isinstance(update.get("locked"), bool):
+                        row["locked"] = update["locked"]
+        decisions = self._koubo_decisions(project)
+        for row in rows:
+            decision = decisions.get(row["id"])
+            if decision:
+                row["ai_keep"] = decision.get("keep")
+                row["ai_reason"] = decision.get("reason")
+                row["ai_labels"] = decision.get("labels") or []
+        return rows
+
+    def editor_state(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        transcript = load_transcript(project.transcript_path)
+        state = build_editor_state(
+            transcript,
+            transcript_path=str(project.transcript_path),
+            source_video=self._source_str(project),
+        )
+        segs_by_id = {seg.id: seg for seg in transcript.segments}
+        for row in state["rows"]:
+            seg = segs_by_id.get(row["id"])
+            row["speaker_id"] = _normalize_speaker_id(seg.speaker_id if seg is not None else row.get("speaker_id"))
+            row["suggested_cuts"] = (
+                detect_filler_cuts(row["tokens"])
+                if row.get("has_word_timestamps")
+                else []
+            )
+        edl = self._apply_saved_selection(project, state["rows"], cut=cut)
+        cached_plan = self._current_clip_plan(project, cut=cut)
+        return {
+            "project": self.project_detail(project, cut=cut),
+            "rows": state["rows"],
+            "duration_ms": state.get("duration_ms"),
+            "silence_gaps": silence_gaps(transcript),
+            "strategies": list(STUDIO_STRATEGIES),
+            "ai": self._ai_overview(project),
+            "order": list(edl.get("order") or []),
+            "label": edl.get("label"),
+            "brief": edl.get("brief"),
+            "transcript_sha256": self._transcript_sha256(project),
+            "edl_reset": bool(edl.get("transcript_reset")),
+            # 打开已有方案时直接恢复播放范围，不重做音频分析。
+            "plan": cached_plan,
+            # v2 首屏扩展字段（零瀑布请求，旧客户端忽略即可）
+            "speakers": self.project_speakers(project)["speakers"],
+            "retake_clusters": self.retake_report(project, cut=cut)["clusters"],
+            "semantic_review": self.get_semantic_review(project, cut=cut),
+            "qa_summary": self.get_qa_report(project, cut=cut),
+            "brands": self.list_brand_presets()["brands"],
+        }
+
+    def _current_clip_plan(self, project: Project, *, cut: str) -> dict[str, Any] | None:
+        plan_path = project.cut_clip_plan_path(cut)
+        plan_revision = _file_revision(plan_path)
+        edl_revision = _file_revision(project.cut_edl_path(cut))
+        if plan_revision is None or (edl_revision is not None and plan_revision < edl_revision):
+            return None
+        try:
+            plan = read_json(plan_path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(plan, dict):
+            return None
+        current_sha = self._transcript_sha256(project)
+        plan_sha = plan.get("transcript_sha256")
+        if current_sha and isinstance(plan_sha, str) and plan_sha and plan_sha != current_sha:
+            return None
+        return plan
+
+    def save_plan(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        strategy = str(payload.get("strategy") or STUDIO_STRATEGIES[0])
+        if strategy not in STUDIO_STRATEGIES:
+            raise ValueError(f"未知切点策略：{strategy}")
+        rows = payload.get("rows") or []
+        if not isinstance(rows, list):
+            raise ValueError("rows 必须是数组")
+        transcript = self._transcript_with_source(project)
+        with self._planning_io_lock:
+            current = project.read_edl(cut)
+            edl = dict(current)
+            if "label" in payload:
+                label = payload.get("label")
+                if label is not None and not isinstance(label, str):
+                    raise ValueError("label 必须是字符串")
+                if label is None:
+                    edl.pop("label", None)
+                else:
+                    edl["label"] = label
+            if "brief" in payload:
+                brief = payload.get("brief")
+                if brief is not None and not isinstance(brief, dict):
+                    raise ValueError("brief 必须是对象")
+                if brief is None:
+                    edl.pop("brief", None)
+                else:
+                    edl["brief"] = copy.deepcopy(brief)
+            if rows:
+                edl["rows"] = _full_editor_rows(transcript, rows)
+            elif not isinstance(edl.get("rows"), list):
+                raise ValueError("rows 必须是数组")
+            groups = payload.get("groups")
+            if "order" in payload:
+                order = payload.get("order")
+                if not isinstance(order, list):
+                    raise ValueError("order 必须是数组")
+                edl["order"] = [str(segment_id) for segment_id in order]
+            elif groups is not None:
+                edl["order"] = _order_from_groups(groups)
+            elif "order" not in edl:
+                edl["order"] = []
+            if edl["order"]:
+                selected = set(edl["order"])
+                for row in edl["rows"]:
+                    if isinstance(row, dict):
+                        row["checked"] = str(row.get("id")) in selected
+
+            # 可选 v2 参数：pacing.speed & gap_compact
+            speed = 1.0
+            pacing_in = payload.get("pacing")
+            if pacing_in is not None:
+                if not isinstance(pacing_in, dict):
+                    raise ValueError("pacing 必须是对象")
+                speed = validate_speed(pacing_in.get("speed", 1.0))
+                edl["pacing"] = {"speed": round(speed, 4)}
+            elif isinstance(edl.get("pacing"), dict) and edl["pacing"].get("speed") is not None:
+                speed = validate_speed(edl["pacing"]["speed"])
+
+            gap_compact_in = payload.get("gap_compact")
+            gap_compact_cfg: dict[str, Any] | None = None
+            if gap_compact_in is not None:
+                if not isinstance(gap_compact_in, dict):
+                    raise ValueError("gap_compact 必须是对象")
+                enabled = bool(gap_compact_in.get("enabled", True))
+                gap_compact_cfg = {
+                    "enabled": enabled,
+                    "max_inter_gap_ms": int(gap_compact_in.get("max_inter_gap_ms", 280)),
+                    "max_intra_gap_ms": int(gap_compact_in.get("max_intra_gap_ms", 180)),
+                }
+                edl["gap_compact"] = dict(gap_compact_cfg)
+            elif isinstance(edl.get("gap_compact"), dict) and edl["gap_compact"].get("enabled"):
+                gap_compact_cfg = dict(edl["gap_compact"])
+
+            clip_plan_path = project.cut_clip_plan_path(cut)
+            srt_path = project.cut_dir(cut) / "edited_preview.srt"
+            # 页面重开会提交同一份 EDL；产物完整时直接复用，不触发大音频重算。
+            if (
+                groups is None
+                and pacing_in is None
+                and gap_compact_in is None
+                and edl == current
+                and clip_plan_path.is_file()
+                and srt_path.is_file()
+            ):
+                cached_plan = self._current_clip_plan(project, cut=cut)
+                if cached_plan is not None and cached_plan.get("strategy") == strategy:
+                    logger.info("plan cache hit: project=%s cut=%s strategy=%s", project.id, cut, strategy)
+                    return {
+                        "ok": True,
+                        "cached": True,
+                        "plan": cached_plan,
+                        "paths": {"clip_plan": str(clip_plan_path), "subtitle": str(srt_path)},
+                    }
+
+            if groups and "order" not in payload:
+                edited = apply_editor_rows(transcript, edl["rows"])
+                plan = build_ordered_plan(
+                    edited,
+                    groups,
+                    strategy=strategy,
+                    frames=self._frames(project, strategy),
+                    vad=self._vad(project, strategy),
+                )
+            else:
+                edited, plan = build_plan_from_selection(
+                    transcript,
+                    edl,
+                    strategy=strategy,
+                    frames=self._frames(project, strategy),
+                    vad=self._vad(project, strategy),
+                )
+            plan["reordered"] = bool(edl.get("order"))
+            # groups 只是旧请求载荷的兼容输入；EDL 与持久化计划都只保留 order。
+            plan.pop("groups", None)
+            apply_manual_nudges(plan, _nudges_from_rows(rows))
+
+            if gap_compact_cfg and gap_compact_cfg.get("enabled"):
+                frames_10ms: list[AudioFrame] = []
+                if project.analysis_wav_path.is_file():
+                    frames_10ms = self._frames_for(project)
+                if frames_10ms:
+                    plan, gap_stats = compact_plan_gaps(
+                        plan,
+                        frames_10ms,
+                        config=GapCompactConfig(
+                            max_inter_gap_ms=int(gap_compact_cfg["max_inter_gap_ms"]),
+                            max_intra_gap_ms=int(gap_compact_cfg["max_intra_gap_ms"]),
+                            compact_intra_sentence=True,
+                        ),
+                        transcript=edited,
+                    )
+                    plan["gap_compact"] = gap_stats
+
+            timeline = project_output_timeline(edited, plan, speed=speed)
+            plan["cuts"] = _format_studio_cuts(timeline["cuts"])
+            plan["pacing"] = {
+                "speed": round(speed, 4),
+                "pre_speed_duration_ms": int(timeline["unpaced_duration_ms"]),
+                "final_duration_ms": int(timeline["duration_ms"]),
+            }
+
+            current_sha = self._transcript_sha256(project)
+            edl.pop("transcript_reset", None)
+            edl.pop("reset_reason", None)
+            if current_sha:
+                edl["transcript_sha256"] = current_sha
+                plan["transcript_sha256"] = current_sha
+            project.write_edl(cut, edl)
+            write_json(clip_plan_path, plan)
+            if abs(speed - 1.0) > 1e-6:
+                write_retimed_srt(edited, plan, srt_path, speed=speed)
+            else:
+                write_srt(edited, plan, srt_path)
+        return {"ok": True, "plan": plan, "paths": {"clip_plan": str(clip_plan_path), "subtitle": str(srt_path)}}
+
+    def list_cuts(self, project: Project) -> dict[str, Any]:
+        return {"cuts": project.list_cuts()}
+
+    def create_cut(self, project: Project, payload: dict[str, Any]) -> dict[str, Any]:
+        name = str(payload.get("name") or "")
+        label = payload.get("label")
+        if label is not None and not isinstance(label, str):
+            raise ValueError("label 必须是字符串")
+        source = str(payload.get("from") or "blank")
+        transcript = self._transcript_with_source(project)
+        if source == "blank":
+            edl = {"rows": _editor_rows_from_transcript(transcript), "order": []}
+        elif source.startswith("copy:"):
+            edl = copy.deepcopy(project.read_edl(source.removeprefix("copy:")))
+        elif source.startswith("topic:"):
+            topic_id = source.removeprefix("topic:")
+            topic = self._topic_slicing_topic(project, topic_id)
+            best_clip = topic.get("best_clip") if isinstance(topic, dict) else None
+            segment_ids = best_clip.get("segment_ids") if isinstance(best_clip, dict) else None
+            if not isinstance(segment_ids, list):
+                raise ValueError(f"主题 {topic_id} 缺少可用 best_clip")
+            selected = {str(segment_id) for segment_id in segment_ids}
+            edl = {
+                "rows": [
+                    {"id": segment.id, "checked": segment.id in selected, "text": segment.text}
+                    for segment in transcript.segments
+                ],
+                "order": [],
+            }
+        else:
+            raise ValueError("from 必须是 blank、copy:<cut> 或 topic:<topic_id>")
+        current_sha = self._transcript_sha256(project)
+        if current_sha and "transcript_sha256" not in edl:
+            edl["transcript_sha256"] = current_sha
+        return project.create_cut(name, label, edl)
+
+    def create_cut_from_script(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        name = str(payload.get("name") or "")
+        label = payload.get("label")
+        script = payload.get("script")
+        ai = payload.get("ai", False)
+        if label is not None and not isinstance(label, str):
+            raise ValueError("label 必须是字符串")
+        if not isinstance(script, str) or not script.strip():
+            raise ValueError("script 必须是非空字符串")
+        if not isinstance(ai, bool):
+            raise ValueError("ai 必须是 JSON boolean")
+        if project.cut_dir(name).exists():
+            raise ConflictError(f"Cut 已存在：{name}")
+        if ai and not self.quality_llm.available():
+            raise ValueError("缺少 LLM API Key，无法运行文稿对齐 AI 裁决")
+
+        transcript = self._transcript_with_source(project)
+        result = compose(
+            transcript.segments,
+            script,
+            chat_json_fn=self.quality_llm.chat_json if ai else None,
+            assemble_prompt_fn=(
+                lambda: self.prompt_store.assemble("compose_align")
+                if ai
+                else None
+            ),
+        )
+        try:
+            composed_edl = dict(result["edl"])
+            current_sha = self._transcript_sha256(project)
+            if current_sha:
+                composed_edl["transcript_sha256"] = current_sha
+            cut = project.create_cut(name, label, composed_edl)
+        except ValueError as exc:
+            if str(exc).startswith("Cut 已存在："):
+                raise ConflictError(str(exc)) from exc
+            raise
+        report_path = project.cut_compose_report_path(name)
+        write_json(report_path, result["report"])
+        logger.info(
+            "compose cut created: project=%s cut=%s stats=%s",
+            project.id,
+            name,
+            result["report"]["stats"],
+        )
+        return {"ok": True, "cut": cut, "report": result["report"]}
+
+    def compose_report(self, project: Project, name: str) -> dict[str, Any]:
+        project.read_edl(name)
+        report_path = project.cut_compose_report_path(name)
+        if not report_path.is_file():
+            raise ValueError(f"Cut 没有文稿对齐报告：{name}")
+        report = read_json(report_path)
+        if not isinstance(report, dict):
+            raise ValueError("文稿对齐报告必须是 JSON 对象")
+        return report
+
+    def delete_cut(self, project: Project, name: str) -> dict[str, Any]:
+        project.delete_cut(name)
+        return {"ok": True}
+
+    # ---------- V2 内容规划 ----------
+    def plan_intents(self) -> dict[str, Any]:
+        return {"intents": copy.deepcopy(list(INTENT_PRESETS))}
+
+    def start_plan_generation(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        if not self.quality_llm.available():
+            raise ValueError("缺少 LLM API Key，无法生成剪辑方案")
+        request = validate_plan_request(payload)
+        initial_stage = "topics" if request["split_topics"] else "quotes"
+        initial_total = 0 if request["split_topics"] else 1
+        initial_detail = (
+            "正在划分大主题…"
+            if request["split_topics"]
+            else "正在给整片挑金句…"
+        )
+
+        def _progress(update: dict[str, Any]) -> None:
+            current = dict(project.read_state().get("plan_ai") or {})
+            current.update(update)
+            current["status"] = "running"
+            current["cuts"] = []
+            current["error"] = None
+            project.update_state(plan_ai=current)
+
+        def _create_cut(
+            name: str,
+            label: str,
+            edl: dict[str, Any],
+        ) -> dict[str, Any]:
+            with self._planning_io_lock:
+                try:
+                    return project.create_cut(name, label, edl)
+                except ValueError as exc:
+                    if str(exc).startswith("Cut 已存在："):
+                        raise CutNameConflict(str(exc)) from exc
+                    raise
+
+        def _list_cut_names() -> list[str]:
+            with self._planning_io_lock:
+                return [item["name"] for item in project.list_cuts()]
+
+        def _write_content_map(document: dict[str, Any]) -> None:
+            with self._planning_io_lock:
+                project.write_content_map(document)
+
+        def _write_quotes(document: dict[str, Any]) -> None:
+            with self._planning_io_lock:
+                project.write_quote_candidates(document)
+
+        def _run() -> None:
+            try:
+                transcript = load_transcript(project.transcript_path)
+                result = generate_plans(
+                    transcript.segments,
+                    **request,
+                    chat_json_fn=self.quality_llm.chat_json,
+                    assemble_prompt_fn=self.prompt_store.assemble,
+                    list_cut_names_fn=_list_cut_names,
+                    create_cut_fn=_create_cut,
+                    write_content_map_fn=_write_content_map,
+                    write_quote_candidates_fn=_write_quotes,
+                    progress_fn=_progress,
+                    model=self._planning_model(),
+                )
+                current = dict(project.read_state().get("plan_ai") or {})
+                project.update_state(
+                    plan_ai={
+                        **current,
+                        "status": "done",
+                        "stage": "select",
+                        "detail": f"已生成 {len(result['cuts'])} 个剪辑方案",
+                        "topics_done": current.get("topics_total", 0),
+                        "cuts": list(result["cuts"]),
+                        "warnings": [
+                            _redact_known_secrets(str(item))
+                            for item in result["warnings"]
+                        ],
+                        "error": None,
+                        "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    }
+                )
+                logger.info(
+                    "plan AI done: project=%s cuts=%s",
+                    project.id,
+                    len(result["cuts"]),
+                )
+            except Exception as exc:  # noqa: BLE001 - 后台异常必须落到项目状态。
+                current = dict(project.read_state().get("plan_ai") or {})
+                warnings = (
+                    exc.warnings
+                    if isinstance(exc, PlanPipelineError)
+                    else current.get("warnings") or []
+                )
+                project.update_state(
+                    plan_ai={
+                        **current,
+                        "status": "error",
+                        "detail": "剪辑方案生成失败",
+                        "cuts": [],
+                        "warnings": [
+                            _redact_known_secrets(str(item))
+                            for item in warnings
+                        ],
+                        "error": _redact_known_secrets(str(exc)),
+                    }
+                )
+                logger.error(
+                    "plan AI failed: project=%s error_type=%s",
+                    project.id,
+                    type(exc).__name__,
+                )
+
+        thread = threading.Thread(
+            target=_run,
+            daemon=True,
+            name=f"plan-ai-{project.id}",
+        )
+        with self._lock:
+            existing = self._plan_threads.get(project.id)
+            if existing and existing.is_alive():
+                raise ConflictError("该项目的剪辑方案生成任务已在运行")
+            self._plan_threads[project.id] = thread
+            project.update_state(
+                plan_ai={
+                    "status": "running",
+                    "stage": initial_stage,
+                    "detail": initial_detail,
+                    "topics_total": initial_total,
+                    "topics_done": 0,
+                    "cuts": [],
+                    "error": None,
+                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+            )
+            try:
+                thread.start()
+            except Exception:
+                self._plan_threads.pop(project.id, None)
+                raise
+        return {"ok": True, "status": "running"}
+
+    def get_content_map(self, project: Project) -> dict[str, Any]:
+        payload = project.read_content_map()
+        if not payload:
+            raise NotFoundError("content_map 不存在")
+        return payload
+
+    def save_content_map(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        transcript = load_transcript(project.transcript_path)
+        validated = validate_content_map(
+            payload,
+            transcript.segments,
+            source="human",
+        )
+        with self._planning_io_lock:
+            project.write_content_map(validated)
+        logger.info(
+            "content map saved: project=%s topics=%s source=human",
+            project.id,
+            len(validated["topics"]),
+        )
+        return validated
+
+    def start_content_map_analysis(self, project: Project) -> dict[str, Any]:
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        if not self.quality_llm.available():
+            raise ValueError("缺少 LLM API Key，无法分析内容地图")
+        started_revision = _file_revision(project.content_map_path)
+
+        def _run() -> None:
+            try:
+                transcript = load_transcript(project.transcript_path)
+                result = analyze_content_map(
+                    transcript.segments,
+                    chat_json_fn=self.quality_llm.chat_json,
+                    assemble_prompt_fn=lambda: self.prompt_store.assemble(
+                        "content_map"
+                    ),
+                    model=self._planning_model(),
+                )
+                warning: str | None = None
+                with self._planning_io_lock:
+                    if _file_revision(project.content_map_path) != started_revision:
+                        warning = "分析期间内容地图已被人工修改，本次 AI 结果未覆盖人工稿"
+                    else:
+                        project.write_content_map(result)
+                done: dict[str, Any] = {
+                    "status": "done",
+                    "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+                if warning is not None:
+                    done["warning"] = warning
+                else:
+                    done["warnings"] = list(result["meta"]["warnings"])
+                project.update_state(content_map_ai=done)
+                logger.info(
+                    "content map AI done: project=%s topics=%s saved=%s",
+                    project.id,
+                    len(result["topics"]),
+                    warning is None,
+                )
+            except Exception as exc:  # noqa: BLE001 - 后台异常必须落到项目状态。
+                logger.error(
+                    "content map AI failed: project=%s error_type=%s",
+                    project.id,
+                    type(exc).__name__,
+                )
+                project.update_state(
+                    content_map_ai={
+                        "status": "error",
+                        "error": _redact_known_secrets(str(exc)),
+                    }
+                )
+
+        thread = threading.Thread(
+            target=_run,
+            daemon=True,
+            name=f"content-map-ai-{project.id}",
+        )
+        with self._lock:
+            existing = self._content_map_threads.get(project.id)
+            if existing and existing.is_alive():
+                raise ConflictError("该项目的内容地图分析任务已在运行")
+            self._content_map_threads[project.id] = thread
+            project.update_state(
+                content_map_ai={
+                    "status": "running",
+                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+            )
+            try:
+                thread.start()
+            except Exception:
+                self._content_map_threads.pop(project.id, None)
+                raise
+        return {"ok": True, "status": "running"}
+
+    def create_cut_from_content_topic(
+        self,
+        project: Project,
+        topic_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        content_map = self.get_content_map(project)
+        topic = next(
+            (
+                item
+                for item in content_map.get("topics") or []
+                if isinstance(item, dict)
+                and str(item.get("id") or "") == topic_id
+            ),
+            None,
+        )
+        if topic is None:
+            raise NotFoundError(f"content_map 中不存在 topic：{topic_id}")
+        if topic.get("status") != "confirmed":
+            raise ValueError(f"topic {topic_id} 尚未 confirmed")
+        name = payload.get("name", f"topic-{topic_id}")
+        if not isinstance(name, str):
+            raise ValueError("name 必须是字符串")
+        label = payload.get("label")
+        if label is not None and not isinstance(label, str):
+            raise ValueError("label 必须是字符串")
+        selected = {str(item) for item in topic.get("segment_ids") or []}
+        transcript = load_transcript(project.transcript_path)
+        edl = {
+            "brief": {"claim": str(topic.get("name") or "")},
+            "order": [],
+            "rows": [
+                {
+                    "id": segment.id,
+                    "checked": segment.id in selected,
+                    "text": segment.text,
+                }
+                for segment in transcript.segments
+            ],
+        }
+        try:
+            with self._planning_io_lock:
+                return project.create_cut(name, label, edl)
+        except ValueError as exc:
+            if str(exc).startswith("Cut 已存在："):
+                raise ConflictError(str(exc)) from exc
+            raise
+
+    def get_quote_candidates(self, project: Project) -> dict[str, Any]:
+        payload = project.read_quote_candidates()
+        if not payload:
+            raise NotFoundError("quote_candidates 不存在")
+        return payload
+
+    def start_quote_analysis(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        topic_id = payload.get("topic_id")
+        if topic_id is not None and not isinstance(topic_id, str):
+            raise ValueError("topic_id 必须是字符串")
+        with self._planning_io_lock:
+            content_map = project.read_content_map()
+            if not content_map:
+                raise ValueError("content_map 不存在，无法分析金句")
+            started_content_map_revision = _file_revision(
+                project.content_map_path
+            )
+            started_revision = _file_revision(project.quote_candidates_path)
+        confirmed = [
+            item
+            for item in content_map.get("topics") or []
+            if isinstance(item, dict)
+            and item.get("status") == "confirmed"
+            and (
+                topic_id is None
+                or str(item.get("id") or "") == topic_id
+            )
+        ]
+        if not confirmed:
+            raise ValueError("content_map 中没有可分析的 confirmed topic")
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        if not self.quality_llm.available():
+            raise ValueError("缺少 LLM API Key，无法分析金句候选")
+
+        def _run() -> None:
+            try:
+                transcript = load_transcript(project.transcript_path)
+                result = analyze_quote_candidates(
+                    content_map,
+                    transcript.segments,
+                    chat_json_fn=self.quality_llm.chat_json,
+                    assemble_prompt_fn=lambda: self.prompt_store.assemble(
+                        "quote_candidates"
+                    ),
+                    topic_id=topic_id,
+                    model=self._planning_model(),
+                )
+                warning: str | None = None
+                with self._planning_io_lock:
+                    if (
+                        _file_revision(project.content_map_path)
+                        != started_content_map_revision
+                    ):
+                        warning = "分析期间内容地图已被修改，本次 AI 结果未写入"
+                    elif (
+                        _file_revision(project.quote_candidates_path)
+                        != started_revision
+                    ):
+                        warning = "分析期间金句候选已被修改，本次 AI 结果未覆盖现稿"
+                    else:
+                        if topic_id is not None:
+                            previous = project.read_quote_candidates()
+                            result = merge_topic_candidates(
+                                previous,
+                                result,
+                                topic_id,
+                            )
+                        project.write_quote_candidates(result)
+                done: dict[str, Any] = {
+                    "status": "done",
+                    "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+                if warning is not None:
+                    done["warning"] = warning
+                else:
+                    done["warnings"] = list(result["meta"]["warnings"])
+                project.update_state(quotes_ai=done)
+                logger.info(
+                    "quotes AI done: project=%s candidates=%s saved=%s",
+                    project.id,
+                    len(result["candidates"]),
+                    warning is None,
+                )
+            except Exception as exc:  # noqa: BLE001 - 后台异常必须落到项目状态。
+                logger.error(
+                    "quotes AI failed: project=%s error_type=%s",
+                    project.id,
+                    type(exc).__name__,
+                )
+                project.update_state(
+                    quotes_ai={
+                        "status": "error",
+                        "error": _redact_known_secrets(str(exc)),
+                    }
+                )
+
+        thread = threading.Thread(
+            target=_run,
+            daemon=True,
+            name=f"quotes-ai-{project.id}",
+        )
+        with self._lock:
+            existing = self._quotes_threads.get(project.id)
+            if existing and existing.is_alive():
+                raise ConflictError("该项目的金句分析任务已在运行")
+            self._quotes_threads[project.id] = thread
+            project.update_state(
+                quotes_ai={
+                    "status": "running",
+                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+            )
+            try:
+                thread.start()
+            except Exception:
+                self._quotes_threads.pop(project.id, None)
+                raise
+        return {"ok": True, "status": "running"}
+
+    def accept_quote_candidate(
+        self,
+        project: Project,
+        candidate_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        cut = payload.get("cut")
+        if not isinstance(cut, str) or not cut:
+            raise ValueError("cut 必须是非空字符串")
+        promote = payload.get("promote", False)
+        if not isinstance(promote, bool):
+            raise ValueError("promote 必须是 JSON boolean")
+        with self._planning_io_lock:
+            document = self.get_quote_candidates(project)
+            candidate = next(
+                (
+                    item
+                    for item in document.get("candidates") or []
+                    if isinstance(item, dict)
+                    and str(item.get("id") or "") == candidate_id
+                ),
+                None,
+            )
+            if candidate is None:
+                raise NotFoundError(f"金句候选不存在：{candidate_id}")
+            try:
+                edl = project.read_edl(cut)
+            except ValueError as exc:
+                if str(exc).startswith("Cut 不存在："):
+                    raise NotFoundError(str(exc)) from exc
+                raise
+            if not edl:
+                raise NotFoundError(f"Cut 没有 EDL：{cut}")
+            updated_edl = accept_quote(edl, candidate, promote=promote)
+            updated_document = update_candidate_status(
+                document,
+                candidate_id,
+                "accepted",
+            )
+            project.write_edl(cut, updated_edl)
+            project.write_quote_candidates(updated_document)
+        selected = {
+            str(item)
+            for item in updated_edl.get("order") or []
+        } or {
+            str(row.get("id"))
+            for row in updated_edl.get("rows") or []
+            if isinstance(row, dict) and bool(row.get("checked"))
+        }
+        quote_count = sum(
+            1
+            for row in updated_edl.get("rows") or []
+            if isinstance(row, dict)
+            and str(row.get("id") or "") in selected
+            and row.get("role") == "quote"
+        )
+        accepted = next(
+            item
+            for item in updated_document["candidates"]
+            if str(item.get("id") or "") == candidate_id
+        )
+        return {
+            "ok": True,
+            "candidate": accepted,
+            "edl": {
+                "cut": cut,
+                "selected_count": len(selected),
+                "quote_count": quote_count,
+                "order": list(updated_edl.get("order") or []),
+            },
+        }
+
+    def reject_quote_candidate(
+        self,
+        project: Project,
+        candidate_id: str,
+    ) -> dict[str, Any]:
+        with self._planning_io_lock:
+            document = self.get_quote_candidates(project)
+            try:
+                updated = update_candidate_status(
+                    document,
+                    candidate_id,
+                    "rejected",
+                )
+            except KeyError as exc:
+                raise NotFoundError(
+                    f"金句候选不存在：{candidate_id}"
+                ) from exc
+            project.write_quote_candidates(updated)
+        candidate = next(
+            item
+            for item in updated["candidates"]
+            if str(item.get("id") or "") == candidate_id
+        )
+        return {"ok": True, "candidate": candidate}
+
+    def duration_budget(
+        self,
+        project: Project,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        edl = self._read_edl_or_404(project, cut)
+        return budget_report(
+            edl,
+            plan_builder=self._budget_plan_builder(project),
+        )
+
+    def fit_duration_budget(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        edl = self._read_edl_or_404(project, cut)
+        return fit_budget(
+            edl,
+            strategy=str(payload.get("strategy") or ""),
+            plan_builder=self._budget_plan_builder(project),
+        )
+
+    def save_brief(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        with self._planning_io_lock:
+            edl = self._read_edl_or_404(project, cut)
+            edl["brief"] = update_brief(edl.get("brief"), payload)
+            project.write_edl(cut, edl)
+        return {"ok": True, "brief": edl["brief"]}
+
+    def export_checklist(
+        self,
+        project: Project,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        edl = self._read_edl_or_404(project, cut)
+        transcript = load_transcript(project.transcript_path)
+        content_map = project.read_content_map() or None
+        budget = budget_report(
+            edl,
+            plan_builder=self._budget_plan_builder(project),
+        )
+        return build_export_checklist(
+            edl,
+            transcript_segments=transcript.segments,
+            content_map=content_map,
+            budget=budget,
+        )
+
+    @staticmethod
+    def _read_edl_or_404(project: Project, cut: str) -> dict[str, Any]:
+        try:
+            edl = project.read_edl(cut)
+        except ValueError as exc:
+            if str(exc).startswith("Cut 不存在："):
+                raise NotFoundError(str(exc)) from exc
+            raise
+        if not edl:
+            raise NotFoundError(f"Cut 没有 EDL：{cut}")
+        return edl
+
+    def _planning_model(self) -> str:
+        config = getattr(self.quality_llm, "config", None)
+        return str(getattr(config, "model", "") or "")
+
+    def _budget_plan_builder(self, project: Project):
+        transcript = self._transcript_with_source(project)
+
+        def build(candidate_edl: dict[str, Any]) -> dict[str, Any]:
+            rows = candidate_edl.get("rows") or []
+            order = candidate_edl.get("order")
+            selected = (
+                [str(item) for item in order]
+                if isinstance(order, list) and order
+                else [
+                    str(row.get("id"))
+                    for row in rows
+                    if isinstance(row, dict) and bool(row.get("checked"))
+                ]
+            )
+            if not selected:
+                return {"strategy": "token_padding", "ranges": []}
+            _edited, plan = build_plan_from_selection(
+                transcript,
+                candidate_edl,
+                strategy="token_padding",
+            )
+            apply_manual_nudges(plan, _nudges_from_rows(rows))
+            return plan
+
+        return build
+
+    # ---------- 字幕质量 ----------
+    def corrections_preview(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        rows, _ = self._correction_rows(project, cut=cut)
+        items = preview_corrections(rows, CorrectionSet.load(self._corrections_path()))
+        return {"items": items, "total": sum(item["count"] for item in items)}
+
+    def apply_dictionary_corrections(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        rows, selection = self._correction_rows(project, cut=cut)
+        correction_set = CorrectionSet.load(self._corrections_path())
+        items = preview_corrections(rows, correction_set)
+        new_rows, changeset = apply_corrections(rows, correction_set)
+        selection["rows"] = new_rows
+        project.write_edl(cut, selection)
+        save_changeset(project.dir, changeset)
+        applied = sum(item["count"] for item in items)
+        logger.info(
+            "corrections applied: project=%s changeset=%s replacements=%s",
+            project.id,
+            changeset["change_id"],
+            applied,
+        )
+        return {
+            "ok": True,
+            "changeset_id": changeset["change_id"],
+            "applied": applied,
+            "rows": new_rows,
+        }
+
+    def undo_dictionary_changeset(
+        self,
+        project: Project,
+        change_id: str,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        selection = project.read_edl(cut)
+        if not selection:
+            raise ValueError("尚未保存编辑状态，无法撤销")
+        rows = selection.get("rows")
+        if not isinstance(rows, list):
+            raise ValueError("EDL 的 rows 必须是数组")
+        restored_rows, report = undo_changeset(
+            rows,
+            load_changeset(project.dir, change_id),
+        )
+        selection["rows"] = restored_rows
+        project.write_edl(cut, selection)
+        logger.info(
+            "corrections undone: project=%s changeset=%s reverted=%s skipped=%s",
+            project.id,
+            change_id,
+            report["reverted"],
+            len(report["skipped"]),
+        )
+        return {"ok": True, **report, "rows": restored_rows}
+
+    def quality_report(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        project.read_edl(cut)
+        with self._quality_io_lock:
+            return load_report(project.dir)
+
+    def analyze_quality(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        run_ai = payload.get("ai", False)
+        if not isinstance(run_ai, bool):
+            raise ValueError("ai 必须是 JSON boolean")
+        rows = self._quality_rows(project, cut=cut)
+        issues = scan_confidence(rows)
+        reference = self._reference_path(project)
+        if reference is not None:
+            cues = parse_reference(reference.read_text(encoding="utf-8-sig"))
+            issues.extend(align_reference(rows, cues))
+        with self._quality_io_lock:
+            report = merge_report(load_report(project.dir), issues)
+            if reference is not None:
+                report["meta"]["reference_file"] = reference.name
+            save_report(project.dir, report)
+        logger.info(
+            "quality analyzed: project=%s issues=%s reference=%s ai=%s",
+            project.id,
+            len(report["issues"]),
+            reference.name if reference is not None else None,
+            run_ai,
+        )
+        if run_ai:
+            self._start_quality_ai(project, cut=cut)
+        return report
+
+    def update_quality_issue(
+        self,
+        project: Project,
+        issue_id: str,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        project.read_edl(cut)
+        status = payload.get("status")
+        if status not in {"resolved", "ignored"}:
+            raise ValueError("status 只能是 resolved 或 ignored")
+        with self._quality_io_lock:
+            report = load_report(project.dir)
+            for issue in report.get("issues") or []:
+                if str(issue.get("id") or "") != issue_id:
+                    continue
+                issue["status"] = status
+                save_report(project.dir, report)
+                return report
+        raise KeyError(issue_id)
+
+    def reference_info(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        project.read_edl(cut)
+        path = self._reference_path(project)
+        return {
+            "exists": path is not None,
+            "filename": path.name if path is not None else None,
+        }
+
+    def save_reference_path(
+        self,
+        project: Project,
+        raw_path: Any,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        project.read_edl(cut)
+        source = Path(str(raw_path or "")).expanduser().resolve()
+        if not source.is_file():
+            raise ValueError(f"参考字幕不存在：{source}")
+        target = self._reference_target(project, source.name)
+        shutil.copyfile(source, target)
+        logger.info("reference imported: project=%s filename=%s", project.id, target.name)
+        return {"ok": True, "path": str(target), **self.reference_info(project, cut=cut)}
+
+    def save_reference_upload(
+        self,
+        project: Project,
+        filename: str,
+        body_stream,
+        content_length: int,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        project.read_edl(cut)
+        target = self._reference_target(project, filename)
+        if content_length <= 0:
+            raise ValueError("上传内容为空")
+        temporary = target.with_name(f".{target.name}.{time.time_ns()}.tmp")
+        remaining = content_length
+        try:
+            with temporary.open("wb") as file_obj:
+                while remaining > 0:
+                    chunk = body_stream.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError("上传中断")
+                    file_obj.write(chunk)
+                    remaining -= len(chunk)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        logger.info("reference uploaded: project=%s filename=%s", project.id, target.name)
+        return {"ok": True, "path": str(target), **self.reference_info(project, cut=cut)}
+
+    def _start_quality_ai(self, project: Project, *, cut: str = "default") -> None:
+        if not self.quality_llm.available():
+            raise ValueError("缺少 LLM API Key，无法运行 AI 复核")
+
+        def _run() -> None:
+            try:
+                rows = self._quality_rows(project, cut=cut)
+                with self._quality_io_lock:
+                    report = load_report(project.dir)
+                correction_set = CorrectionSet.load(self._corrections_path())
+                corrections_rights = [
+                    str(pair["right"])
+                    for pair in correction_set.pairs
+                    if pair.get("right")
+                ]
+                findings, changeset, new_issues = review_quality(
+                    rows,
+                    report["issues"],
+                    chat_json_fn=self.quality_llm.chat_json,
+                    assemble_prompt_fn=lambda: self.prompt_store.assemble(
+                        "quality_review"
+                    ),
+                    known_terms=self._known_quality_terms(),
+                    corrections_rights=corrections_rights,
+                )
+                changeset_path: Path | None = None
+                applied_segment_ids: set[str] = set()
+                if changeset is not None and changeset.get("changes"):
+                    with self._quality_io_lock:
+                        selection_rows, selection = self._correction_rows(project, cut=cut)
+                        pending_changes = {
+                            str(change.get("segment_id") or ""): change
+                            for change in changeset["changes"]
+                        }
+                        updated_rows = copy.deepcopy(selection_rows)
+                        for row in updated_rows:
+                            segment_id = str(
+                                row.get("id", row.get("segment_id", ""))
+                            )
+                            change = pending_changes.get(segment_id)
+                            if (
+                                change is None
+                                or row.get("text") != change.get("old")
+                            ):
+                                continue
+                            row["text"] = str(change.get("new") or "")
+                            applied_segment_ids.add(segment_id)
+                        applied_changes = [
+                            change
+                            for change in changeset["changes"]
+                            if str(change.get("segment_id") or "")
+                            in applied_segment_ids
+                        ]
+                        if applied_changes:
+                            applied_count = sum(
+                                1
+                                for finding in findings
+                                if finding.get("verdict") == "auto_fix"
+                                and str(finding.get("segment_id") or "")
+                                in applied_segment_ids
+                            )
+                            changeset["changes"] = applied_changes
+                            changeset["label"] = (
+                                f"AI 自动纠错 {applied_count} 处"
+                            )
+                            selection["rows"] = updated_rows
+                            project.write_edl(cut, selection)
+                            changeset_path = save_changeset(
+                                project.dir,
+                                changeset,
+                            )
+                        else:
+                            changeset = None
+
+                skipped_auto_keys = {
+                    (
+                        str(finding.get("segment_id") or ""),
+                        str(finding.get("span_text") or ""),
+                    )
+                    for finding in findings
+                    if finding.get("verdict") == "auto_fix"
+                    and str(finding.get("segment_id") or "")
+                    not in applied_segment_ids
+                }
+                for issue in report["issues"]:
+                    issue_key = (
+                        str(issue.get("segment_id") or ""),
+                        str((issue.get("span") or {}).get("text") or ""),
+                    )
+                    if issue_key in skipped_auto_keys:
+                        issue["status"] = "open"
+
+                reviewed_status = {
+                    (
+                        str(issue.get("segment_id") or ""),
+                        str(issue.get("kind") or ""),
+                        str((issue.get("span") or {}).get("text") or ""),
+                    ): str(issue.get("status") or "open")
+                    for issue in report["issues"]
+                }
+                ok_review_reasons = {
+                    (
+                        str(finding.get("segment_id") or ""),
+                        "low_confidence",
+                        str(finding.get("span_text") or ""),
+                    ): str(finding.get("reason") or "")
+                    for finding in findings
+                    if finding.get("verdict") == "ok"
+                }
+                with self._quality_io_lock:
+                    latest = load_report(project.dir)
+                    for issue in latest.get("issues") or []:
+                        key = (
+                            str(issue.get("segment_id") or ""),
+                            str(issue.get("kind") or ""),
+                            str((issue.get("span") or {}).get("text") or ""),
+                        )
+                        if (
+                            issue.get("status", "open") == "open"
+                            and reviewed_status.get(key) == "resolved"
+                        ):
+                            issue["status"] = "resolved"
+                            ok_reason = ok_review_reasons.get(key)
+                            if ok_reason:
+                                issue["reason"] = (
+                                    f"{str(issue.get('reason') or '')}"
+                                    f"；AI 复核通过：{ok_reason}"
+                                )
+                    refreshed = merge_report(
+                        latest,
+                        [*latest["issues"], *new_issues],
+                    )
+                    refreshed["meta"]["ai_findings"] = findings
+                    if changeset_path is not None and changeset is not None:
+                        refreshed["meta"]["ai_changeset_id"] = changeset["change_id"]
+                    save_report(project.dir, refreshed)
+                done: dict[str, Any] = {
+                    "status": "done",
+                    "finding_count": len(findings),
+                    "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+                if changeset_path is not None and changeset is not None:
+                    done["changeset_id"] = changeset["change_id"]
+                project.update_state(quality_ai=done)
+                logger.info(
+                    "quality AI done: project=%s findings=%s auto_changeset=%s",
+                    project.id,
+                    len(findings),
+                    done.get("changeset_id"),
+                )
+            except Exception as exc:  # noqa: BLE001 - 后台任务异常落回 state。
+                logger.exception("quality AI failed: project=%s", project.id)
+                project.update_state(
+                    quality_ai={
+                        "status": "error",
+                        "error": _redact_known_secrets(str(exc)),
+                    }
+                )
+
+        thread = threading.Thread(
+            target=_run,
+            daemon=True,
+            name=f"quality-ai-{project.id}",
+        )
+        with self._lock:
+            quality_key = f"{project.id}:{cut}"
+            existing = self._quality_threads.get(quality_key)
+            if existing and existing.is_alive():
+                raise ValueError("该项目的 AI 质检任务已在运行")
+            self._quality_threads[quality_key] = thread
+            project.update_state(
+                quality_ai={
+                    "status": "running",
+                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+            )
+            try:
+                thread.start()
+            except Exception:
+                self._quality_threads.pop(quality_key, None)
+                raise
+
+    # ---------- AI 句内气口复核 ----------
+    def start_filler_sweep(
+        self,
+        project: Project,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        project.read_edl(cut)
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        if not self.quality_llm.available():
+            raise ValueError("缺少 LLM API Key，无法运行 AI 气口复核")
+
+        sweep_key = f"{project.id}:{cut}"
+        with self._lock:
+            existing = self._filler_sweep_threads.get(sweep_key)
+            if existing and existing.is_alive():
+                raise ValueError("该 Cut 的 AI 气口复核任务已在运行")
+
+        def _run() -> None:
+            try:
+                rows = self._filler_sweep_rows(project, cut=cut)
+                system = self.prompt_store.assemble(FILLER_SWEEP_MODE)
+                system = system.replace("{{USER_BRIEF}}", "")
+                user = "\n".join(
+                    f"[{row['id']}] {join_tokens(row['tokens'])}"
+                    for row in rows
+                )
+                if rows:
+                    raw = self.quality_llm.chat_json(system, user)
+                    suggestions, dropped = self._parse_filler_sweep(raw, rows)
+                else:
+                    suggestions, dropped = [], 0
+                done = {
+                    "status": "done",
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "suggestions": suggestions,
+                    "dropped": dropped,
+                }
+                self._set_ai_state(project, FILLER_SWEEP_MODE, done)
+                logger.info(
+                    "filler sweep done: project=%s cut=%s suggestions=%s dropped=%s",
+                    project.id,
+                    cut,
+                    len(suggestions),
+                    dropped,
+                )
+            except Exception as exc:  # noqa: BLE001 - 后台任务异常落回 state。
+                logger.exception(
+                    "filler sweep failed: project=%s cut=%s",
+                    project.id,
+                    cut,
+                )
+                self._set_ai_state(
+                    project,
+                    FILLER_SWEEP_MODE,
+                    {
+                        "status": "error",
+                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "error": _redact_known_secrets(str(exc)),
+                    },
+                )
+
+        thread = threading.Thread(
+            target=_run,
+            daemon=True,
+            name=f"filler-sweep-{project.id}-{cut}",
+        )
+        with self._lock:
+            existing = self._filler_sweep_threads.get(sweep_key)
+            if existing and existing.is_alive():
+                raise ValueError("该 Cut 的 AI 气口复核任务已在运行")
+            self._filler_sweep_threads[sweep_key] = thread
+            self._set_ai_state(
+                project,
+                FILLER_SWEEP_MODE,
+                {
+                    "status": "running",
+                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                },
+            )
+            try:
+                thread.start()
+            except Exception:
+                self._filler_sweep_threads.pop(sweep_key, None)
+                raise
+        logger.info("filler sweep started: project=%s cut=%s", project.id, cut)
+        return {
+            "ok": True,
+            "mode": FILLER_SWEEP_MODE,
+            "status": "running",
+        }
+
+    def filler_sweep_report(
+        self,
+        project: Project,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        project.read_edl(cut)
+        entry = (
+            (project.read_state().get("ai") or {}).get(FILLER_SWEEP_MODE)
+            or {}
+        )
+        if not entry:
+            return {
+                "status": "idle",
+                "suggestions": [],
+                "dropped": 0,
+            }
+        return dict(entry)
+
+    # ---------- 导出 ----------
+    def _update_cut_export_state(
+        self,
+        project: Project,
+        cut: str,
+        export_state: dict[str, Any],
+        *,
+        pacing: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        entry = {"cut": cut, **export_state}
+        with self._lock:
+            state = project.read_state()
+            exports_by_cut = dict(state.get("exports_by_cut") or {})
+            exports_by_cut[cut] = entry
+            patch: dict[str, Any] = {
+                "export": entry,
+                "exports_by_cut": exports_by_cut,
+            }
+            if pacing is not None:
+                patch["pacing"] = pacing
+            project.update_state(**patch)
+        return entry
+
+    def start_export(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        project.read_edl(cut)
+        export_key = f"{project.id}:{cut}"
+        with self._lock:
+            thread = self._export_threads.get(export_key)
+            if thread and thread.is_alive():
+                raise ValueError("导出任务已在运行")
+
+        # 解析并前置校验 v2 导出参数（错误立即返回 400）
+        raw_speed = payload.get("speed")
+        if raw_speed is None and isinstance(payload.get("pacing"), dict):
+            raw_speed = payload["pacing"].get("speed")
+        speed = validate_speed(raw_speed if raw_speed is not None else 1.0)
+        raw_mode = payload.get("mode")
+        if raw_mode is not None and str(raw_mode) not in {"smartcut", "direct_copy", "reencode"}:
+            raise ValueError(f"未知导出模式：{raw_mode!r}")
+        if abs(speed - 1.0) > 1e-6:
+            export_mode: str | None = validate_speed_with_mode(speed, str(raw_mode) if raw_mode else None)
+        else:
+            export_mode = str(raw_mode) if raw_mode else None
+
+        max_inter_gap_ms = payload.get("max_inter_gap_ms")
+        max_intra_gap_ms = payload.get("max_intra_gap_ms")
+        if max_inter_gap_ms is not None:
+            max_inter_gap_ms = int(max_inter_gap_ms)
+        if max_intra_gap_ms is not None:
+            max_intra_gap_ms = int(max_intra_gap_ms)
+
+        normalize_lufs_raw = payload.get("normalize_lufs")
+        normalize_lufs: float | None = None
+        if isinstance(normalize_lufs_raw, bool):
+            normalize_lufs = -16.0 if normalize_lufs_raw else None
+        elif normalize_lufs_raw is not None:
+            normalize_lufs = float(normalize_lufs_raw)
+        true_peak_dbtp = float(payload.get("true_peak_dbtp", -3.0))
+        pcm_crossfade_raw = payload.get("pcm_crossfade_ms")
+        pcm_crossfade_ms: float | None = float(pcm_crossfade_raw) if pcm_crossfade_raw is not None else None
+
+        raw_qa_mode = payload.get("qa_mode")
+        parsed_qa_mode: str | None = None
+        if raw_qa_mode is not None and str(raw_qa_mode).strip() != "":
+            parsed_qa_mode = str(raw_qa_mode).strip().lower()
+            if parsed_qa_mode not in {"fast", "full", "none"}:
+                raise ValueError(f"未知 qa_mode：{raw_qa_mode!r}")
+        if "run_qa" in payload and payload["run_qa"] is False:
+            qa_mode = "none"
+        elif parsed_qa_mode is not None:
+            qa_mode = parsed_qa_mode
+        elif payload.get("run_qa"):
+            qa_mode = "fast"
+        else:
+            qa_mode = "none"
+        brand_id = str(payload["brand_id"]).strip() if payload.get("brand_id") else None
+
+        plan_payload = dict(payload)
+        if "pacing" not in plan_payload and abs(speed - 1.0) > 1e-6:
+            plan_payload["pacing"] = {"speed": speed}
+        if "gap_compact" not in plan_payload and (max_inter_gap_ms is not None or max_intra_gap_ms is not None):
+            plan_payload["gap_compact"] = {
+                "enabled": True,
+                "max_inter_gap_ms": max_inter_gap_ms or 280,
+                "max_intra_gap_ms": max_intra_gap_ms or 180,
+            }
+        # 若调用方仅传导出选项而未传 rows，复用当前已保存的 EDL rows
+        if not plan_payload.get("rows"):
+            saved_edl = project.read_edl(cut)
+            if saved_edl and isinstance(saved_edl.get("rows"), list):
+                plan_payload["rows"] = saved_edl["rows"]
+
+        plan_result = self.save_plan(project, plan_payload, cut=cut)
+        plan = plan_result["plan"]
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        job_id = f"exp_{stamp}_{uuid.uuid4().hex[:6]}"
+        exports_dir = project.cut_exports_dir(cut)
+        output_video = exports_dir / f"edited-{stamp}.mp4"
+        output_srt = exports_dir / f"edited-{stamp}.srt"
+        versioned_handoff = exports_dir / f"handoff-{stamp}.json"
+        latest_handoff = project.cut_dir(cut) / "handoff.json"
+        work_dir = exports_dir / f"segments-{stamp}"
+        rows = project.read_edl(cut).get("rows") or []
+        source_transcript = self._transcript_with_source(project)
+        transcript = apply_editor_rows(source_transcript, rows) if rows else source_transcript
+        self._update_cut_export_state(
+            project,
+            cut,
+            {"status": "running", "job_id": job_id, "started_at": stamp, "speed": speed, "qa_mode": qa_mode},
+        )
+
+        def _run() -> None:
+            use_speed = abs(speed - 1.0) > 1e-6
+            use_pcm_master = bool(normalize_lufs is not None or pcm_crossfade_ms is not None)
+            audio_master_result: AudioMasterResult | None = None
+            export_warnings: list[str] = []
+            try:
+                source = project.source_path
+                if source is None or not source.exists():
+                    raise RuntimeError("源媒体不存在")
+                work_dir.mkdir(parents=True, exist_ok=True)
+                stage_video = (work_dir / "stage_cut.mp4") if (use_speed or use_pcm_master) else output_video
+                manifest = export_video_plan(
+                    source,
+                    plan,
+                    stage_video,
+                    work_dir=work_dir / "cut_work",
+                    mode=export_mode,
+                )
+                # direct-copy 会在成功自检后写回 actual_ranges；持久化后再生成字幕。
+                write_json(project.cut_clip_plan_path(cut), plan)
+
+                current_video = stage_video
+                stage_probe = _safe_probe_media(stage_video)
+                if use_speed:
+                    paced_video = (work_dir / "stage_paced.mp4") if use_pcm_master else output_video
+                    _studio_apply_speed(
+                        current_video,
+                        paced_video,
+                        speed=speed,
+                        has_video=stage_probe.has_video if stage_probe else True,
+                        has_audio=stage_probe.has_audio if stage_probe else True,
+                        include_audio=not use_pcm_master,
+                    )
+                    current_video = paced_video
+
+                if use_pcm_master:
+                    state_now = project.read_state()
+                    src_meta = state_now.get("source") if isinstance(state_now.get("source"), dict) else {}
+                    audio_src = Path(str(src_meta.get("audio_path") or src_meta.get("original_path") or source))
+                    audio_probe = _safe_probe_media(audio_src) if audio_src.is_file() else None
+                    if audio_probe is not None and audio_probe.has_audio:
+                        fade_ms = float(pcm_crossfade_ms) if pcm_crossfade_ms is not None else 6.0
+                        pcm48_wav = ensure_source_pcm48k(audio_src, project.dir / "audio_48k.wav")
+                        ranges = list(plan.get("actual_ranges") or plan.get("ranges") or [])
+                        assembled_wav = assemble_pcm_segments(
+                            pcm48_wav,
+                            ranges,
+                            work_dir / "assembled_48k.wav",
+                            fade_ms=fade_ms,
+                            speed=speed,
+                            work_dir=work_dir / "pcm_work",
+                        )
+                        target_dur_s = max(0.05, ffprobe_duration_ms(current_video) / 1000.0)
+                        master_m4a = work_dir / "master.m4a"
+                        if normalize_lufs is not None:
+                            try:
+                                audio_master_result = master_audio_linear(
+                                    assembled_wav,
+                                    master_m4a,
+                                    target_duration_s=target_dur_s,
+                                    config=AudioMasterConfig(
+                                        fade_ms=fade_ms,
+                                        target_lufs=normalize_lufs,
+                                        true_peak_dbtp=true_peak_dbtp,
+                                    ),
+                                    work_dir=work_dir / "master_work",
+                                )
+                                export_warnings.extend(audio_master_result.warnings)
+                            except ValueError as exc:
+                                export_warnings.append(f"响度归一化跳过：{exc}")
+                                _studio_encode_pcm_aac(assembled_wav, master_m4a, target_duration_s=target_dur_s)
+                        else:
+                            _studio_encode_pcm_aac(assembled_wav, master_m4a, target_duration_s=target_dur_s)
+                        if stage_probe is None or stage_probe.has_video:
+                            _studio_mux_av(current_video, master_m4a, output_video)
+                        else:
+                            shutil.copy2(master_m4a, output_video)
+                    else:
+                        export_warnings.append("源媒体不含音轨，已跳过 48kHz PCM 母带")
+                        if current_video != output_video:
+                            shutil.copy2(current_video, output_video)
+
+                if use_speed:
+                    write_retimed_srt(transcript, plan, output_srt, speed=speed)
+                else:
+                    write_srt(transcript, plan, output_srt)
+
+                sem_raw = self._read_semantic_review_raw(project, cut=cut)
+                src_probe = _safe_probe_media(source)
+                ed_probe = _safe_probe_media(output_video)
+                handoff_payload = build_handoff_v1(
+                    project,
+                    cut=cut,
+                    edited_transcript=transcript,
+                    clip_plan=plan,
+                    output_video=output_video,
+                    output_srt=output_srt,
+                    speed=speed,
+                    audio_master=audio_master_result,
+                    semantic_review_result=sem_raw,
+                    source_probe=src_probe,
+                    edited_probe=ed_probe,
+                    brand_id=brand_id,
+                    max_inter_gap_ms=max_inter_gap_ms,
+                    max_intra_gap_ms=max_intra_gap_ms,
+                    command="studio export",
+                )
+                write_handoff_v1(handoff_payload, versioned_handoff, latest_handoff)
+
+                qa_summary: dict[str, Any] | None = None
+                if qa_mode in {"fast", "full"} and ed_probe is not None:
+                    qa_raw = run_export_qa(
+                        output_video,
+                        handoff=handoff_payload,
+                        mode=qa_mode,  # type: ignore[arg-type]
+                        asr_runner=(
+                            self._asr_dispatcher.for_project(project.id, update_last_meta=False)
+                            if qa_mode == "full"
+                            else None
+                        ),
+                        work_dir=work_dir / "qa_work",
+                    )
+                    qa_path = project.cut_dir(cut) / "qa_report.json"
+                    atomic_write_json(qa_path, qa_raw)
+                    qc_patch = {**qa_raw, "report_path": str(qa_path)}
+                    update_handoff_qc(latest_handoff, machine_qc=qc_patch)
+                    update_handoff_qc(versioned_handoff, machine_qc=qc_patch)
+                    qa_summary = _normalize_qa_response(qa_raw)
+
+                final_dur_ms = (
+                    ed_probe.duration_ms
+                    if ed_probe is not None and ed_probe.duration_ms > 0
+                    else manifest.get("duration_ms")
+                )
+                export_state: dict[str, Any] = {
+                    "status": "done",
+                    "cut": cut,
+                    "job_id": job_id,
+                    "video": str(output_video),
+                    "video_name": output_video.name,
+                    "srt": str(output_srt),
+                    "srt_name": output_srt.name,
+                    "handoff_path": str(latest_handoff),
+                    "handoff_versioned_path": str(versioned_handoff),
+                    "duration_ms": final_dur_ms,
+                    "range_count": manifest.get("range_count"),
+                    "speed": speed,
+                    "brand_id": brand_id,
+                    "audio": audio_master_result.to_dict() if audio_master_result is not None else handoff_payload["audio"],
+                    "qa": qa_summary,
+                    "warnings": export_warnings,
+                    "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+                self._update_cut_export_state(project, cut, export_state, pacing={"speed": speed})
+            except Exception as exc:  # noqa: BLE001 - 后台导出线程需把异常落回 state。
+                logger.exception("export %s failed", project.id)
+                self._update_cut_export_state(
+                    project,
+                    cut,
+                    {
+                        "status": "error",
+                        "cut": cut,
+                        "job_id": job_id,
+                        "error": _redact_known_secrets(str(exc)),
+                    },
+                )
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        thread = threading.Thread(target=_run, daemon=True, name=f"export-{project.id}-{cut}")
+        with self._lock:
+            self._export_threads[export_key] = thread
+        thread.start()
+        return {
+            "ok": True,
+            "cut": cut,
+            "job_id": job_id,
+            "status": "running",
+            "qa_mode": qa_mode,
+            "export": {"status": "running", "cut": cut, "job_id": job_id, "qa_mode": qa_mode},
+        }
+
+    # ---------- V2：说话人管理 ----------
+    def _speakers_path(self, project: Project) -> Path:
+        return project.dir / "speakers.json"
+
+    def _read_speaker_overrides(self, project: Project) -> dict[str, dict[str, Any]]:
+        path = self._speakers_path(project)
+        if not path.is_file():
+            return {}
+        try:
+            data = read_json(path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {}
+        items = data.get("speakers") if isinstance(data, dict) else data
+        result: dict[str, dict[str, Any]] = {}
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict) and entry.get("speaker_id"):
+                    sid = _normalize_speaker_id(entry["speaker_id"])
+                    result[sid] = {
+                        "speaker_id": sid,
+                        "label": str(entry.get("label") or "").strip(),
+                        "role": str(entry.get("role") or "").strip(),
+                    }
+        return result
+
+    def project_speakers(self, project: Project) -> dict[str, Any]:
+        overrides = self._read_speaker_overrides(project)
+        stats: dict[str, dict[str, Any]] = {}
+        total_ms = 0
+        if project.transcript_path.is_file():
+            try:
+                transcript = load_transcript(project.transcript_path)
+                for seg in transcript.segments:
+                    sid = _normalize_speaker_id(seg.speaker_id)
+                    dur = max(0, seg.end_ms - seg.start_ms)
+                    total_ms += dur
+                    bucket = stats.setdefault(sid, {"speaking_ms": 0, "segment_count": 0})
+                    bucket["speaking_ms"] += dur
+                    bucket["segment_count"] += 1
+            except Exception:  # noqa: BLE001
+                pass
+
+        for sid in overrides:
+            stats.setdefault(sid, {"speaking_ms": 0, "segment_count": 0})
+
+        ordered_ids = sorted(stats.keys())
+        speakers: list[dict[str, Any]] = []
+        for idx, sid in enumerate(ordered_ids, start=1):
+            ov = overrides.get(sid) or {}
+            speaking_ms = int(stats[sid]["speaking_ms"])
+            seg_count = int(stats[sid]["segment_count"])
+            ratio = round(speaking_ms / total_ms, 4) if total_ms > 0 else 0.0
+            label = ov.get("label") or f"说话人 {idx}"
+            role = ov.get("role") or ("host" if idx == 1 else "guest")
+            speakers.append(
+                {
+                    "speaker_id": sid,
+                    "label": label,
+                    "role": role,
+                    "speaking_ms": speaking_ms,
+                    "segment_count": seg_count,
+                    "ratio": ratio,
+                }
+            )
+        return {"ok": True, "speakers": speakers}
+
+    def save_project_speakers(self, project: Project, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_list = payload.get("speakers")
+        if not isinstance(raw_list, list):
+            raise ValueError("speakers 必须是数组")
+        overrides = self._read_speaker_overrides(project)
+        for item in raw_list:
+            if not isinstance(item, dict) or not str(item.get("speaker_id") or "").strip():
+                raise ValueError("每条 speaker 记录必须包含非空 speaker_id")
+            sid = _normalize_speaker_id(item["speaker_id"])
+            entry = dict(overrides.get(sid) or {"speaker_id": sid, "label": "", "role": ""})
+            if "label" in item and item["label"] is not None:
+                entry["label"] = str(item["label"]).strip()
+            if "role" in item and item["role"] is not None:
+                entry["role"] = str(item["role"]).strip()
+            overrides[sid] = entry
+        atomic_write_json(
+            self._speakers_path(project),
+            {
+                "updated_at": _utc_now_iso(),
+                "speakers": list(overrides.values()),
+            },
+        )
+        return self.project_speakers(project)
+
+    # ---------- V2：多遍重读择优 ----------
+    def _retake_report_path(self, project: Project, *, cut: str = "default") -> Path:
+        return project.cut_dir(cut) / "retake_report.json"
+
+    def run_retake_align(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        project.read_edl(cut)
+        transcript = load_transcript(project.transcript_path)
+
+        script = payload.get("script")
+        min_score = float(payload.get("min_score", 0.60))
+        later_bonus = float(payload.get("later_bonus", 0.06))
+        target_cut = payload.get("target_cut")
+        apply_flag = bool(payload.get("apply", True))
+
+        if script is not None and (
+            (isinstance(script, str) and script.strip())
+            or (isinstance(script, (list, dict)) and bool(script))
+        ):
+            aligned = align_retakes_with_script(
+                transcript,
+                script,
+                min_score=min_score,
+                later_bonus=later_bonus,
+            )
+            script_lines_map = {
+                line.id: line.text for line in parse_script_lines(script)
+            }
+            ui_clusters = _build_retake_clusters_for_ui(
+                transcript,
+                aligned["report"],
+                script_lines_map=script_lines_map,
+            )
+            review_needed = list(aligned["report"].get("review_needed") or [])
+        else:
+            aligned = detect_scriptless_retakes(transcript)
+            ui_clusters = _build_retake_clusters_for_ui(transcript, aligned["report"])
+            review_needed = []
+
+        effective_cut = cut
+        with self._planning_io_lock:
+            base_edl = project.read_edl(cut)
+            merged_edl, word_changes = _merge_retake_edl(
+                transcript,
+                base_edl,
+                aligned["edl"],
+                mode=str(aligned["report"].get("mode") or "scriptless"),
+            )
+            current_sha = self._transcript_sha256(project)
+            if current_sha:
+                merged_edl["transcript_sha256"] = current_sha
+
+            if target_cut is not None and str(target_cut).strip():
+                effective_cut = str(target_cut).strip()
+                if project.cut_dir(effective_cut).exists():
+                    raise ConflictError(f"Cut 已存在：{effective_cut}")
+                edl_doc = {**merged_edl, "source": "retake_align"}
+                project.create_cut(effective_cut, None, edl_doc)
+            elif apply_flag:
+                edl_doc = {**merged_edl, "source": "retake_align"}
+                project.write_edl(cut, edl_doc)
+
+        stored_report = {
+            **aligned["report"],
+            "clusters": ui_clusters,
+            "review_needed": review_needed,
+            "cut": effective_cut,
+            "updated_at": _utc_now_iso(),
+        }
+        write_retake_report(stored_report, self._retake_report_path(project, cut=effective_cut))
+        ui_rows = self._build_ui_rows_for_edl(project, transcript, merged_edl)
+        return {
+            "ok": True,
+            "mode": stored_report.get("mode"),
+            "cut": effective_cut,
+            "applied": bool(apply_flag or (target_cut is not None and str(target_cut).strip())),
+            "clusters": ui_clusters,
+            "review_needed": review_needed,
+            "word_changes": word_changes,
+            "rows": ui_rows,
+            "order": list(merged_edl.get("order") or []),
+            "report": stored_report,
+        }
+
+    def retake_report(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        path = self._retake_report_path(project, cut=cut)
+        if not path.is_file():
+            return {
+                "ok": True,
+                "mode": None,
+                "cut": cut,
+                "clusters": [],
+                "review_needed": [],
+            }
+        try:
+            data = read_json(path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {"ok": True, "mode": None, "cut": cut, "clusters": [], "review_needed": []}
+        if not isinstance(data, dict):
+            return {"ok": True, "mode": None, "cut": cut, "clusters": [], "review_needed": []}
+        return {
+            "ok": True,
+            "mode": data.get("mode"),
+            "cut": cut,
+            "clusters": list(data.get("clusters") or []),
+            "review_needed": list(data.get("review_needed") or []),
+            "report": data,
+        }
+
+    # ---------- V2：独立语义反审员 ----------
+    def _semantic_review_path(self, project: Project, *, cut: str = "default") -> Path:
+        return project.cut_dir(cut) / "semantic_review.json"
+
+    def _read_semantic_review_raw(self, project: Project, *, cut: str = "default") -> dict[str, Any] | None:
+        path = self._semantic_review_path(project, cut=cut)
+        if not path.is_file():
+            return None
+        try:
+            data = read_json(path)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    def _semantic_prompt_text(self) -> str:
+        candidate = self.prompts_dir / "semantic-review.md"
+        if candidate.is_file():
+            text = candidate.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        return _DEFAULT_SEMANTIC_REVIEW_PROMPT
+
+    def get_semantic_review(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        with self._planning_io_lock:
+            raw = self._read_semantic_review_raw(project, cut=cut)
+        if raw is None:
+            return {
+                "status": "idle",
+                "verdict": None,
+                "checked_at": None,
+                "model": None,
+                "items": [],
+                "issues": [],
+            }
+        edl_rows: list[dict[str, Any]] | None = None
+        try:
+            edl = project.read_edl(cut)
+            if isinstance(edl, dict) and isinstance(edl.get("rows"), list):
+                edl_rows = edl["rows"]
+        except ValueError:
+            edl_rows = None
+        raw_items = raw.get("items")
+        if isinstance(raw_items, list) and raw_items:
+            items = _enrich_semantic_items_token_ranges(raw_items, edl_rows=edl_rows)
+        else:
+            items = _normalize_semantic_issues_for_ui(raw.get("issues") or [], edl_rows=edl_rows)
+        return {
+            "status": str(raw.get("status") or "done"),
+            "verdict": raw.get("verdict"),
+            "checked_at": raw.get("checked_at"),
+            "model": raw.get("model"),
+            "reason": raw.get("reason"),
+            "error": raw.get("error"),
+            "items": items,
+            "issues": list(raw.get("issues") or []),
+        }
+
+    def start_semantic_review(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        transcript = load_transcript(project.transcript_path)
+        selection = project.read_edl(cut)
+        if not selection or not isinstance(selection.get("rows"), list):
+            selection = {"rows": _editor_rows_from_transcript(transcript), "order": []}
+
+        auto_apply = bool(payload.get("auto_apply", False))
+        sync_mode = bool(payload.get("sync", False))
+        policy = SemanticReviewPolicy(
+            max_repairs=int(payload.get("max_repairs", 2)),
+            max_restore_ids=int(payload.get("max_restore_ids", 12)),
+            max_restore_seconds=float(payload.get("max_restore_seconds", 30.0)),
+        )
+        initial = build_semantic_review_payload(
+            transcript,
+            selection,
+            context_padding=policy.context_padding_segments,
+        )
+        report_path = self._semantic_review_path(project, cut=cut)
+        if not initial["gaps"] and not initial["token_cuts"]:
+            done_doc = {
+                "schema_version": "talkcut.semantic_review/v1",
+                "status": "done",
+                "verdict": "pass",
+                "checked_at": _utc_now_iso(),
+                "model": None,
+                "skipped_reason": "no_edits",
+                "items": [],
+                "issues": [],
+                "issues_found": 0,
+                "auto_restored_ids": [],
+            }
+            atomic_write_json(report_path, done_doc)
+            return {"ok": True, **self.get_semantic_review(project, cut=cut)}
+
+        if not self.quality_llm.available():
+            raise ValueError("缺少 LLM API Key，无法运行独立语义反审")
+
+        sem_key = f"{project.id}:{cut}"
+        with self._lock:
+            existing = self._semantic_threads.get(sem_key)
+            if existing and existing.is_alive():
+                raise ConflictError("该 Cut 的语义反审任务已在运行")
+
+        def _execute() -> dict[str, Any]:
+            try:
+                res = run_semantic_review(
+                    transcript,
+                    selection,
+                    chat_json_fn=self.quality_llm.chat_json,
+                    assemble_prompt_fn=self._semantic_prompt_text,
+                    auto_apply=auto_apply,
+                    policy=policy,
+                )
+                changeset_ids: list[str] = []
+                if auto_apply:
+                    with self._planning_io_lock:
+                        for cs in res.get("changesets") or []:
+                            save_changeset(project.dir, cs)
+                            if cs.get("change_id"):
+                                changeset_ids.append(str(cs["change_id"]))
+                        if res.get("auto_restored_ids") or changeset_ids:
+                            project.write_edl(cut, res["selection"])
+
+                raw_issues = list(res.get("issues") or [])
+                edl_for_ranges = res.get("selection") if isinstance(res.get("selection"), dict) else selection
+                ui_items = _normalize_semantic_issues_for_ui(
+                    raw_issues,
+                    edl_rows=edl_for_ranges.get("rows") if isinstance(edl_for_ranges, dict) else None,
+                )
+                doc = {
+                    "schema_version": "talkcut.semantic_review/v1",
+                    "status": "done",
+                    "verdict": res["verdict"],
+                    "checked_at": _utc_now_iso(),
+                    "model": self._planning_model() or None,
+                    "reason": res.get("reason"),
+                    "rounds": res.get("rounds", 1),
+                    "items": ui_items,
+                    "issues": raw_issues,
+                    "issues_found": len(raw_issues),
+                    "auto_restored_ids": list(res.get("auto_restored_ids") or []),
+                    "changeset_ids": changeset_ids,
+                }
+                with self._planning_io_lock:
+                    atomic_write_json(report_path, doc)
+                handoff_path = project.cut_dir(cut) / "handoff.json"
+                if handoff_path.is_file():
+                    try:
+                        update_handoff_qc(
+                            handoff_path,
+                            semantic_review={**doc, "report_path": str(report_path)},
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                return doc
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("semantic review failed: project=%s cut=%s", project.id, cut)
+                err_doc = {
+                    "schema_version": "talkcut.semantic_review/v1",
+                    "status": "error",
+                    "verdict": None,
+                    "checked_at": _utc_now_iso(),
+                    "model": self._planning_model() or None,
+                    "error": _redact_known_secrets(str(exc)),
+                    "items": [],
+                    "issues": [],
+                }
+                with self._planning_io_lock:
+                    atomic_write_json(report_path, err_doc)
+                return err_doc
+
+        if sync_mode:
+            _execute()
+            return {"ok": True, **self.get_semantic_review(project, cut=cut)}
+
+        with self._planning_io_lock:
+            atomic_write_json(
+                report_path,
+                {
+                    "schema_version": "talkcut.semantic_review/v1",
+                    "status": "running",
+                    "verdict": None,
+                    "checked_at": None,
+                    "model": self._planning_model() or None,
+                    "items": [],
+                    "issues": [],
+                },
+            )
+        thread = threading.Thread(target=_execute, daemon=True, name=f"semantic-{project.id}-{cut}")
+        with self._lock:
+            self._semantic_threads[sem_key] = thread
+        thread.start()
+        return {"ok": True, "status": "running"}
+
+    def resolve_semantic_item(
+        self,
+        project: Project,
+        item_id: str,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in {"restore", "dismiss", "ignore"}:
+            raise ValueError("action 只能是 restore 或 dismiss")
+        report_path = self._semantic_review_path(project, cut=cut)
+        transcript = load_transcript(project.transcript_path) if project.transcript_path.is_file() else None
+
+        with self._planning_io_lock:
+            raw = self._read_semantic_review_raw(project, cut=cut)
+            if raw is None:
+                raise NotFoundError("尚未生成语义反审报告")
+
+            current_edl = project.read_edl(cut)
+            edl_rows = current_edl.get("rows") if isinstance(current_edl, dict) and isinstance(current_edl.get("rows"), list) else None
+            raw_items = raw.get("items")
+            if isinstance(raw_items, list) and raw_items:
+                items = _enrich_semantic_items_token_ranges(raw_items, edl_rows=edl_rows)
+            else:
+                items = _normalize_semantic_issues_for_ui(raw.get("issues") or [], edl_rows=edl_rows)
+            target_item = next(
+                (it for it in items if isinstance(it, dict) and str(it.get("id")) == item_id),
+                None,
+            )
+            if target_item is None:
+                raise NotFoundError(f"语义反审条目不存在：{item_id}")
+
+            changeset_id: str | None = None
+            latest_edl = current_edl
+            if action == "restore":
+                if transcript is None:
+                    raise ValueError("字幕尚未就绪")
+                selection = self._read_edl_or_404(project, cut)
+                resolved_token_cuts = _resolve_current_token_cuts(target_item, selection.get("rows") or [])
+                restore_issue = {
+                    "kind": target_item.get("kind") or target_item.get("risk_type") or "reference",
+                    "severity": target_item.get("severity") or "high",
+                    "summary": target_item.get("reason") or "",
+                    "evidence_segment_ids": list(target_item.get("evidence_segment_ids") or []),
+                    "restore_segment_ids": list(
+                        target_item.get("restore_segment_ids")
+                        if target_item.get("restore_segment_ids") is not None
+                        else target_item.get("segment_ids") or []
+                    ),
+                    "restore_token_cuts": resolved_token_cuts,
+                }
+                next_sel, changeset, manual_reason = apply_semantic_restores(
+                    transcript,
+                    selection,
+                    [restore_issue],
+                    policy=SemanticReviewPolicy(),
+                )
+                if manual_reason is not None:
+                    raise ValueError(manual_reason)
+                if changeset is not None:
+                    save_changeset(project.dir, changeset)
+                    changeset_id = str(changeset.get("change_id") or "")
+                current_sha = self._transcript_sha256(project)
+                if current_sha:
+                    next_sel["transcript_sha256"] = current_sha
+                project.write_edl(cut, next_sel)
+                latest_edl = next_sel
+                target_item["status"] = "restored"
+                if changeset_id:
+                    target_item["changeset_id"] = changeset_id
+            else:
+                target_item["status"] = "dismissed"
+
+            raw["items"] = items
+            raw["updated_at"] = _utc_now_iso()
+            atomic_write_json(report_path, raw)
+            report = self.get_semantic_review(project, cut=cut)
+            ui_rows = (
+                self._build_ui_rows_for_edl(project, transcript, latest_edl)
+                if transcript is not None
+                else list((latest_edl or {}).get("rows") or [])
+            )
+            latest_order = list((latest_edl or {}).get("order") or [])
+
+        return {
+            "ok": True,
+            "item": target_item,
+            "changeset_id": changeset_id,
+            "report": report,
+            "rows": ui_rows,
+            "order": latest_order,
+        }
+
+    # ---------- V2：导出回检 QA ----------
+    def _qa_report_path(self, project: Project, *, cut: str = "default") -> Path:
+        return project.cut_dir(cut) / "qa_report.json"
+
+    def get_qa_report(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        path = self._qa_report_path(project, cut=cut)
+        if not path.is_file():
+            return {
+                "status": "pending",
+                "mode": None,
+                "checked_at": None,
+                "decode_ok": None,
+                "corrupt_frames": 0,
+                "measured_lufs": None,
+                "measured_true_peak_dbtp": None,
+                "loudness_ok": None,
+                "seam_asr_checked": 0,
+                "seam_suspect_cuts": [],
+                "warnings": [],
+            }
+        try:
+            raw = read_json(path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {
+                "status": "pending",
+                "mode": None,
+                "checked_at": None,
+                "decode_ok": None,
+                "corrupt_frames": 0,
+                "measured_lufs": None,
+                "measured_true_peak_dbtp": None,
+                "loudness_ok": None,
+                "seam_asr_checked": 0,
+                "seam_suspect_cuts": [],
+                "warnings": [],
+            }
+        return _normalize_qa_response(raw if isinstance(raw, dict) else {})
+
+    def run_qa(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        mode = str(payload.get("mode") or "fast").strip().lower()
+        if mode not in {"fast", "full"}:
+            raise ValueError(f"mode 只能是 fast 或 full，收到：{mode!r}")
+        window_ms = int(payload.get("seam_window_ms", payload.get("window_ms", 1500)))
+        max_seams = int(payload.get("max_seams", 60))
+
+        handoff_path = project.cut_dir(cut) / "handoff.json"
+        handoff_data: dict[str, Any] | None = None
+        if handoff_path.is_file():
+            loaded = read_json(handoff_path)
+            if isinstance(loaded, dict):
+                handoff_data = loaded
+
+        video_path = _resolve_studio_export_video(project, cut, handoff_data, payload.get("video_path"))
+        qa_raw = run_export_qa(
+            video_path,
+            handoff=handoff_data,
+            mode=mode,  # type: ignore[arg-type]
+            asr_runner=(
+                self._asr_dispatcher.for_project(project.id, update_last_meta=False)
+                if mode == "full"
+                else None
+            ),
+            window_ms=window_ms,
+            max_seams=max_seams,
+        )
+        qa_path = self._qa_report_path(project, cut=cut)
+        atomic_write_json(qa_path, qa_raw)
+        if handoff_path.is_file():
+            try:
+                update_handoff_qc(
+                    handoff_path,
+                    machine_qc={**qa_raw, "report_path": str(qa_path)},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        normalized = _normalize_qa_response(qa_raw)
+        with self._lock:
+            state = project.read_state()
+            exports_by_cut = dict(state.get("exports_by_cut") or {})
+            cut_exp = dict(exports_by_cut.get(cut) or {})
+            cut_exp["cut"] = cut
+            cut_exp["qa"] = normalized
+            exports_by_cut[cut] = cut_exp
+            top_exp = dict(state.get("export") or {})
+            if not top_exp or top_exp.get("cut", "default") == cut:
+                top_exp["qa"] = normalized
+                project.update_state(export=top_exp, exports_by_cut=exports_by_cut)
+            else:
+                project.update_state(exports_by_cut=exports_by_cut)
+        return {"ok": True, **normalized}
+
+    # ---------- V2：品牌预设与送入 video-polish ----------
+    def list_brand_presets(self) -> dict[str, Any]:
+        brands_raw = list_brands()
+        items: list[dict[str, Any]] = []
+        for entry in brands_raw:
+            bid = str(entry["brand_id"])
+            try:
+                prof = load_brand_profile(bid)
+            except Exception:  # noqa: BLE001
+                prof = {}
+            palette = prof.get("palette") if isinstance(prof.get("palette"), dict) else {}
+            camera = prof.get("camera") if isinstance(prof.get("camera"), dict) else {}
+            items.append(
+                {
+                    "id": bid,
+                    "brand_id": bid,
+                    "name": str(entry.get("display_name") or bid),
+                    "display_name": str(entry.get("display_name") or bid),
+                    "source": entry.get("source", "builtin"),
+                    "revision": entry.get("revision", 1),
+                    "palette": {
+                        "accent": palette.get("accent", "#E5A84B"),
+                        "primary": palette.get("primary", "#D4AF37"),
+                        "bg": palette.get("bg_dark", "#0E0D0C"),
+                    },
+                    "interview_auto_camera": bool(camera.get("interview_auto_camera", False)),
+                    "interview_default_tier": str(camera.get("interview_default_tier", "light-director")),
+                }
+            )
+        return {"ok": True, "brands": items}
+
+    def _polish_status_path(self, project: Project, *, cut: str = "default") -> Path:
+        return project.cut_dir(cut) / "polish" / "studio_polish_status.json"
+
+    def get_polish_status(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        handoff_path = project.cut_dir(cut) / "handoff.json"
+        status_path = self._polish_status_path(project, cut=cut)
+        if status_path.is_file():
+            try:
+                data = read_json(status_path)
+                if isinstance(data, dict):
+                    return {"ok": True, "handoff_ready": handoff_path.is_file(), **data}
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+
+        polish_dir = project.cut_dir(cut) / "polish"
+        manifest_path = polish_dir / "polish_manifest.json"
+        sheet_path = polish_dir / "画面文字编订.md"
+        board_path = polish_dir / "review" / "index.html"
+        if manifest_path.is_file():
+            return {
+                "ok": True,
+                "status": "done",
+                "stage": "board" if board_path.is_file() else "render",
+                "handoff_ready": handoff_path.is_file(),
+                "manifest_path": str(manifest_path),
+                "copy_sheet_path": str(sheet_path) if sheet_path.is_file() else None,
+                "review_board_path": str(board_path) if board_path.is_file() else None,
+                "review_board_url": f"/media/{project.id}/polish/{cut}/review/index.html" if board_path.is_file() else None,
+                "interview_camera_prompt": None,
+            }
+        if sheet_path.is_file():
+            return {
+                "ok": True,
+                "status": "waiting_copy_gate",
+                "stage": "copy_gate",
+                "handoff_ready": handoff_path.is_file(),
+                "copy_sheet_path": str(sheet_path),
+                "review_board_path": None,
+                "review_board_url": None,
+                "interview_camera_prompt": None,
+            }
+        return {
+            "ok": True,
+            "status": "idle",
+            "stage": None,
+            "handoff_ready": handoff_path.is_file(),
+            "copy_sheet_path": None,
+            "review_board_path": None,
+            "review_board_url": None,
+            "interview_camera_prompt": None,
+        }
+
+    def start_polish_handoff(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        handoff_path = project.cut_dir(cut) / "handoff.json"
+        if not handoff_path.is_file():
+            raise ValueError(f"Cut {cut} 尚未产出 handoff.json，请先执行导出")
+
+        aspect = str(payload.get("aspect") or "9:16")
+        brand_id = str(payload["brand_id"]).strip() if payload.get("brand_id") else None
+        framing = str(payload.get("framing") or "auto")
+        if framing not in {"auto", "center", "light-director", "heavy-director"}:
+            raise ValueError(f"未知 framing 模式：{framing!r}")
+        with_broll = bool(payload.get("with_broll", False))
+        export_nle = payload.get("export_nle") or []
+        if not isinstance(export_nle, list):
+            raise ValueError("export_nle 必须是数组")
+        stop_at = str(payload.get("stop_at") or "copy_gate").strip().lower()
+        if stop_at not in {"copy_gate", "render_board"}:
+            raise ValueError("stop_at 只能是 copy_gate 或 render_board")
+        allow_unconfirmed = bool(payload.get("allow_unconfirmed_copy", False))
+        force_init = bool(payload.get("force_init", False))
+        sync_mode = bool(payload.get("sync", stop_at == "copy_gate"))
+
+        polish_key = f"{project.id}:{cut}"
+        with self._lock:
+            existing = self._polish_threads.get(polish_key)
+            if existing and existing.is_alive():
+                raise ConflictError("该 Cut 的 video-polish 任务已在运行")
+
+        status_path = self._polish_status_path(project, cut=cut)
+
+        def _write_status(doc: dict[str, Any]) -> dict[str, Any]:
+            full = {**doc, "updated_at": _utc_now_iso()}
+            atomic_write_json(status_path, full)
+            return full
+
+        def _find_existing_broll_plan() -> Path | None:
+            cut_dir = project.cut_dir(cut)
+            polish_dir = cut_dir / "polish"
+            for cand in (
+                cut_dir / "broll" / "broll_plan.json",
+                polish_dir / "broll_plan.json",
+                cut_dir / "broll_plan.json",
+            ):
+                if cand.is_file():
+                    return cand
+            return None
+
+        def _execute() -> dict[str, Any]:
+            orch = PolishOrchestrator(repo_root=_REPO_ROOT)
+            try:
+                polish_dir = project.cut_dir(cut) / "polish"
+                existing_sheet = polish_dir / "画面文字编订.md"
+                existing_spec = polish_dir / "polish_spec.json"
+                existing_cam = polish_dir / "camera_plan.json"
+                need_init = force_init or not existing_sheet.is_file() or not existing_spec.is_file()
+
+                if need_init:
+                    _write_status(
+                        {
+                            "status": "running",
+                            "stage": "init",
+                            "copy_sheet_path": None,
+                            "review_board_path": None,
+                            "review_board_url": None,
+                            "interview_camera_prompt": None,
+                        }
+                    )
+                    init_res = orch.init_project(
+                        handoff_path,
+                        aspect=aspect,
+                        framing=framing,
+                        brand=brand_id,
+                    )
+                    rec = init_res.get("framing_recommendation") or {}
+                    interview_prompt = rec if rec.get("needs_user_prompt") else None
+                    copy_sheet_path = init_res.get("copy_sheet_path")
+                    camera_plan_path = init_res.get("camera_plan_path")
+                else:
+                    copy_sheet_path = str(existing_sheet)
+                    camera_plan_path = str(existing_cam) if existing_cam.is_file() else None
+                    prev_status = self.get_polish_status(project, cut=cut)
+                    interview_prompt = prev_status.get("interview_camera_prompt")
+
+                broll_plan_path: str | None = None
+                existing_broll = _find_existing_broll_plan()
+                if with_broll:
+                    if not force_init and existing_broll is not None:
+                        broll_plan_path = str(existing_broll)
+                    else:
+                        broll_res = plan_broll(
+                            handoff_path=handoff_path,
+                            project_dir=project.cut_dir(cut),
+                            offline=True,
+                            repo_root=_REPO_ROOT,
+                        )
+                        broll_plan_path = broll_res.get("plan_path")
+                elif existing_broll is not None:
+                    broll_plan_path = str(existing_broll)
+
+                if stop_at == "copy_gate":
+                    return _write_status(
+                        {
+                            "status": "waiting_copy_gate",
+                            "stage": "copy_gate",
+                            "resumed": not need_init,
+                            "copy_sheet_path": copy_sheet_path,
+                            "camera_plan_path": camera_plan_path,
+                            "broll_plan_path": broll_plan_path,
+                            "review_board_path": None,
+                            "review_board_url": None,
+                            "interview_camera_prompt": interview_prompt,
+                        }
+                    )
+
+                _write_status(
+                    {
+                        "status": "running",
+                        "stage": "render",
+                        "resumed": not need_init,
+                        "copy_sheet_path": copy_sheet_path,
+                        "camera_plan_path": camera_plan_path,
+                        "broll_plan_path": broll_plan_path,
+                        "review_board_path": None,
+                        "review_board_url": None,
+                        "interview_camera_prompt": interview_prompt,
+                    }
+                )
+                try:
+                    render_res = orch.render(
+                        handoff_path,
+                        aspect=aspect,
+                        framing=framing,
+                        brand=brand_id,
+                        export_nle_formats=[str(f) for f in export_nle],
+                        allow_unconfirmed_copy=allow_unconfirmed,
+                    )
+                except PolishError as exc:
+                    if "Gate 2" in str(exc):
+                        return _write_status(
+                            {
+                                "status": "waiting_copy_gate",
+                                "stage": "copy_gate",
+                                "resumed": not need_init,
+                                "copy_sheet_path": copy_sheet_path,
+                                "camera_plan_path": camera_plan_path,
+                                "broll_plan_path": broll_plan_path,
+                                "review_board_path": None,
+                                "review_board_url": None,
+                                "interview_camera_prompt": interview_prompt,
+                                "message": str(exc),
+                            }
+                        )
+                    raise
+                rb = ((render_res.get("manifest") or {}).get("outputs") or {}).get("review_board") or {}
+                rb_rel = rb.get("html_rel_path")
+                rb_abs = str((project.cut_dir(cut) / "polish" / rb_rel).resolve()) if rb_rel else None
+                rb_url = f"/media/{project.id}/polish/{cut}/{rb_rel}" if rb_rel else None
+                return _write_status(
+                    {
+                        "status": "done",
+                        "stage": "board" if rb_rel else "render",
+                        "resumed": not need_init,
+                        "manifest_path": render_res.get("manifest_path"),
+                        "copy_sheet_path": copy_sheet_path,
+                        "camera_plan_path": camera_plan_path,
+                        "broll_plan_path": broll_plan_path,
+                        "review_board_path": rb_abs,
+                        "review_board_url": rb_url,
+                        "interview_camera_prompt": interview_prompt,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("polish handoff failed: project=%s cut=%s", project.id, cut)
+                return _write_status(
+                    {
+                        "status": "error",
+                        "stage": "error",
+                        "error": _redact_known_secrets(str(exc)),
+                        "copy_sheet_path": None,
+                        "review_board_path": None,
+                        "review_board_url": None,
+                        "interview_camera_prompt": None,
+                    }
+                )
+
+        if sync_mode:
+            done_state = _execute()
+            return {"ok": done_state.get("status") != "error", **done_state}
+
+        running_state = _write_status(
+            {
+                "status": "running",
+                "stage": "init",
+                "copy_sheet_path": None,
+                "review_board_path": None,
+                "review_board_url": None,
+                "interview_camera_prompt": None,
+            }
+        )
+        thread = threading.Thread(target=_execute, daemon=True, name=f"polish-{project.id}-{cut}")
+        with self._lock:
+            self._polish_threads[polish_key] = thread
+        thread.start()
+        return {"ok": True, **running_state}
+
+    # ---------- AI ----------
+    def start_ai(self, project: Project, payload: dict[str, Any], *, cut: str = "default") -> dict[str, Any]:
+        project.read_edl(cut)
+        mode = str(payload.get("mode") or "koubo_tighten")
+        if mode in RETIRED_AI_MODES:
+            raise GoneError(f"{mode} 已并入 AI 出剪辑方案")
+        if mode not in AI_MODES:
+            raise ValueError(f"未知 AI 模式：{mode}")
+        if not self.selector.available():
+            raise ValueError("缺少 LLM API Key，无法运行 AI 选段")
+        if not project.transcript_ready():
+            raise ValueError("字幕尚未就绪")
+        with self._lock:
+            thread = self._ai_threads.get(f"{project.id}:{cut}:{mode}")
+            if thread and thread.is_alive():
+                raise ValueError("该模式的 AI 任务已在运行")
+        brief = str(payload.get("brief") or "")
+        target_duration = str(payload.get("target_duration") or "")
+        self._set_ai_state(project, mode, {"status": "running", "started_at": time.strftime("%H:%M:%S")})
+
+        def _run() -> None:
+            try:
+                transcript = load_transcript(project.transcript_path)
+                suggestion = self.selector.suggest(transcript, mode, brief=brief, target_duration=target_duration)
+                path = save_suggestion(project.ai_dir, suggestion)
+                self._set_ai_state(
+                    project,
+                    mode,
+                    {
+                        "status": "done",
+                        "file": str(path),
+                        "warnings": suggestion.warnings,
+                        "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001 - AI 线程异常落回 state 供前端展示。
+                logger.exception("ai %s/%s failed", project.id, mode)
+                self._set_ai_state(project, mode, {"status": "error", "error": _redact_known_secrets(str(exc))})
+
+        thread = threading.Thread(target=_run, daemon=True, name=f"ai-{project.id}-{cut}-{mode}")
+        with self._lock:
+            self._ai_threads[f"{project.id}:{cut}:{mode}"] = thread
+        thread.start()
+        return {"ok": True, "mode": mode, "status": "running"}
+
+    def ai_suggestion(self, project: Project, mode: str, *, cut: str = "default") -> dict[str, Any]:
+        project.read_edl(cut)
+        if mode == FILLER_SWEEP_MODE:
+            return self.filler_sweep_report(project, cut=cut)
+        if mode in RETIRED_AI_MODES:
+            raise GoneError(f"{mode} 已并入 AI 出剪辑方案")
+        entry = (project.read_state().get("ai") or {}).get(mode) or {}
+        if entry.get("status") != "done" or not entry.get("file"):
+            return {"mode": mode, "status": entry.get("status", "idle"), "error": entry.get("error")}
+        payload = read_json(Path(entry["file"]))
+        payload["status"] = "done"
+        return payload
+
+    def _auto_ai(self, project: Project) -> None:
+        """ASR 完成后自动跑一次口播精剪；成功且用户尚未手动选择时，作为默认勾选。"""
+        if not self.selector.available():
+            raise RuntimeError("缺少 LLM API Key")
+        transcript = load_transcript(project.transcript_path)
+        suggestion = self.selector.suggest(transcript, "koubo_tighten")
+        path = save_suggestion(project.ai_dir, suggestion)
+        self._set_ai_state(
+            project,
+            "koubo_tighten",
+            {"status": "done", "file": str(path), "warnings": suggestion.warnings, "auto": True},
+        )
+        if not project.read_edl("default"):
+            keeps = set(suggestion.payload.get("keep_segment_ids") or [])
+            reasons = {item["segment_id"]: item for item in suggestion.payload.get("decisions") or []}
+            rows = [
+                {"id": segment.id, "checked": segment.id in keeps, "text": segment.text}
+                for segment in transcript.segments
+            ]
+            auto_edl: dict[str, Any] = {
+                "rows": rows,
+                "source": "auto_ai",
+                "reasons_available": bool(reasons),
+            }
+            current_sha = self._transcript_sha256(project)
+            if current_sha:
+                auto_edl["transcript_sha256"] = current_sha
+            project.write_edl("default", auto_edl)
+
+    # ---------- 内部 ----------
+    def _filler_sweep_rows(
+        self,
+        project: Project,
+        *,
+        cut: str,
+    ) -> list[dict[str, Any]]:
+        transcript = load_transcript(project.transcript_path)
+        editor = build_editor_state(
+            transcript,
+            transcript_path=str(project.transcript_path),
+            source_video=self._source_str(project),
+        )
+        rows = editor["rows"]
+        self._apply_saved_selection(project, rows, cut=cut)
+        return [
+            row
+            for row in rows
+            if row.get("checked")
+            and row.get("has_word_timestamps")
+            and row.get("tokens")
+        ]
+
+    def _parse_filler_sweep(
+        self,
+        raw: Any,
+        rows: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int]:
+        if not isinstance(raw, dict) or not isinstance(raw.get("cuts"), list):
+            raise ValueError("AI 气口复核返回值必须包含 cuts 数组")
+
+        rows_by_id = {str(row["id"]): row for row in rows}
+        occupied_by_id = {
+            segment_id: self._filler_sweep_occupied_tokens(row)
+            for segment_id, row in rows_by_id.items()
+        }
+        coverage_by_id: dict[str, set[int]] = {
+            segment_id: set()
+            for segment_id in rows_by_id
+        }
+        blocked_segment_ids: set[str] = set()
+        suggestions: list[dict[str, Any]] = []
+        dropped = 0
+
+        for item in raw["cuts"]:
+            if not isinstance(item, dict):
+                dropped += 1
+                continue
+            segment_id = str(item.get("segment_id") or "")
+            row = rows_by_id.get(segment_id)
+            if row is None or segment_id in blocked_segment_ids:
+                dropped += 1
+                continue
+            span_text = item.get("span_text")
+            if not isinstance(span_text, str) or not span_text:
+                dropped += 1
+                continue
+
+            tokens = row["tokens"]
+            matched = sanitize_cut(
+                tokens,
+                span_text,
+                occupied=occupied_by_id[segment_id],
+            )
+            if matched is None:
+                dropped += 1
+                continue
+            start_token, end_token = matched
+            if start_token == 0 and end_token == len(tokens) - 1:
+                dropped += 1
+                continue
+
+            token_indexes = set(range(start_token, end_token + 1))
+            occupied_by_id[segment_id].update(token_indexes)
+            coverage_by_id[segment_id].update(token_indexes)
+            suggestions.append(
+                {
+                    "segment_id": segment_id,
+                    "start_token": start_token,
+                    "end_token": end_token,
+                    "kind": "ai",
+                    "text": join_tokens(tokens[start_token : end_token + 1]),
+                }
+            )
+            if len(coverage_by_id[segment_id]) * 2 <= len(tokens):
+                continue
+
+            removed_count = sum(
+                1
+                for suggestion in suggestions
+                if suggestion["segment_id"] == segment_id
+            )
+            suggestions = [
+                suggestion
+                for suggestion in suggestions
+                if suggestion["segment_id"] != segment_id
+            ]
+            dropped += removed_count
+            blocked_segment_ids.add(segment_id)
+
+        return suggestions, dropped
+
+    @staticmethod
+    def _filler_sweep_occupied_tokens(row: dict[str, Any]) -> set[int]:
+        token_count = len(row.get("tokens") or [])
+        occupied: set[int] = set()
+        if token_count <= 0:
+            return occupied
+
+        trim = row.get("trim")
+        if isinstance(trim, dict):
+            try:
+                trim_start = int(trim.get("start_token", 0))
+                trim_end = int(trim.get("end_token", token_count - 1))
+            except (TypeError, ValueError):
+                trim_start, trim_end = 0, token_count - 1
+            trim_start = max(0, trim_start)
+            trim_end = min(token_count - 1, trim_end)
+            if trim_start <= trim_end:
+                occupied.update(range(0, trim_start))
+                occupied.update(range(trim_end + 1, token_count))
+
+        for cut in row.get("cuts") or []:
+            if not isinstance(cut, dict):
+                continue
+            try:
+                start = int(cut.get("start_token"))
+                end = int(cut.get("end_token"))
+            except (TypeError, ValueError):
+                continue
+            if start > end:
+                start, end = end, start
+            start = max(0, min(token_count - 1, start))
+            end = max(0, min(token_count - 1, end))
+            occupied.update(range(start, end + 1))
+        return occupied
+
+    def _corrections_path(self) -> Path:
+        return self.workspace.root / "_settings" / "corrections.json"
+
+    def _quality_rows(self, project: Project, *, cut: str = "default") -> list[dict[str, Any]]:
+        """以 transcript 的时间/token 为底，叠加 selection 的当前文字。"""
+        if not project.transcript_path.is_file():
+            raise ValueError("字幕尚未就绪")
+        transcript = read_json(project.transcript_path)
+        segments = transcript.get("segments")
+        if not isinstance(segments, list):
+            raise ValueError("transcript.json 的 segments 必须是数组")
+        current_text: dict[str, str] = {}
+        selection = project.read_edl(cut)
+        if selection:
+            for row in selection.get("rows") or []:
+                if isinstance(row, dict) and row.get("id") is not None:
+                    current_text[str(row["id"])] = str(row.get("text") or "")
+        rows = copy.deepcopy([row for row in segments if isinstance(row, dict)])
+        for row in rows:
+            segment_id = str(row.get("id", row.get("segment_id", "")))
+            if segment_id in current_text:
+                row["text"] = current_text[segment_id]
+        return rows
+
+    def _reference_path(self, project: Project) -> Path | None:
+        candidates = sorted(
+            (
+                path
+                for path in project.dir.glob("reference.*")
+                if path.is_file() and path.suffix.lower() in {".srt", ".vtt"}
+            ),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+        return candidates[0] if candidates else None
+
+    @staticmethod
+    def _reference_target(project: Project, filename: str) -> Path:
+        safe_name = Path(filename).name
+        suffix = Path(safe_name).suffix
+        if not safe_name or suffix.lower() not in {".srt", ".vtt"}:
+            raise ValueError("参考字幕只支持 SRT/VTT")
+        return project.dir / f"reference{suffix}"
+
+    def _known_quality_terms(self) -> list[str]:
+        try:
+            vocabulary = self.vocabulary()
+        except (ValueError, VocabularyError) as exc:
+            logger.warning("quality AI: vocabulary unavailable: %s", exc)
+            return []
+        return [
+            str(item["text"])
+            for item in vocabulary.get("items") or []
+            if isinstance(item, dict) and item.get("text")
+        ]
+
+    def _correction_rows(
+        self,
+        project: Project,
+        *,
+        cut: str = "default",
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        selection = project.read_edl(cut)
+        if selection:
+            if not isinstance(selection, dict):
+                raise ValueError("EDL 必须是 JSON 对象")
+            rows = selection.get("rows")
+            if not isinstance(rows, list):
+                raise ValueError("EDL 的 rows 必须是数组")
+            return rows, selection
+
+        rows = self.editor_state(project, cut=cut)["rows"]
+        return rows, {"rows": rows}
+
+    def _ai_overview(self, project: Project) -> dict[str, Any]:
+        state = project.read_state().get("ai") or {}
+        overview: dict[str, Any] = {"available": self.selector.available(), "modes": {}}
+        for mode in [*AI_MODES, FILLER_SWEEP_MODE]:
+            entry = dict(state.get(mode) or {})
+            entry.pop("file", None)
+            overview["modes"][mode] = entry or {"status": "idle"}
+        return overview
+
+    def _apply_saved_selection(
+        self,
+        project: Project,
+        rows: list[dict[str, Any]],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        saved_edl = project.read_edl(cut)
+        decisions = self._koubo_decisions(project)
+        current_sha = self._transcript_sha256(project)
+        edl_sha = saved_edl.get("transcript_sha256") if isinstance(saved_edl, dict) else None
+        if (
+            saved_edl
+            and current_sha
+            and isinstance(edl_sha, str)
+            and edl_sha
+            and edl_sha != current_sha
+        ):
+            # 转写指纹已变化，重建干净 EDL，避免旧分句文本/词级索引错套新字幕。
+            rebuilt: dict[str, Any] = {
+                "rows": [
+                    {"id": row["id"], "checked": True, "text": row["text"]}
+                    for row in rows
+                ],
+                "order": [],
+                "transcript_sha256": current_sha,
+                "transcript_reset": True,
+                "reset_reason": "transcript_sha256_mismatch",
+            }
+            for meta_key in ("label", "brief", "pacing", "gap_compact"):
+                if meta_key in saved_edl:
+                    rebuilt[meta_key] = saved_edl[meta_key]
+            project.write_edl(cut, rebuilt)
+            clip_plan_path = project.cut_clip_plan_path(cut)
+            if clip_plan_path.is_file():
+                clip_plan_path.unlink(missing_ok=True)
+            for row in rows:
+                row["checked"] = True
+            saved_edl = rebuilt
+        elif saved_edl:
+            saved = {str(row.get("id")): row for row in (saved_edl.get("rows") or [])}
+            ordered_ids = set(saved_edl.get("order") or [])
+            for row in rows:
+                update = saved.get(row["id"])
+                if update is not None:
+                    row["checked"] = (
+                        row["id"] in ordered_ids
+                        if ordered_ids
+                        else bool(update.get("checked", row["checked"]))
+                    )
+                    row["text"] = str(update.get("text", row["text"]))
+                    if update.get("trim"):
+                        row["trim"] = update["trim"]
+                    if update.get("nudge"):
+                        row["nudge"] = update["nudge"]
+                    if "cuts" in update:
+                        row["cuts"] = update["cuts"]
+                    role = update.get("role")
+                    if role in EDL_ROLES:
+                        row["role"] = role
+                    if isinstance(update.get("locked"), bool):
+                        row["locked"] = update["locked"]
+        for row in rows:
+            decision = decisions.get(row["id"])
+            if decision:
+                row["ai_keep"] = decision.get("keep")
+                row["ai_reason"] = decision.get("reason")
+                row["ai_labels"] = decision.get("labels") or []
+        return saved_edl
+
+    def _topic_slicing_topic(self, project: Project, topic_id: str) -> dict[str, Any]:
+        suggestions = sorted(
+            (path for path in project.ai_dir.glob("topic_slicing-*.json") if path.is_file()),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+        if not suggestions:
+            raise ValueError("没有可用的 topic_slicing 建议")
+        payload = read_json(suggestions[0])
+        for topic in payload.get("topics") or []:
+            if isinstance(topic, dict) and str(topic.get("topic_id") or "") == topic_id:
+                return topic
+        raise ValueError(f"topic_slicing 建议中不存在主题：{topic_id}")
+
+    def _koubo_decisions(self, project: Project) -> dict[str, dict[str, Any]]:
+        entry = (project.read_state().get("ai") or {}).get("koubo_tighten") or {}
+        if entry.get("status") != "done" or not entry.get("file"):
+            return {}
+        try:
+            payload = read_json(Path(entry["file"]))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return {str(item.get("segment_id")): item for item in payload.get("decisions") or []}
+
+    def _set_ai_state(self, project: Project, mode: str, entry: dict[str, Any]) -> None:
+        state = project.read_state()
+        ai_state = state.get("ai") or {}
+        ai_state[mode] = entry
+        if entry.get("status") == "done" and state.get("ai_warning"):
+            # 之前自动 AI 失败留下的警告在任一 AI 运行成功后即失效，随手清掉，
+            # 否则编辑器每次加载都会复播旧错误。
+            project.update_state(ai=ai_state, ai_warning=None)
+        else:
+            project.update_state(ai=ai_state)
+
+    def _source_str(self, project: Project) -> str | None:
+        source = project.source_path
+        return str(source) if source else None
+
+    def _transcript_with_source(self, project: Project):
+        transcript = load_transcript(project.transcript_path)
+        source = self._source_str(project)
+        if source:
+            transcript = type(transcript)(
+                source_video=source,
+                duration_ms=transcript.duration_ms,
+                selected_segment_ids=transcript.selected_segment_ids,
+                segments=transcript.segments,
+            )
+        return transcript
+
+    def _frames(self, project: Project, strategy: str) -> list[AudioFrame]:
+        if strategy not in FRAME_STRATEGIES:
+            return []
+        return self._frames_for(project)
+
+    def _frames_for(self, project: Project) -> list[AudioFrame]:
+        cached = self._frames_cache.get(project.id)
+        if cached is not None:
+            return cached
+        wav = project.analysis_wav_path
+        if not wav.exists():
+            raise ValueError("分析音频缺失，请先重跑流水线")
+        frames = load_rms_frames(wav, frame_ms=10)
+        self._frames_cache[project.id] = frames
+        return frames
+
+    def rms_slice(
+        self,
+        project: Project,
+        start_ms: int,
+        end_ms: int,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        """给微调面板的波形条：区间内 10ms 步长的归一化 RMS。"""
+        project.read_edl(cut)
+        if end_ms <= start_ms:
+            raise ValueError("end_ms 必须大于 start_ms")
+        if end_ms - start_ms > 120_000:
+            raise ValueError("波形区间过长（上限 120s）")
+        frames = [
+            frame for frame in self._frames_for(project)
+            if frame.start_ms >= start_ms - 10 and frame.start_ms < end_ms
+        ]
+        amplitudes = [10 ** (frame.rms_db / 20) for frame in frames]
+        peak = max(amplitudes, default=0.0) or 1.0
+        return {
+            "start_ms": frames[0].start_ms if frames else start_ms,
+            "end_ms": end_ms,
+            "step_ms": 10,
+            "values": [round(value / peak, 4) for value in amplitudes],
+        }
+
+    def _vad(self, project: Project, strategy: str):
+        if strategy != "vad_snap":
+            return None
+        if not project.vad_path.exists():
+            raise ValueError("VAD 数据缺失，请先重跑流水线")
+        return load_vad(project.vad_path)
+
+
+def _format_studio_cuts(raw_cuts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    formatted: list[dict[str, Any]] = []
+    for idx, c in enumerate(raw_cuts):
+        if not isinstance(c, dict):
+            continue
+        timeline_ms = int(c.get("at_ms", c.get("timeline_ms", 0)) or 0)
+        src_out = int(c.get("source_out_ms", 0) or 0)
+        src_in = int(c.get("source_in_ms", 0) or 0)
+        raw_kind = str(c.get("kind") or "sentence_cut")
+        formatted.append(
+            {
+                **c,
+                "cut_index": int(c.get("cut_index", idx)),
+                "timeline_ms": timeline_ms,
+                "source_out_ms": src_out,
+                "source_in_ms": src_in,
+                "gap_removed_ms": max(0, src_in - src_out),
+                "prev_segment_id": c.get("left_segment_id"),
+                "next_segment_id": c.get("right_segment_id"),
+                "kind": raw_kind,
+                "seam_fade_ms": int(c.get("splice_fade_ms", c.get("seam_fade_ms", 6)) or 6),
+            }
+        )
+    return formatted
+
+
+def _safe_probe_media(path: Path | None):
+    if path is None or not path.is_file():
+        return None
+    try:
+        return probe_media(path)
+    except Exception:  # noqa: BLE001 - 单测桩文件或无媒体流时优雅回退
+        return None
+
+
+def _studio_apply_speed(
+    input_video: Path,
+    output_video: Path,
+    *,
+    speed: float,
+    has_video: bool,
+    has_audio: bool,
+    include_audio: bool = True,
+    timeout_seconds: int = 1800,
+) -> None:
+    ffmpeg = resolve_media_tool("ffmpeg")
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", str(input_video)]
+    vf = build_video_speed_filter(speed) if has_video else None
+    af = build_audio_speed_filter(speed) if (has_audio and include_audio) else None
+    if has_video:
+        if vf:
+            cmd.extend(["-vf", vf])
+        enc = pick_video_encoder(ffmpeg)
+        cmd.extend(["-c:v", enc])
+        if enc == "libx264":
+            cmd.extend(["-preset", "fast", "-crf", "18"])
+        elif enc == "h264_videotoolbox":
+            cmd.extend(["-q:v", "65"])
+        cmd.extend(["-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"])
+    else:
+        cmd.append("-vn")
+    if has_audio and include_audio:
+        if af:
+            cmd.extend(["-af", af])
+        cmd.extend(["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"])
+    else:
+        cmd.append("-an")
+    cmd.extend(["-movflags", "+faststart", str(output_video)])
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_seconds)
+    if proc.returncode != 0 or not output_video.is_file():
+        tail = "\n".join((proc.stderr or "").strip().splitlines()[-10:])
+        raise RuntimeError(f"保音高微加速转码失败（speed={speed}, exit {proc.returncode}）：{tail}")
+
+
+def _studio_encode_pcm_aac(
+    assembled_wav: Path,
+    output_m4a: Path,
+    *,
+    target_duration_s: float,
+    timeout_seconds: int = 600,
+) -> None:
+    ffmpeg = resolve_media_tool("ffmpeg")
+    af = f"apad,atrim=duration={max(0.05, target_duration_s):.9f},asetpts=N/SR/TB"
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(assembled_wav),
+        "-af",
+        af,
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "256k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        str(output_m4a),
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_seconds)
+    if proc.returncode != 0 or not output_m4a.is_file():
+        tail = "\n".join((proc.stderr or "").strip().splitlines()[-10:])
+        raise RuntimeError(f"48kHz PCM 拼轨 AAC 编码失败（exit {proc.returncode}）：{tail}")
+
+
+def _studio_mux_av(
+    video_path: Path,
+    audio_path: Path,
+    output_path: Path,
+    *,
+    timeout_seconds: int = 600,
+) -> None:
+    ffmpeg = resolve_media_tool("ffmpeg")
+    tmp_out = output_path.with_name(f".{output_path.stem}.mux{output_path.suffix}")
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(video_path),
+        "-i",
+        str(audio_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "copy",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        str(tmp_out),
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_seconds)
+        if proc.returncode != 0 or not tmp_out.is_file():
+            tail = "\n".join((proc.stderr or "").strip().splitlines()[-10:])
+            raise RuntimeError(f"音视频母带合轨失败（exit {proc.returncode}）：{tail}")
+        os.replace(tmp_out, output_path)
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+
+
+def _resolve_studio_export_video(
+    project: Project,
+    cut: str,
+    handoff: dict[str, Any] | None,
+    explicit_video: Any = None,
+) -> Path:
+    if explicit_video:
+        p = Path(str(explicit_video)).expanduser().resolve()
+        if p.is_file():
+            return p
+        raise ValueError(f"指定视频不存在：{p}")
+    if isinstance(handoff, dict):
+        rel = (handoff.get("edited") or {}).get("video_rel_path")
+        if rel:
+            cand = (project.cut_dir(cut) / str(rel)).resolve()
+            if cand.is_file():
+                return cand
+    exports_dir = project.cut_exports_dir(cut)
+    if exports_dir.is_dir():
+        mp4s = sorted(
+            (p for p in exports_dir.glob("edited-*.mp4") if p.is_file()),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+        if mp4s:
+            return mp4s[0]
+    state = project.read_state()
+    cut_exp = (state.get("exports_by_cut") or {}).get(cut)
+    if isinstance(cut_exp, dict) and cut_exp.get("video"):
+        cand = Path(str(cut_exp["video"])).expanduser().resolve()
+        if cand.is_file():
+            return cand
+    # 严禁跨 Cut 兜底错读其他 Cut 的成片：仅当旧版 state["export"].video 确实位于本 Cut 目录内才允许回退
+    legacy_exp = state.get("export") if isinstance(state.get("export"), dict) else {}
+    legacy_video = legacy_exp.get("video")
+    if legacy_video:
+        cand = Path(str(legacy_video)).expanduser().resolve()
+        cut_root = project.cut_dir(cut).resolve()
+        if cand.is_file() and cand.is_relative_to(cut_root):
+            return cand
+    raise ValueError(f"Cut {cut} 尚无可回检的导出成片，请先执行导出")
+
+
+def _normalize_qa_response(raw: dict[str, Any]) -> dict[str, Any]:
+    decode_block = raw.get("decode") if isinstance(raw.get("decode"), dict) else {}
+    tech_block = raw.get("technical") if isinstance(raw.get("technical"), dict) else {}
+    loud_block = tech_block.get("loudness") if isinstance(tech_block.get("loudness"), dict) else {}
+    seam_block = raw.get("seam_asr") if isinstance(raw.get("seam_asr"), dict) else {}
+
+    suspects: list[dict[str, Any]] = []
+    for d in seam_block.get("defects") or []:
+        if not isinstance(d, dict):
+            continue
+        nudge = d.get("suggest_nudge") if isinstance(d.get("suggest_nudge"), dict) else None
+        ui_nudge: dict[str, Any] | None = None
+        if nudge:
+            if "end_ms" in nudge:
+                ui_nudge = {"edge": "out", "delta_ms": int(nudge["end_ms"]), "segment_id": nudge.get("segment_id")}
+            elif "start_ms" in nudge:
+                ui_nudge = {"edge": "in", "delta_ms": int(nudge["start_ms"]), "segment_id": nudge.get("segment_id")}
+        suspects.append(
+            {
+                "cut_index": int(d.get("cut_index", 0)),
+                "timeline_ms": int(d.get("at_ms", 0)),
+                "severity": d.get("severity", "warn"),
+                "kind": d.get("kind", "dropped_chars"),
+                "prev_segment_id": d.get("left_segment_id"),
+                "next_segment_id": d.get("right_segment_id"),
+                "expected": d.get("expected_fragment", ""),
+                "heard": d.get("heard_fragment", ""),
+                "suggest_nudge": ui_nudge,
+            }
+        )
+
+    measured_lufs = tech_block.get("measured_lufs")
+    if measured_lufs is None:
+        measured_lufs = loud_block.get("integrated_lufs")
+    if measured_lufs is None:
+        measured_lufs = raw.get("measured_lufs")
+
+    measured_tp = tech_block.get("measured_true_peak_dbtp")
+    if measured_tp is None:
+        measured_tp = loud_block.get("true_peak_dbtp")
+    if measured_tp is None:
+        measured_tp = raw.get("measured_true_peak_dbtp")
+
+    decode_ok = raw.get("decode_ok")
+    if decode_ok is None:
+        decode_ok = decode_block.get("decode_ok")
+
+    return {
+        "status": str(raw.get("status") or "pending"),
+        "mode": raw.get("mode"),
+        "checked_at": raw.get("checked_at"),
+        "decode_ok": decode_ok,
+        "corrupt_frames": int(raw.get("corrupt_frames", decode_block.get("corrupt_frames", 0)) or 0),
+        "measured_lufs": measured_lufs,
+        "measured_true_peak_dbtp": measured_tp,
+        "loudness_ok": raw.get("loudness_ok", tech_block.get("loudness_ok")),
+        "av_sync_ok": raw.get("av_sync_ok", tech_block.get("av_sync_ok")),
+        "seam_asr_checked": int(seam_block.get("windows_checked", raw.get("seam_asr_checked", 0)) or 0),
+        "seam_suspect_cuts": suspects,
+        "warnings": list(raw.get("warnings") or []),
+    }
+
+
+def _merge_retake_edl(
+    transcript,
+    base_edl: dict[str, Any] | None,
+    aligned_edl: dict[str, Any],
+    *,
+    mode: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """合并重读择优结果到 EDL：保留共享 segment_id 的词级 trim/cuts，并同步清理 order 中的落选句。"""
+
+    existing = dict(base_edl) if isinstance(base_edl, dict) else {}
+    existing_rows = {
+        str(r.get("id")): dict(r)
+        for r in (existing.get("rows") or [])
+        if isinstance(r, dict) and r.get("id") is not None
+    }
+    aligned_rows = {
+        str(r.get("id")): dict(r)
+        for r in (aligned_edl.get("rows") or [])
+        if isinstance(r, dict) and r.get("id") is not None
+    }
+
+    merged_rows: list[dict[str, Any]] = []
+    word_changes: list[dict[str, Any]] = []
+    dropped_ids: set[str] = set()
+    kept_ids: set[str] = set()
+
+    for seg in transcript.segments:
+        prev = existing_rows.get(seg.id, {})
+        ar = aligned_rows.get(seg.id, {})
+        checked = bool(ar.get("checked", prev.get("checked", True)))
+        row: dict[str, Any] = {
+            "id": seg.id,
+            "checked": checked,
+            "text": str(prev.get("text", seg.text)),
+        }
+        if prev.get("nudge"):
+            row["nudge"] = copy.deepcopy(prev["nudge"])
+        role = prev.get("role")
+        if role in EDL_ROLES:
+            row["role"] = role
+        if isinstance(prev.get("locked"), bool):
+            row["locked"] = prev["locked"]
+
+        if checked:
+            kept_ids.add(seg.id)
+            if "trim" in ar:
+                row["trim"] = copy.deepcopy(ar["trim"])
+            elif mode == "scriptless" and prev.get("trim"):
+                row["trim"] = copy.deepcopy(prev["trim"])
+            if "cuts" in ar:
+                row["cuts"] = copy.deepcopy(ar["cuts"])
+            elif mode == "scriptless" and "cuts" in prev:
+                row["cuts"] = copy.deepcopy(prev["cuts"])
+            if "trim" in ar or "cuts" in ar:
+                change: dict[str, Any] = {"segment_id": seg.id, "checked": True}
+                if "trim" in row:
+                    change["trim"] = copy.deepcopy(row["trim"])
+                if "cuts" in row:
+                    change["cuts"] = copy.deepcopy(row["cuts"])
+                word_changes.append(change)
+        else:
+            dropped_ids.add(seg.id)
+            word_changes.append({"segment_id": seg.id, "checked": False})
+        merged_rows.append(row)
+
+    aligned_order = aligned_edl.get("order")
+    if isinstance(aligned_order, list) and aligned_order:
+        new_order = [str(sid) for sid in aligned_order if str(sid) in kept_ids]
+    else:
+        prev_order = existing.get("order")
+        if isinstance(prev_order, list) and prev_order:
+            new_order = [str(sid) for sid in prev_order if str(sid) not in dropped_ids]
+        else:
+            new_order = []
+
+    merged = dict(existing)
+    merged["rows"] = merged_rows
+    merged["order"] = new_order
+    if isinstance(aligned_edl.get("decisions"), dict):
+        merged["decisions"] = copy.deepcopy(aligned_edl["decisions"])
+    return merged, word_changes
+
+
+def _build_retake_clusters_for_ui(
+    transcript,
+    report: dict[str, Any],
+    *,
+    script_lines_map: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    segs_by_id = {seg.id: seg for seg in transcript.segments}
+    clusters: list[dict[str, Any]] = []
+
+    if report.get("mode") == "script":
+        all_kept_seg_ids = {
+            str(sid)
+            for m in (report.get("matches") or [])
+            if isinstance(m, dict)
+            for sid in (m.get("segment_ids") or [])
+        }
+        for idx, match in enumerate(report.get("matches") or [], start=1):
+            if not isinstance(match, dict):
+                continue
+            discarded = list(match.get("discarded_takes") or [])
+            sel_ids = [str(sid) for sid in (match.get("segment_ids") or [])]
+            if not sel_ids and not discarded:
+                continue
+            takes: list[dict[str, Any]] = []
+            dropped_only_ids: list[str] = []
+            shared_ids: list[str] = []
+            for dt in discarded:
+                if not isinstance(dt, dict):
+                    continue
+                dt_sids = [str(sid) for sid in (dt.get("segment_ids") or [])]
+                for sid in dt_sids:
+                    if sid in all_kept_seg_ids:
+                        if sid not in shared_ids:
+                            shared_ids.append(sid)
+                    elif sid not in dropped_only_ids:
+                        dropped_only_ids.append(sid)
+                takes.append(
+                    {
+                        "segment_ids": dt_sids,
+                        "shared_segment_ids": [sid for sid in dt_sids if sid in all_kept_seg_ids],
+                        "word_level": any(sid in all_kept_seg_ids for sid in dt_sids),
+                        "start_ms": dt.get("start_ms"),
+                        "end_ms": dt.get("end_ms"),
+                        "score": float(dt.get("score", 0.0)),
+                        "heard_text": str(dt.get("heard_text") or ""),
+                        "selected": False,
+                    }
+                )
+            if sel_ids:
+                takes.append(
+                    {
+                        "segment_ids": sel_ids,
+                        "token_spans": dict(match.get("token_spans") or {}),
+                        "start_ms": match.get("start_ms"),
+                        "end_ms": match.get("end_ms"),
+                        "score": float(match.get("score", 0.0)),
+                        "heard_text": str(match.get("heard_text") or ""),
+                        "selected": True,
+                    }
+                )
+            takes.sort(key=lambda t: int(t.get("start_ms") or 0))
+            line_id = str(match.get("line_id") or f"line_{idx:03d}")
+            clusters.append(
+                {
+                    "cluster_id": f"rt_{idx:02d}",
+                    "line_id": line_id,
+                    "script_line": (script_lines_map or {}).get(line_id),
+                    "status": match.get("status", "ok"),
+                    "kept_segment_id": sel_ids[-1] if sel_ids else None,
+                    "dropped_segment_ids": dropped_only_ids,
+                    "shared_segment_ids": shared_ids,
+                    "word_level": bool(shared_ids),
+                    "similarity": float(match.get("score", 0.0)),
+                    "takes": takes,
+                }
+            )
+        return clusters
+
+    for idx, cl in enumerate(report.get("clusters") or [], start=1):
+        if not isinstance(cl, dict):
+            continue
+        kept_id = str(cl.get("kept_segment_id") or "")
+        dropped_ids = [str(x) for x in cl.get("dropped_segment_ids") or []]
+        sim = float(cl.get("similarity", 0.0))
+        takes = []
+        for did in dropped_ids:
+            seg = segs_by_id.get(did)
+            takes.append(
+                {
+                    "segment_ids": [did],
+                    "start_ms": seg.start_ms if seg else 0,
+                    "end_ms": seg.end_ms if seg else 0,
+                    "score": round(sim, 4),
+                    "heard_text": seg.text if seg else "",
+                    "selected": False,
+                }
+            )
+        kept_seg = segs_by_id.get(kept_id)
+        takes.append(
+            {
+                "segment_ids": [kept_id] if kept_id else [],
+                "start_ms": kept_seg.start_ms if kept_seg else 0,
+                "end_ms": kept_seg.end_ms if kept_seg else 0,
+                "score": 1.0,
+                "heard_text": kept_seg.text if kept_seg else "",
+                "selected": True,
+            }
+        )
+        takes.sort(key=lambda t: int(t.get("start_ms") or 0))
+        clusters.append(
+            {
+                "cluster_id": f"rt_{idx:02d}",
+                "script_line": None,
+                "kind": cl.get("kind", "full_reread"),
+                "similarity": round(sim, 4),
+                "kept_segment_id": kept_id,
+                "dropped_segment_ids": dropped_ids,
+                "shared_segment_ids": [],
+                "word_level": False,
+                "reason": cl.get("reason", ""),
+                "takes": takes,
+            }
+        )
+    return clusters
+
+
+def _build_token_range(
+    cut_ref: dict[str, Any],
+    rows_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    seg_id = cut_ref.get("segment_id")
+    cut_index = cut_ref.get("cut_index")
+    token_range: dict[str, Any] = {
+        "segment_id": seg_id,
+        "cut_index": cut_index,
+    }
+    start_tok = cut_ref.get("start", cut_ref.get("start_token"))
+    end_tok = cut_ref.get("end", cut_ref.get("end_token"))
+    if (
+        (start_tok is None or end_tok is None)
+        and isinstance(seg_id, str)
+        and isinstance(cut_index, int)
+        and not isinstance(cut_index, bool)
+    ):
+        row = rows_by_id.get(seg_id)
+        cuts = row.get("cuts") if isinstance(row, dict) and isinstance(row.get("cuts"), list) else []
+        if 0 <= cut_index < len(cuts) and isinstance(cuts[cut_index], dict):
+            start_tok = cuts[cut_index].get("start_token")
+            end_tok = cuts[cut_index].get("end_token")
+    if isinstance(start_tok, int) and not isinstance(start_tok, bool):
+        token_range["start"] = start_tok
+    if isinstance(end_tok, int) and not isinstance(end_tok, bool):
+        token_range["end"] = end_tok
+    return token_range
+
+
+def _enrich_semantic_items_token_ranges(
+    raw_items: list[Any],
+    *,
+    edl_rows: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    rows_by_id = {
+        str(r.get("id")): r
+        for r in (edl_rows or [])
+        if isinstance(r, dict) and r.get("id") is not None
+    }
+    enriched: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        copy_item = copy.deepcopy(item)
+        restore_cuts = list(copy_item.get("restore_token_cuts") or [])
+        tr = copy_item.get("token_range")
+        if isinstance(tr, dict):
+            merged_tr = _build_token_range(tr, rows_by_id)
+            copy_item["token_range"] = merged_tr
+        elif restore_cuts and isinstance(restore_cuts[0], dict):
+            copy_item["token_range"] = _build_token_range(restore_cuts[0], rows_by_id)
+        enriched.append(copy_item)
+    return enriched
+
+
+def _resolve_current_token_cuts(
+    item: dict[str, Any],
+    edl_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """根据当前 EDL 实时解析待撤销的句内裁切索引（防止同句多次捞回后 cut_index 位移错删）。"""
+
+    rows_by_id = {
+        str(r.get("id")): r
+        for r in (edl_rows or [])
+        if isinstance(r, dict) and r.get("id") is not None
+    }
+    raw_cuts = list(item.get("restore_token_cuts") or [])
+    tr = item.get("token_range") if isinstance(item.get("token_range"), dict) else None
+    if not raw_cuts and tr and tr.get("segment_id") is not None:
+        raw_cuts = [tr]
+
+    resolved: list[dict[str, Any]] = []
+    for ref in raw_cuts:
+        if not isinstance(ref, dict):
+            continue
+        seg_id = ref.get("segment_id")
+        if not isinstance(seg_id, str):
+            continue
+        row = rows_by_id.get(seg_id)
+        row_cuts = row.get("cuts") if isinstance(row, dict) and isinstance(row.get("cuts"), list) else []
+        target_start = ref.get("start", ref.get("start_token"))
+        target_end = ref.get("end", ref.get("end_token"))
+        if target_start is None and tr and tr.get("segment_id") == seg_id:
+            target_start = tr.get("start")
+            target_end = tr.get("end")
+        orig_idx = ref.get("cut_index")
+        matched_idx: int | None = None
+        if (
+            isinstance(target_start, int)
+            and not isinstance(target_start, bool)
+            and isinstance(target_end, int)
+            and not isinstance(target_end, bool)
+        ):
+            for idx, cut_obj in enumerate(row_cuts):
+                if (
+                    isinstance(cut_obj, dict)
+                    and cut_obj.get("start_token") == target_start
+                    and cut_obj.get("end_token") == target_end
+                ):
+                    matched_idx = idx
+                    break
+        if matched_idx is None and isinstance(orig_idx, int) and not isinstance(orig_idx, bool):
+            if 0 <= orig_idx < len(row_cuts):
+                matched_idx = orig_idx
+        if matched_idx is not None:
+            resolved.append({"segment_id": seg_id, "cut_index": matched_idx})
+    return resolved
+
+
+def _normalize_semantic_issues_for_ui(
+    issues: list[Any],
+    *,
+    edl_rows: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    rows_by_id = {
+        str(r.get("id")): r
+        for r in (edl_rows or [])
+        if isinstance(r, dict) and r.get("id") is not None
+    }
+    items: list[dict[str, Any]] = []
+    for idx, raw in enumerate(issues or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("kind") or raw.get("risk_type") or "reference")
+        restore_ids = [str(x) for x in raw.get("restore_segment_ids") or []]
+        evidence_ids = [str(x) for x in raw.get("evidence_segment_ids") or []]
+        restore_cuts = [
+            _build_token_range(rc, rows_by_id)
+            for rc in (raw.get("restore_token_cuts") or [])
+            if isinstance(rc, dict)
+        ]
+        token_range = dict(restore_cuts[0]) if restore_cuts else None
+        orig_m = str(raw.get("original_meaning") or "").strip()
+        edit_m = str(raw.get("edited_meaning") or "").strip()
+        default_reason = f"原意「{orig_m}」→ 剪后「{edit_m}」" if (orig_m and edit_m) else (orig_m or edit_m)
+        items.append(
+            {
+                "id": str(raw.get("id") or f"sr_{idx:02d}"),
+                "kind": kind,
+                "risk_type": kind,
+                "risk_label": _SEMANTIC_RISK_LABELS.get(kind, kind),
+                "severity": str(raw.get("severity") or ("high" if kind in {"negation", "subject", "condition"} else "medium")),
+                "segment_ids": restore_ids or evidence_ids,
+                "evidence_segment_ids": evidence_ids,
+                "restore_segment_ids": restore_ids,
+                "restore_token_cuts": restore_cuts,
+                "token_range": token_range,
+                "original_meaning": orig_m,
+                "edited_meaning": edit_m,
+                "reason": str(raw.get("summary") or raw.get("reason") or default_reason),
+                "status": str(raw.get("status") or "open"),
+            }
+        )
+    return items
+
+
+def _nudges_from_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    nudges: dict[str, dict[str, Any]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        nudge = row.get("nudge")
+        if isinstance(nudge, dict) and (nudge.get("start_ms") or nudge.get("end_ms")):
+            nudges[str(row.get("id"))] = nudge
+    return nudges
+
+
+def _file_revision(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _order_from_groups(groups: Any) -> list[str]:
+    if not isinstance(groups, list):
+        raise ValueError("groups 必须是数组")
+    return [
+        str(segment_id)
+        for group in groups
+        if isinstance(group, dict)
+        for segment_id in (group.get("segment_ids") or [])
+    ]
+
+
+def _editor_rows_from_transcript(transcript) -> list[dict[str, Any]]:
+    return [
+        {"id": segment.id, "checked": False, "text": segment.text}
+        for segment in transcript.segments
+    ]
+
+
+def _full_editor_rows(
+    transcript,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """选择文件总是全量落原句，避免局部 payload 让未提交行丢失。"""
+    updates = {
+        str(row.get("id")): dict(row)
+        for row in rows
+        if isinstance(row, dict) and row.get("id") is not None
+    }
+    normalized = []
+    for segment in transcript.segments:
+        update = updates.get(segment.id, {})
+        row: dict[str, Any] = {
+            "id": segment.id,
+            "checked": bool(update.get("checked", False)),
+            "text": str(update.get("text", segment.text)),
+        }
+        for field in ("cuts", "trim", "nudge"):
+            if field in update:
+                row[field] = copy.deepcopy(update[field])
+        role = update.get("role")
+        if role in EDL_ROLES:
+            row["role"] = role
+        locked = update.get("locked")
+        if isinstance(locked, bool):
+            row["locked"] = locked
+        normalized.append(row)
+    return normalized
+
+
+def _decode_path_parts(raw_path: str) -> list[str]:
+    """URL path → 各段解码后的列表。
+
+    浏览器会把中文项目 ID 百分号编码；http.server 又把原始字节按 latin-1 解码。
+    两种来源都还原成真实 UTF-8 字符串，否则中文文件名的项目全部 404。
+    """
+    try:
+        raw_path = raw_path.encode("iso-8859-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    return [unquote(part) for part in raw_path.split("/") if part]
+
+
+def _validated_api_key(value: Any) -> str:
+    if not isinstance(value, str) or not value or any(char.isspace() for char in value):
+        raise ValueError("API Key 不能为空且不能包含空白字符")
+    return value
+
+
+def _redacted_network_error(exc: BaseException, secret: str) -> str:
+    raw = str(exc).replace(secret, "[REDACTED]")[:160]
+    return f"请求失败：{raw}" if raw else "请求失败，请检查网络连接"
+
+
+def _redact_known_secrets(message: str) -> str:
+    """兜底脱敏：任意错误文本里出现当前生效的 API key 值时替换为掩码。
+
+    覆盖所有异常出口（HTTP 错误响应、后台任务 error 落库），
+    无需猜测异常来源——只匹配已知密钥值本身。
+    """
+    if not message:
+        return message
+    store = EnvStore()
+    secrets = set()
+    for key_name in ("DASHSCOPE_API_KEY",):
+        value, _ = store.effective(key_name)
+        if value and len(value) >= 8:
+            secrets.add(value)
+    llm_key, _, _ = resolve_llm_api_key(store)
+    if llm_key and len(llm_key) >= 8:
+        secrets.add(llm_key)
+    for secret in secrets:
+        message = message.replace(secret, mask_api_key(secret))
+    return message
+
+
+ROUTES: dict[tuple[str, str], str] = {
+    ("GET", "/"): "_route_index",
+    ("GET", "/index.html"): "_route_index",
+    ("GET", "/static/{asset}"): "_route_static",
+    ("GET", "/favicon.ico"): "_route_favicon",
+    ("GET", "/api/version"): "_route_version",
+    ("GET", "/api/config"): "_route_config",
+    ("GET", "/api/plan-intents"): "_route_plan_intents",
+    ("GET", "/api/diagnostics"): "_route_diagnostics",
+    ("POST", "/api/feedback/submit"): "_route_feedback_submit",
+    ("GET", "/api/settings"): "_route_settings",
+    ("GET", "/api/settings/asr"): "_route_settings_asr",
+    ("PUT", "/api/settings/asr"): "_route_save_settings_asr",
+    ("GET", "/api/brands"): "_route_brands",
+    ("GET", "/api/settings/corrections"): "_route_corrections",
+    ("PUT", "/api/settings/corrections"): "_route_save_corrections",
+    ("PUT", "/api/settings/apikey"): "_route_save_api_key",
+    ("POST", "/api/settings/apikey/test"): "_route_test_api_key",
+    ("GET", "/api/settings/vocabulary"): "_route_vocabulary",
+    ("PUT", "/api/settings/vocabulary"): "_route_save_vocabulary",
+    ("GET", "/api/prompts/{mode}"): "_route_prompt",
+    ("PUT", "/api/prompts/{mode}"): "_route_save_prompt",
+    ("DELETE", "/api/prompts/{mode}"): "_route_reset_prompt",
+    ("GET", "/api/projects"): "_route_projects",
+    ("POST", "/api/projects/import-path"): "_route_import_path",
+    ("POST", "/api/projects/upload"): "_route_upload",
+    ("GET", "/api/projects/{id}"): "_route_project",
+    ("GET", "/api/projects/{id}/cuts"): "_route_cuts",
+    ("POST", "/api/projects/{id}/cuts"): "_route_cuts",
+    ("POST", "/api/projects/{id}/cuts/from-script"): "_route_cut_from_script",
+    ("GET", "/api/projects/{id}/cuts/{name}/compose-report"): "_route_compose_report",
+    ("DELETE", "/api/projects/{id}/cuts/{name}"): "_route_cut",
+    ("GET", "/api/projects/{id}/editor"): "_route_editor",
+    ("GET", "/api/projects/{id}/editor/{rest...}"): "_route_editor",
+    ("GET", "/api/projects/{id}/rms"): "_route_rms",
+    ("GET", "/api/projects/{id}/rms/{rest...}"): "_route_rms",
+    ("GET", "/api/projects/{id}/ai/{mode}"): "_route_ai_suggestion",
+    ("GET", "/api/projects/{id}/content-map"): "_route_content_map",
+    ("PUT", "/api/projects/{id}/content-map"): "_route_save_content_map",
+    ("POST", "/api/projects/{id}/content-map/analyze"): "_route_content_map_analyze",
+    ("POST", "/api/projects/{id}/content-map/topics/{tid}/create-cut"): "_route_content_map_create_cut",
+    ("GET", "/api/projects/{id}/quotes"): "_route_quotes",
+    ("POST", "/api/projects/{id}/quotes/analyze"): "_route_quotes_analyze",
+    ("POST", "/api/projects/{id}/quotes/{qid}/accept"): "_route_quote_accept",
+    ("POST", "/api/projects/{id}/quotes/{qid}/reject"): "_route_quote_reject",
+    ("GET", "/api/projects/{id}/budget"): "_route_budget",
+    ("POST", "/api/projects/{id}/budget/fit"): "_route_budget_fit",
+    ("PUT", "/api/projects/{id}/brief"): "_route_brief",
+    ("GET", "/api/projects/{id}/export-checklist"): "_route_export_checklist",
+    ("GET", "/api/projects/{id}/quality/corrections-preview"): "_route_corrections_preview",
+    ("GET", "/api/projects/{id}/quality/report"): "_route_quality_report",
+    ("GET", "/api/projects/{id}/filler-sweep/report"): "_route_filler_sweep_report",
+    ("GET", "/api/projects/{id}/reference"): "_route_reference",
+    ("GET", "/api/projects/{id}/speakers"): "_route_speakers",
+    ("PUT", "/api/projects/{id}/speakers"): "_route_save_speakers",
+    ("GET", "/api/projects/{id}/retake-report"): "_route_retake_report",
+    ("GET", "/api/projects/{id}/semantic-review"): "_route_semantic_review",
+    ("GET", "/api/projects/{id}/qa"): "_route_qa",
+    ("GET", "/api/projects/{id}/polish/status"): "_route_polish_status",
+    ("GET", "/api/projects/{id}/{rest...}"): "_route_unknown_project_get",
+    ("POST", "/api/projects/{id}/ai/suggest"): "_route_ai_suggest",
+    ("POST", "/api/projects/{id}/plans/generate"): "_route_plans_generate",
+    ("POST", "/api/projects/{id}/quality/apply-corrections"): "_route_apply_corrections",
+    ("POST", "/api/projects/{id}/quality/undo/{change_id}"): "_route_undo_changeset",
+    ("POST", "/api/projects/{id}/quality/analyze"): "_route_quality_analyze",
+    ("POST", "/api/projects/{id}/quality/issues/{issue_id}"): "_route_quality_issue",
+    ("POST", "/api/projects/{id}/filler-sweep/analyze"): "_route_filler_sweep_analyze",
+    ("POST", "/api/projects/{id}/reference"): "_route_reference",
+    ("POST", "/api/projects/{id}/retranscribe"): "_route_retranscribe",
+    ("POST", "/api/projects/{id}/retake-align"): "_route_retake_align",
+    ("POST", "/api/projects/{id}/semantic-review"): "_route_semantic_review_run",
+    ("POST", "/api/projects/{id}/semantic-review/items/{item_id}"): "_route_semantic_review_item",
+    ("POST", "/api/projects/{id}/qa"): "_route_qa_run",
+    ("POST", "/api/projects/{id}/qa/run"): "_route_qa_run",
+    ("POST", "/api/projects/{id}/polish/handoff"): "_route_polish_handoff",
+    ("POST", "/api/projects/{id}/{action}/suggest"): "_route_ai_suggest",
+    ("POST", "/api/projects/{id}/{action}"): "_route_project_action",
+    ("GET", "/media/{id}/source"): "_route_media_source",
+    ("GET", "/media/{id}/source/{rest...}"): "_route_media_source",
+    ("GET", "/media/{id}/exports/{filename}"): "_route_media_export",
+    ("GET", "/media/{id}/polish/{cut}/{rest...}"): "_route_media_polish",
+    ("GET", "/media/{id}/{rest...}"): "_route_unknown_media_get",
+}
+
+
+def _match_route(pattern: str, raw_path: str) -> dict[str, str] | None:
+    if "{" not in pattern:
+        return {} if raw_path == pattern else None
+    pattern_parts = [part for part in pattern.split("/") if part]
+    path_parts = _decode_path_parts(raw_path)
+    params: dict[str, str] = {}
+    path_index = 0
+    for pattern_part in pattern_parts:
+        if pattern_part.startswith("{") and pattern_part.endswith("...}"):
+            if path_index >= len(path_parts):
+                return None
+            params[pattern_part[1:-4]] = "/".join(path_parts[path_index:])
+            path_index = len(path_parts)
+            break
+        if path_index >= len(path_parts):
+            return None
+        if pattern_part.startswith("{") and pattern_part.endswith("}"):
+            params[pattern_part[1:-1]] = path_parts[path_index]
+        elif pattern_part != path_parts[path_index]:
+            return None
+        path_index += 1
+    return params if path_index == len(path_parts) else None
+
+
+def _resolve_route(method: str, raw_path: str) -> tuple[str, dict[str, str]] | None:
+    for (route_method, pattern), handler_name in ROUTES.items():
+        if route_method != method:
+            continue
+        params = _match_route(pattern, raw_path)
+        if params is not None:
+            return handler_name, params
+    return None
+
+
+def _handler_factory(app: StudioApplication):
+    class StudioHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:  # noqa: N802 - http.server 约定。
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server 约定。
+            self._dispatch("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802 - http.server 约定。
+            self._dispatch("PUT")
+
+        def do_DELETE(self) -> None:  # noqa: N802 - http.server 约定。
+            self._dispatch("DELETE")
+
+        def _dispatch(self, method: str) -> None:
+            parsed = urlparse(self.path)
+            try:
+                resolved = _resolve_route(method, parsed.path)
+                if resolved is None:
+                    return self._send_error_json(404, "not found")
+                handler_name, params = resolved
+                handler = getattr(self, handler_name)
+                handler(parsed, params)
+            except NotFoundError as exc:
+                self._send_error_json(404, str(exc))
+            except ConflictError as exc:
+                self._send_error_json(409, str(exc))
+            except GoneError as exc:
+                self._send_error_json(410, str(exc))
+            except ValueError as exc:
+                self._send_error_json(400, str(exc))
+            except Exception as exc:  # noqa: BLE001 - 本地工具返回可读错误。
+                logger.exception("%s %s failed", method, self.path)
+                self._send_error_json(500, str(exc))
+
+        # ---------- 路由 handlers ----------
+        def _route_index(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_file(STATIC_DIR / "index.html")
+
+        def _route_static(self, _parsed, params: dict[str, str]) -> None:
+            self._send_file(STATIC_DIR / Path(params["asset"]).name)
+
+        def _route_favicon(self, _parsed, _params: dict[str, str]) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _route_version(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(get_version_info())
+
+        def _route_config(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json({"feedback_url": app.feedback_url})
+
+        def _route_plan_intents(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.plan_intents())
+
+        def _route_diagnostics(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.diagnostics(service_port=int(self.server.server_address[1])))
+
+        def _route_feedback_submit(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(
+                app.submit_feedback(
+                    self._read_json_body(),
+                    service_port=int(self.server.server_address[1]),
+                )
+            )
+
+        def _route_settings(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.settings())
+
+        def _route_settings_asr(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.settings_asr())
+
+        def _route_save_settings_asr(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.save_settings_asr(self._read_json_body()))
+
+        def _route_brands(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.list_brand_presets())
+
+        def _route_corrections(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.corrections())
+
+        def _route_save_corrections(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.save_corrections(self._read_json_body()))
+
+        def _route_save_api_key(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.save_api_key(self._read_json_body()))
+
+        def _route_test_api_key(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.test_api_key(self._read_json_body()))
+
+        def _route_vocabulary(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.vocabulary())
+
+        def _route_save_vocabulary(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.save_vocabulary(self._read_json_body()))
+
+        def _route_prompt(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(app.prompt(params["mode"]))
+
+        def _route_save_prompt(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(app.save_prompt(params["mode"], self._read_json_body()))
+
+        def _route_reset_prompt(self, _parsed, params: dict[str, str]) -> None:
+            app.reset_prompt(params["mode"])
+            self._send_json({"ok": True})
+
+        def _route_projects(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json({"projects": app.workspace.list_projects()})
+
+        def _route_import_path(self, _parsed, _params: dict[str, str]) -> None:
+            body = self._read_json_body()
+            self._send_json(app.import_path(str(body.get("path") or ""), body.get("name")))
+
+        def _route_upload(self, parsed, _params: dict[str, str]) -> None:
+            query = parse_qs(parsed.query)
+            filename = (query.get("filename") or [""])[0]
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            self._send_json(app.import_upload(filename, self.rfile, length))
+
+        def _route_project(self, parsed, params: dict[str, str]) -> None:
+            query = parse_qs(parsed.query)
+            cut = str(query["cut"][0]) if query.get("cut") else None
+            self._send_json(app.project_detail(self._project(params["id"]), cut=cut))
+
+        def _route_editor(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.editor_state(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_rms(self, parsed, params: dict[str, str]) -> None:
+            query = parse_qs(parsed.query)
+            start_ms = int((query.get("start_ms") or ["0"])[0])
+            end_ms = int((query.get("end_ms") or ["0"])[0])
+            self._send_json(app.rms_slice(self._project(params["id"]), start_ms, end_ms, cut=self._cut(parsed)))
+
+        def _route_ai_suggestion(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.ai_suggestion(self._project(params["id"]), params["mode"], cut=self._cut(parsed)))
+
+        def _route_content_map(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(app.get_content_map(self._project(params["id"])))
+
+        def _route_save_content_map(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.save_content_map(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                )
+            )
+
+        def _route_content_map_analyze(self, _parsed, params: dict[str, str]) -> None:
+            self._read_json_body()
+            self._send_json(
+                app.start_content_map_analysis(self._project(params["id"]))
+            )
+
+        def _route_content_map_create_cut(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.create_cut_from_content_topic(
+                    self._project(params["id"]),
+                    params["tid"],
+                    self._read_json_body(),
+                )
+            )
+
+        def _route_quotes(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(app.get_quote_candidates(self._project(params["id"])))
+
+        def _route_quotes_analyze(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.start_quote_analysis(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                )
+            )
+
+        def _route_quote_accept(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.accept_quote_candidate(
+                    self._project(params["id"]),
+                    params["qid"],
+                    self._read_json_body(),
+                )
+            )
+
+        def _route_quote_reject(self, _parsed, params: dict[str, str]) -> None:
+            self._read_json_body()
+            self._send_json(
+                app.reject_quote_candidate(
+                    self._project(params["id"]),
+                    params["qid"],
+                )
+            )
+
+        def _route_budget(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.duration_budget(
+                    self._project(params["id"]),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_budget_fit(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.fit_duration_budget(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_brief(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.save_brief(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_export_checklist(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.export_checklist(
+                    self._project(params["id"]),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_corrections_preview(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.corrections_preview(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_quality_report(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.quality_report(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_filler_sweep_report(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.filler_sweep_report(
+                    self._project(params["id"]),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_cuts(self, _parsed, params: dict[str, str]) -> None:
+            project = self._project(params["id"])
+            if self.command == "GET":
+                self._send_json(app.list_cuts(project))
+                return
+            self._send_json(app.create_cut(project, self._read_json_body()))
+
+        def _route_cut(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(app.delete_cut(self._project(params["id"]), params["name"]))
+
+        def _route_cut_from_script(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.create_cut_from_script(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                )
+            )
+
+        def _route_compose_report(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.compose_report(self._project(params["id"]), params["name"])
+            )
+
+        def _route_reference(self, parsed, params: dict[str, str]) -> None:
+            project = self._project(params["id"])
+            if self.command == "GET":
+                self._send_json(app.reference_info(project, cut=self._cut(parsed)))
+                return
+            query = parse_qs(parsed.query)
+            filename = (query.get("filename") or [""])[0]
+            if filename:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                self._send_json(
+                    app.save_reference_upload(
+                        project,
+                        filename,
+                        self.rfile,
+                        length,
+                        cut=self._cut(parsed),
+                    )
+                )
+                return
+            body = self._read_json_body()
+            self._send_json(app.save_reference_path(project, body.get("path"), cut=self._cut(parsed)))
+
+        def _route_unknown_project_get(self, _parsed, params: dict[str, str]) -> None:
+            self._project(params["id"])
+            self._send_error_json(404, "not found")
+
+        def _route_ai_suggest(self, parsed, params: dict[str, str]) -> None:
+            project = self._project(params["id"])
+            self._send_json(app.start_ai(project, self._read_json_body(), cut=self._cut(parsed)))
+
+        def _route_plans_generate(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.start_plan_generation(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                )
+            )
+
+        def _route_apply_corrections(self, parsed, params: dict[str, str]) -> None:
+            self._read_json_body()
+            project = self._project(params["id"])
+            self._send_json(app.apply_dictionary_corrections(project, cut=self._cut(parsed)))
+
+        def _route_undo_changeset(self, parsed, params: dict[str, str]) -> None:
+            self._read_json_body()
+            project = self._project(params["id"])
+            self._send_json(app.undo_dictionary_changeset(project, params["change_id"], cut=self._cut(parsed)))
+
+        def _route_quality_analyze(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.analyze_quality(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_filler_sweep_analyze(self, parsed, params: dict[str, str]) -> None:
+            self._read_json_body()
+            self._send_json(
+                app.start_filler_sweep(
+                    self._project(params["id"]),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_quality_issue(self, parsed, params: dict[str, str]) -> None:
+            try:
+                report = app.update_quality_issue(
+                    self._project(params["id"]),
+                    params["issue_id"],
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            except KeyError:
+                self._send_error_json(404, "quality issue not found")
+                return
+            self._send_json(report)
+
+        def _route_retranscribe(self, _parsed, params: dict[str, str]) -> None:
+            body = self._read_json_body()
+            self._send_json(app.retranscribe(self._project(params["id"]), body))
+
+        def _route_speakers(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(app.project_speakers(self._project(params["id"])))
+
+        def _route_save_speakers(self, _parsed, params: dict[str, str]) -> None:
+            self._send_json(app.save_project_speakers(self._project(params["id"]), self._read_json_body()))
+
+        def _route_retake_align(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.run_retake_align(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_retake_report(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.retake_report(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_semantic_review(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.get_semantic_review(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_semantic_review_run(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.start_semantic_review(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_semantic_review_item(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.resolve_semantic_item(
+                    self._project(params["id"]),
+                    params["item_id"],
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_qa(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.get_qa_report(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_qa_run(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.run_qa(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_polish_handoff(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.start_polish_handoff(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_polish_status(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.get_polish_status(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_project_action(self, parsed, params: dict[str, str]) -> None:
+            project = self._project(params["id"])
+            action = params["action"]
+            if action == "retry":
+                return self._send_json(app.retry(project))
+            body = self._read_json_body()
+            if action == "plan":
+                return self._send_json(app.save_plan(project, body, cut=self._cut(parsed)))
+            if action == "export":
+                return self._send_json(app.start_export(project, body, cut=self._cut(parsed)))
+            self._send_error_json(404, "not found")
+
+        def _route_media_source(self, _parsed, params: dict[str, str]) -> None:
+            source = self._project(params["id"]).source_path
+            if not source or not source.exists():
+                return self._send_error_json(404, "源媒体不存在")
+            _serve_file_with_range(self, source)
+
+        def _route_media_export(self, parsed, params: dict[str, str]) -> None:
+            project = self._project(params["id"])
+            target = project.cut_exports_dir(self._cut(parsed)) / Path(params["filename"]).name
+            if not target.exists():
+                return self._send_error_json(404, "导出文件不存在")
+            _serve_file_with_range(self, target, as_download=True)
+
+        def _route_media_polish(self, _parsed, params: dict[str, str]) -> None:
+            project = self._project(params["id"])
+            polish_root = (project.cut_dir(params["cut"]) / "polish").resolve()
+            rel_rest = params.get("rest") or ""
+            target = (polish_root / rel_rest).resolve()
+            try:
+                target.relative_to(polish_root)
+            except ValueError:
+                return self._send_error_json(403, "非法路径访问")
+            if not target.is_file():
+                return self._send_error_json(404, "Polish 产物不存在")
+            _serve_file_with_range(self, target)
+
+        def _route_unknown_media_get(self, _parsed, params: dict[str, str]) -> None:
+            self._project(params["id"])
+            self._send_error_json(404, "not found")
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - 基类签名。
+            return
+
+        def _project(self, project_id: str) -> Project:
+            project = app.workspace.get(project_id)
+            if project is None:
+                raise NotFoundError(f"项目不存在：{project_id}")
+            return project
+
+        @staticmethod
+        def _cut(parsed) -> str:
+            return str((parse_qs(parsed.query).get("cut") or ["default"])[0])
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0:
+                return {}
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON body 必须是 object")
+            return payload
+
+        def _send_file(self, path: Path) -> None:
+            if not path.is_file():
+                return self._send_error_json(404, f"文件不存在：{path.name}")
+            body = path.read_bytes()
+            content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8" if content_type.startswith("text/") else content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_error_json(self, status: int, message: str) -> None:
+            self._send_json({"ok": False, "error": _redact_known_secrets(message)}, status=status)
+
+    return StudioHandler
+
+
+def _serve_file_with_range(handler: BaseHTTPRequestHandler, path: Path, *, as_download: bool = False) -> None:
+    size = path.stat().st_size
+    range_header = handler.headers.get("Range", "")
+    start = 0
+    end = size - 1
+    status = 200
+    if range_header.startswith("bytes="):
+        status = 206
+        range_value = range_header.removeprefix("bytes=").split(",", 1)[0]
+        raw_start, _, raw_end = range_value.partition("-")
+        if raw_start:
+            start = int(raw_start)
+        if raw_end:
+            end = int(raw_end)
+        end = min(end, size - 1)
+        start = min(max(0, start), end)
+    length = end - start + 1
+    content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Content-Length", str(length))
+    if as_download:
+        handler.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+    if status == 206:
+        handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+    handler.end_headers()
+    with path.open("rb") as file_obj:
+        file_obj.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = file_obj.read(min(1024 * 256, remaining))
+            if not chunk:
+                break
+            try:
+                handler.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            remaining -= len(chunk)
+
+
+def bind_server(app: StudioApplication, *, host: str, port: int) -> tuple[ThreadingHTTPServer, int]:
+    handler = _handler_factory(app)
+    if port == 0:
+        server = ThreadingHTTPServer((host, 0), handler)
+        return server, int(server.server_address[1])
+    last_error: OSError | None = None
+    for candidate in range(port, port + 20):
+        try:
+            return ThreadingHTTPServer((host, candidate), handler), candidate
+        except OSError as exc:
+            last_error = exc
+    raise OSError(f"could not bind to {host}:{port}-{port + 19}") from last_error
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="studio_web", description="Paper Edit Studio 本地服务")
+    parser.add_argument("--workspace", default="workspace", help="项目工作区目录")
+    parser.add_argument("--prompts-dir", default=str(DEFAULT_PROMPTS_DIR))
+    parser.add_argument("--asr-script", default=None, help="改用旧版 OSS bash 脚本 ASR（覆盖默认 video2md 二进制）")
+    parser.add_argument("--asr-binary", default=None, help="覆盖 video2md 的 mp4-md 二进制路径（默认用仓库 bin/ 下的 vendored 版本）")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--no-auto-ai", action="store_true", help="ASR 后不自动跑口播精剪")
+    parser.add_argument("--feedback-url", default=None, help="「反馈问题」入口地址（默认取 STUDIO_FEEDBACK_URL，空字符串隐藏入口）")
+    parser.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    if args.asr_script:
+        asr_runner = ShellAsrRunner(Path(args.asr_script))
+    elif args.asr_binary:
+        asr_runner = Video2mdAsrRunner(args.asr_binary)
+    else:
+        asr_runner = default_asr_runner()
+    app = StudioApplication(
+        Workspace(args.workspace),
+        prompts_dir=Path(args.prompts_dir),
+        asr_runner=asr_runner,
+        auto_ai=not args.no_auto_ai,
+        feedback_url=args.feedback_url,
+    )
+    server, actual_port = bind_server(app, host=args.host, port=args.port)
+    url = f"http://{args.host}:{actual_port}/"
+    print(url, flush=True)
+    if args.open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

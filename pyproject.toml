@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cutpoint-lab"
+version = "0.2.0"
+description = "Audio-aware cutpoint calibration experiments for transcript-based video editing."
+requires-python = ">=3.11"
+dependencies = [
+    "smartcut==1.7",
+]
+
+[project.scripts]
+pe = "cutpoint_lab.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4,<10",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

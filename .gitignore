@@ -1,0 +1,63 @@
+# Local secrets & API keys (严禁提交真实凭据)
+.env
+.env.local
+.env.*.local
+.env.bak*
+!.env.example
+
+# IDE & Editor artifacts
+.workbuddy/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local ASR/API run artifacts
+samples/asr/
+**/asr-recorded-*/
+**/dashscope-submit-request.json
+**/dashscope-transcript.json
+**/dashscope-task.json
+
+# Generated local test/export outputs & workspace
+outputs/
+*.manifest.json
+workspace/
+~/.talkcut/
+
+# Media files (保留核心 CC0 音效资产)
+*.mp4
+*.mov
+*.m4a
+*.wav
+*.mkv
+*.flv
+*.aac
+*.mp3
+!plugins/sfx_engine/assets/*.wav
+
+# Large local media samples
+samples/wav/
+samples/audio/
+samples/video/
+
+# Tooling / OS artifacts
+.playwright-mcp/
+.freecut-workspace.json
+.DS_Store
+Thumbs.db
+*.egg-info/
+__pycache__/
+*.pyc
+.claude/memory-bank/
+.venv/
+plugins/**/.venv/
+.cache/
+
+# Temporary screenshots and debug dumps
+*.png
+*.jpg
+*.jpeg
+!plugins/**/assets/*.png
+!plugins/**/assets/*.jpg

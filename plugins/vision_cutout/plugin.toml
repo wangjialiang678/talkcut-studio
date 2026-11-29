@@ -1,0 +1,5 @@
+[plugin]
+name = "vision_cutout"
+version = "1.0.0"
+entry = "runner.py"
+description = "macOS 原生 Vision 人像分割抠图与人脸关键点质量分析（非 macOS 优雅降级）"

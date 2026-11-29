@@ -1,0 +1,43 @@
+name: VibeLoop 创建评审 PR
+
+on:
+  push:
+    branches:
+      - 'vibeloop/**'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 幂等创建评审 PR
+        env:
+          GH_TOKEN: ${{ secrets.PR_AUTHOR_TOKEN || github.token }}  # 创始人 PAT：PR 作者=真人才触发 Automatic reviews（docs/13 坑7）
+        run: |
+          set -euo pipefail
+          branch="${GITHUB_REF_NAME}"
+          case "$branch" in
+            vibeloop/*) ;;
+            *) exit 0 ;;
+          esac
+
+          open_count="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq 'length')"
+          if [ "$open_count" -gt 0 ]; then
+            echo "已有同分支 open PR，跳过：$branch"
+            exit 0
+          fi
+
+          gh pr create --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$branch" \
+            --title "VibeLoop review: $branch" \
+            --body "<!-- vibeloop-review-plane -->
+
+          这是 VibeLoop 修复分支的外部评审 PR。服务器仍是唯一合并权威；请将评审意见留在本 PR。"
+
+          # 以创始人身份（PAT）主动触发评审：不依赖 Automatic reviews 开关，且每次推送都请求复审
+          pr_number="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number')"
+          [ -n "$pr_number" ] && gh pr comment "$pr_number" --repo "$GITHUB_REPOSITORY" --body "@codex review" || true

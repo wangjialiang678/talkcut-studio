@@ -1,0 +1,13 @@
+[project]
+name = "talkcut-cover-engine"
+version = "1.0.0"
+description = "Smart frame scorer & multi-aspect (3:4, 4:3, 16:9) anti-face-collision cover renderer"
+requires-python = ">=3.11"
+dependencies = ["Pillow>=10.4.0"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["frame_scorer", "cover_renderer", "worker"]

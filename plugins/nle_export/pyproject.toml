@@ -1,0 +1,14 @@
+[project]
+name = "talkcut-plugin-nle-export"
+version = "1.0.0"
+description = "Self-owned NLE export plugin: canonical 7-track timeline with source handles -> OTIO, FCPXML v1.10, CMX 3600 EDL, and JianYing 6.0+ drafts."
+requires-python = ">=3.11,<3.13"
+dependencies = []
+
+[project.optional-dependencies]
+otio = [
+    "opentimelineio>=0.17.0",
+]
+jianying = [
+    "pyJianYingDraft>=0.2.5",
+]

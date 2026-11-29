@@ -1,0 +1,801 @@
+"""Gate 2 渲染前文案锁版表（`画面文字编订.md`）双向生成器、解析器与防篡改校验器。
+
+覆盖：
+- 主副标题 / 中间说明 / 底部角标（支持 `[留空]` 显式省略）
+- 章节标题与起止时间窗（`MM:SS-MM:SS`，单调递增校验）
+- 金句高亮关键词（逗号分隔）
+- Track B 动效卡片文案（`overlay.<event_id>.<field>`，含 `slam` 单行字数护栏）
+- 三画幅封面文案（`cover.headline` / `cover.subhead` / `cover.badge`）
+- 配色 `#RRGGBB` / 选色依据 / 各层字号（`12..120`）
+- `base-sha256` 漂移拦截、`copy-status: user-confirmed` 锁版门禁、`--approval` 审批依据硬校验
+- 品牌 `copy_policy` 受众可见性防火墙与禁用词审计
+- 绝不覆盖原始草稿 `polish_spec.json`，安全编译写入 `polish_spec.compiled.json` 并同步 `overlay_spec.json`
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import copy
+from datetime import datetime, timezone
+import hashlib
+import html
+from pathlib import Path
+import re
+from typing import Any
+
+from ..contracts import atomic_write_json, canonical_sha256, file_sha256, read_json
+
+
+COPY_STATUS_PENDING = "needs-user-review"
+COPY_STATUS_CONFIRMED = "user-confirmed"
+EXPLICIT_EMPTY_MARKER = "[留空]"
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_BASE_SHA_RE = re.compile(r"<!--\s*base-sha256:\s*([0-9a-fA-F]{16,64})\s*-->")
+_STATUS_RE = re.compile(r"<!--\s*copy-status:\s*([a-zA-Z0-9_-]+)\s*-->")
+_TIME_WINDOW_RE = re.compile(
+    r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*[-–—~]\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*$"
+)
+_CHAPTER_KEY_RE = re.compile(r"^chapter\.(\d+)\.(label|time)$")
+_OVERLAY_KEY_RE = re.compile(r"^overlay\.([^.]+)\.([a-zA-Z0-9_]+)$")
+_FONT_SIZE_KEY_RE = re.compile(r"^font_sizes\.([a-zA-Z0-9_]+)$")
+
+# 不同动效 kind 抽取进编订表的文案字段及可选字数上限
+_OVERLAY_TEXT_FIELDS: dict[str, tuple[tuple[str, str, int | None], ...]] = {
+    "slam": (("text", "冲击大字", 8), ("subtext", "冲击副文", 24)),
+    "stamp": (("label", "盖章印文", 10), ("text", "盖章印文", 10)),
+    "qaCard": (("question", "提问卡问题", 42), ("badge", "提问卡角标", 12)),
+    "lowerThird": (("name", "人名条姓名", 16), ("title", "人名条职务", 28), ("org", "人名条机构", 24)),
+    "chapterCard": (("title", "章节卡主标题", 24), ("subtitle", "章节卡副标题", 36)),
+    "dataCounter": (("label", "数据卡说明", 24), ("prefix", "数据前缀", 8), ("suffix", "数据后缀", 8)),
+    "graphicCard": (("title", "图解卡标题", 28), ("footnote", "图解卡脚注", 40)),
+    "popIn": (("text", "弹出字幕", 36),),
+    "highlightPill": (("text", "荧光高亮句", 36), ("target_phrase", "高亮词", 16)),
+    "typewriter": (("text", "打字机文案", 36),),
+    "equation": (("result", "公式结论", 24),),
+}
+
+
+class CopySheetError(ValueError):
+    """Gate 2 文案编订表校验、解析或锁版失败异常。"""
+
+    def __init__(self, message: str, *, errors: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.errors = list(errors) if errors else [message]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def escape_md_cell(value: Any) -> str:
+    """将任意单元格文本安全转义为 Markdown 表格单元格（换行→`<br>`，竖线→`&#124;`）。"""
+
+    text = "" if value is None else str(value)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    escaped = html.escape(normalized, quote=False)
+    escaped = escaped.replace("|", "&#124;")
+    escaped = escaped.replace("\n", "<br>")
+    return escaped
+
+
+def unescape_md_cell(cell: str) -> str:
+    """将 Markdown 表格单元格还原为原始多行文本。"""
+
+    stripped = cell.strip()
+    restored = re.sub(r"<br\s*/?>", "\n", stripped, flags=re.IGNORECASE)
+    restored = restored.replace(r"\|", "|")
+    return html.unescape(restored)
+
+
+def format_ms_mmss(ms: int) -> str:
+    """将毫秒格式化为 `MM:SS`（超过 1 小时自动扩展为 `HH:MM:SS`）。"""
+
+    total_sec = max(0, int(round(ms / 1000.0)))
+    hours, rem = divmod(total_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def parse_time_window_ms(window_text: str) -> tuple[int, int]:
+    """解析 `MM:SS-MM:SS` 或 `HH:MM:SS-HH:MM:SS` 为 `(start_ms, end_ms)`。"""
+
+    match = _TIME_WINDOW_RE.match(window_text or "")
+    if not match:
+        raise ValueError(f"时间窗格式非法: {window_text!r}（应为 MM:SS-MM:SS）")
+    sh, sm, ss, eh, em, es = match.groups()
+    start_s = int(sh or 0) * 3600 + int(sm) * 60 + int(ss)
+    end_s = int(eh or 0) * 3600 + int(em) * 60 + int(es)
+    if end_s <= start_s:
+        raise ValueError(f"时间窗起止倒挂: {window_text!r}")
+    return start_s * 1000, end_s * 1000
+
+
+def compute_base_spec_sha256(
+    polish_spec: Mapping[str, Any],
+    overlay_spec: Mapping[str, Any] | None = None,
+) -> str:
+    """计算用于防上游漂移的 `base-sha256` 基准哈希。"""
+
+    payload: dict[str, Any] = {"polish_spec": polish_spec}
+    if overlay_spec is not None:
+        payload["overlay_events"] = [
+            {
+                "event_id": ev.get("event_id"),
+                "kind": ev.get("kind"),
+                "start_ms": ev.get("start_ms"),
+                "end_ms": ev.get("end_ms"),
+                "payload": ev.get("payload"),
+            }
+            for ev in overlay_spec.get("events", [])
+            if isinstance(ev, Mapping)
+        ]
+    return canonical_sha256(payload, strip_volatile=True)
+
+
+def _normalize_clips_bundle(
+    polish_spec: Mapping[str, Any],
+) -> tuple[bool, list[dict[str, Any]]]:
+    """兼容单条 polish_spec 与批量 `{clips: [...]}` 两种结构。"""
+
+    if isinstance(polish_spec.get("clips"), list):
+        clips = [dict(c) for c in polish_spec["clips"] if isinstance(c, Mapping)]
+        return True, clips
+    return False, [dict(polish_spec)]
+
+
+def _extract_rows_for_clip(
+    clip_spec: Mapping[str, Any],
+    overlay_spec: Mapping[str, Any] | None = None,
+) -> list[tuple[str, str, str]]:
+    """从单条切片规格与动效规格提取有序 `(字段键名, 中文用途, 编订值)` 行列表。"""
+
+    rows: list[tuple[str, str, str]] = []
+
+    # 1. 底图主副标题 / 说明 / 角标
+    rows.append(("title", "主标题（必填）", str(clip_spec.get("title") or "")))
+    rows.append(("subtitle", "副标题", str(clip_spec.get("subtitle") or "")))
+    rows.append(("descriptor", "中间说明", str(clip_spec.get("descriptor") or "")))
+    footer_raw = clip_spec.get("footer")
+    footer_policy = str(clip_spec.get("footer_policy") or "")
+    if footer_policy == "explicitly_omitted" or footer_raw is None or str(footer_raw).strip() == "":
+        footer_display = EXPLICIT_EMPTY_MARKER if footer_policy == "explicitly_omitted" else str(footer_raw or "")
+    else:
+        footer_display = str(footer_raw)
+    rows.append(("footer", "底部角标（可填 [留空] 省略）", footer_display))
+
+    # 2. 章节标题与起止时间窗
+    chapters = clip_spec.get("chapters") or []
+    for idx, ch in enumerate(chapters, start=1):
+        if not isinstance(ch, Mapping):
+            continue
+        label = str(ch.get("short_title") or ch.get("label") or ch.get("title") or "")
+        start_ms = int(ch.get("start_ms", 0) or 0)
+        end_ms = int(ch.get("end_ms", start_ms + 1000) or (start_ms + 1000))
+        rows.append((f"chapter.{idx}.label", f"章节 {idx} 标题", label))
+        rows.append((f"chapter.{idx}.time", f"章节 {idx} 时间窗 (MM:SS-MM:SS)", f"{format_ms_mmss(start_ms)}-{format_ms_mmss(end_ms)}"))
+
+    # 3. 金句高亮关键词
+    raw_kw = clip_spec.get("highlight_keywords")
+    if raw_kw is None:
+        # 兼容从 quotes[].highlight_keywords 聚合
+        kw_list: list[str] = []
+        for q in clip_spec.get("quotes") or []:
+            if isinstance(q, Mapping):
+                for kw in q.get("highlight_keywords") or q.get("keywords") or []:
+                    s = str(kw).strip()
+                    if s and s not in kw_list:
+                        kw_list.append(s)
+        kw_text = ", ".join(kw_list)
+    elif isinstance(raw_kw, str):
+        kw_text = raw_kw
+    else:
+        kw_text = ", ".join(str(k).strip() for k in raw_kw if str(k).strip())
+    rows.append(("highlights.keywords", "金句高亮词（逗号分隔）", kw_text))
+
+    # 4. Track B 动效卡片文案 overlay.<id>.<field>
+    effective_overlay = overlay_spec
+    if effective_overlay is None and isinstance(clip_spec.get("overlay_spec"), Mapping):
+        effective_overlay = clip_spec["overlay_spec"]
+    if isinstance(effective_overlay, Mapping):
+        for ev in effective_overlay.get("events") or []:
+            if not isinstance(ev, Mapping):
+                continue
+            eid = str(ev.get("event_id") or "").strip()
+            kind = str(ev.get("kind") or "").strip()
+            payload = ev.get("payload")
+            if not eid or not isinstance(payload, Mapping):
+                continue
+            field_specs = _OVERLAY_TEXT_FIELDS.get(kind, ())
+            for field_name, zh_label, max_chars in field_specs:
+                if field_name in payload and payload[field_name] is not None:
+                    limit_note = f"（≤{max_chars}字）" if max_chars else ""
+                    rows.append(
+                        (
+                            f"overlay.{eid}.{field_name}",
+                            f"动效 {kind} · {zh_label}{limit_note}",
+                            str(payload[field_name]),
+                        )
+                    )
+
+    # 5. 封面文案
+    cover = clip_spec.get("cover") if isinstance(clip_spec.get("cover"), Mapping) else {}
+    cover_headline = str(cover.get("headline") or clip_spec.get("title") or "")
+    cover_subhead = str(cover.get("subhead") or clip_spec.get("subtitle") or "")
+    cover_badge = str(cover.get("badge") or "")
+    rows.append(("cover.headline", "封面主标题（必填）", cover_headline))
+    rows.append(("cover.subhead", "封面副标题", cover_subhead))
+    rows.append(("cover.badge", "封面角标", cover_badge))
+
+    # 6. 强调色、选色依据与各层字号
+    palette = clip_spec.get("palette") if isinstance(clip_spec.get("palette"), Mapping) else {}
+    accent_color = str(palette.get("accent_color") or palette.get("accent") or "#E5A84B")
+    palette_reason = str(palette.get("reason") or "品牌默认/自动取色")
+    rows.append(("palette.accent_color", "强调色 (#RRGGBB)", accent_color))
+    rows.append(("palette.reason", "选色依据", palette_reason))
+
+    font_sizes = clip_spec.get("font_sizes") if isinstance(clip_spec.get("font_sizes"), Mapping) else {}
+    if not font_sizes:
+        font_sizes = {"title": 62, "subtitle": 54, "caption": 54}
+    for fname, fval in font_sizes.items():
+        rows.append((f"font_sizes.{fname}", f"字号 · {fname} (12..120)", str(fval)))
+
+    return rows
+
+
+def generate_copy_sheet_markdown(
+    polish_spec: Mapping[str, Any],
+    *,
+    overlay_spec: Mapping[str, Any] | None = None,
+    srt_rel_path: str | None = None,
+    status: str = COPY_STATUS_PENDING,
+) -> str:
+    """生成 Gate 2 `画面文字编订.md`（纯文本 Markdown，支持单切片或批量多切片）。"""
+
+    base_sha = compute_base_spec_sha256(polish_spec, overlay_spec=overlay_spec)
+    _, clips = _normalize_clips_bundle(polish_spec)
+
+    lines: list[str] = [
+        "# 画面文字编订",
+        "",
+        "这是正式渲染前的文案锁版单。请直接修改最后一列「编订内容」；逐字口述字幕请点击下方 SRT 链接校对。",
+        "确认无误后，将下方 `copy-status` 改为 `user-confirmed`，再执行 `pe polish copy apply`。",
+        "**沉默不是同意**：未确认前 `pe polish render` 默认拒绝正式出片。严禁删除表格行（可选字段留空或填 `[留空]`）。",
+        "",
+        f"<!-- base-sha256: {base_sha} -->",
+        f"<!-- copy-status: {status} -->",
+        "",
+    ]
+
+    for idx, clip in enumerate(clips, start=1):
+        clip_id = str(clip.get("clip_id") or clip.get("cut_name") or f"clip_{idx:02d}")
+        lines.append(f"## {clip_id}")
+        lines.append("")
+        clip_srt = clip.get("srt_rel_path") or srt_rel_path
+        if clip_srt:
+            lines.append(f"- 口述字幕 SRT：`{clip_srt}`")
+            lines.append("")
+
+        lines.append("| 字段键名 | 用途说明 | 编订内容 |")
+        lines.append("|---|---|---|")
+        clip_overlay = overlay_spec if len(clips) == 1 else clip.get("overlay_spec")
+        for key, label, val in _extract_rows_for_clip(clip, overlay_spec=clip_overlay):
+            lines.append(f"| `{key}` | {escape_md_cell(label)} | {escape_md_cell(val)} |")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def export_copy_sheet(
+    polish_spec: Mapping[str, Any],
+    out_path: str | Path,
+    *,
+    overlay_spec: Mapping[str, Any] | None = None,
+    srt_rel_path: str | None = None,
+) -> dict[str, Any]:
+    """生成并落盘 `画面文字编订.md`，返回路径、基准哈希与内容哈希。"""
+
+    md_text = generate_copy_sheet_markdown(
+        polish_spec,
+        overlay_spec=overlay_spec,
+        srt_rel_path=srt_rel_path,
+        status=COPY_STATUS_PENDING,
+    )
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(md_text, encoding="utf-8")
+    return {
+        "path": str(target),
+        "base_sha256": compute_base_spec_sha256(polish_spec, overlay_spec=overlay_spec),
+        "copy_sheet_sha256": file_sha256(target),
+        "status": COPY_STATUS_PENDING,
+    }
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    """按未转义的 `|` 切分 Markdown 表格行（保护 `\\|` 与 `&#124;`）。"""
+
+    trimmed = line.strip()
+    if trimmed.startswith("|"):
+        trimmed = trimmed[1:]
+    if trimmed.endswith("|") and not trimmed.endswith(r"\|"):
+        trimmed = trimmed[:-1]
+
+    cells: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in trimmed:
+        if escaped:
+            buf.append("\\" + ch if ch != "|" else r"\|")
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "|":
+            cells.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    cells.append("".join(buf))
+    return cells
+
+
+def parse_copy_sheet(markdown_text: str) -> dict[str, Any]:
+    """解析 `画面文字编订.md`，提取 `base_sha256`、`copy_status` 与各切片键值表。"""
+
+    sha_match = _BASE_SHA_RE.search(markdown_text)
+    status_match = _STATUS_RE.search(markdown_text)
+    base_sha = sha_match.group(1).lower() if sha_match else None
+    copy_status = status_match.group(1).strip() if status_match else None
+
+    clips: dict[str, dict[str, str]] = {}
+    current_clip: str | None = None
+    in_table = False
+
+    for raw_line in markdown_text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("## "):
+            current_clip = line[3:].strip()
+            if current_clip not in clips:
+                clips[current_clip] = {}
+            in_table = False
+            continue
+
+        if not line.startswith("|"):
+            in_table = False
+            continue
+
+        cells = _split_md_table_row(line)
+        if len(cells) < 3:
+            continue
+
+        c0 = cells[0].strip()
+        # 跳过表头与分隔线
+        if c0 in {"字段键名", "key", "field"} or set(c0) <= {"-", ":"}:
+            in_table = True
+            continue
+        if not in_table and all(set(c.strip()) <= {"-", ":"} for c in cells[:3]):
+            in_table = True
+            continue
+
+        key = c0.strip("`").strip()
+        if not key:
+            continue
+        if current_clip is None:
+            current_clip = "default"
+            clips.setdefault(current_clip, {})
+        value = unescape_md_cell(cells[2])
+        clips[current_clip][key] = value
+
+    return {
+        "base_sha256": base_sha,
+        "copy_status": copy_status,
+        "clips": clips,
+        "sheet_sha256": hashlib.sha256(markdown_text.encode("utf-8")).hexdigest(),
+    }
+
+
+def audit_copy_against_brand_policy(
+    texts: Mapping[str, str],
+    brand_profile: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按 `brand_profile.copy_policy` 执行受众可见性防火墙与禁用词检查。"""
+
+    policy = (
+        brand_profile.get("copy_policy", {})
+        if isinstance(brand_profile, Mapping) and isinstance(brand_profile.get("copy_policy"), Mapping)
+        else {}
+    )
+    enforce_firewall = bool(policy.get("enforce_visibility_firewall", True))
+    enforce_cold = bool(policy.get("enforce_cold_reader_check", True))
+
+    jargon_list = [str(w).strip() for w in policy.get("internal_jargon_blocklist", []) if str(w).strip()]
+    forbidden_list = [str(w).strip() for w in policy.get("forbidden_phrases", []) if str(w).strip()]
+
+    firewall_hits: list[str] = []
+    forbidden_hits: list[str] = []
+
+    for field_key, val in texts.items():
+        if not val or field_key in {"palette.accent_color", "palette.reason"} or field_key.startswith("font_sizes."):
+            continue
+        if field_key.endswith(".time"):
+            continue
+        if enforce_firewall:
+            for jargon in jargon_list:
+                if jargon.lower() in val.lower():
+                    firewall_hits.append(f"{field_key}: 包含内部制作链术语 {jargon!r}")
+        if enforce_cold:
+            for bad in forbidden_list:
+                if bad.lower() in val.lower():
+                    forbidden_hits.append(f"{field_key}: 命中品牌禁用词 {bad!r}")
+
+    return {
+        "visibility_firewall_pass": len(firewall_hits) == 0,
+        "cold_reader_pass": len(forbidden_hits) == 0,
+        "warnings": firewall_hits + forbidden_hits,
+    }
+
+
+def _apply_clip_edits(
+    clip_spec: Mapping[str, Any],
+    edited_fields: Mapping[str, str],
+    *,
+    expected_keys: Sequence[str],
+    overlay_spec: Mapping[str, Any] | None = None,
+    clip_label: str = "default",
+) -> tuple[dict[str, Any], dict[str, Any] | None, list[str]]:
+    """校验并回填单条切片的编订字段，返回 `(compiled_clip, updated_overlay, errors)`。"""
+
+    errors: list[str] = []
+    compiled = copy.deepcopy(dict(clip_spec))
+    updated_overlay = copy.deepcopy(dict(overlay_spec)) if isinstance(overlay_spec, Mapping) else None
+
+    # 1. 严禁删行导致字段静默丢失
+    missing_keys = [k for k in expected_keys if k not in edited_fields]
+    if missing_keys:
+        errors.append(f"[{clip_label}] 禁止删除表格行，缺失字段: {', '.join(missing_keys)}")
+        return compiled, updated_overlay, errors
+
+    # 2. 标题与角标校验
+    title = edited_fields.get("title", "").strip()
+    if not title:
+        errors.append(f"[{clip_label}] title: 主标题不能为空")
+    compiled["title"] = title
+    compiled["subtitle"] = edited_fields.get("subtitle", "").strip()
+    compiled["descriptor"] = edited_fields.get("descriptor", "").strip()
+
+    footer_val = edited_fields.get("footer", "").strip()
+    if footer_val == EXPLICIT_EMPTY_MARKER:
+        compiled["footer"] = ""
+        compiled["footer_policy"] = "explicitly_omitted"
+    else:
+        compiled["footer"] = footer_val
+        compiled["footer_policy"] = "explicit" if footer_val else "empty"
+
+    # 3. 章节标题与单调递增时间窗
+    chapter_indices: set[int] = set()
+    for key in edited_fields:
+        m = _CHAPTER_KEY_RE.match(key)
+        if m:
+            chapter_indices.add(int(m.group(1)))
+
+    if chapter_indices:
+        orig_chapters = list(compiled.get("chapters") or [])
+        new_chapters: list[dict[str, Any]] = []
+        prev_end = -1
+        for idx in sorted(chapter_indices):
+            ch_label = edited_fields.get(f"chapter.{idx}.label", "").strip()
+            ch_time = edited_fields.get(f"chapter.{idx}.time", "").strip()
+            if not ch_label:
+                errors.append(f"[{clip_label}] chapter.{idx}.label: 章节标题不能为空")
+            s_ms, e_ms = 0, 0
+            try:
+                s_ms, e_ms = parse_time_window_ms(ch_time)
+                if prev_end >= 0 and s_ms < prev_end:
+                    errors.append(
+                        f"[{clip_label}] chapter.{idx}.time: 时间窗不单调（起点 {s_ms}ms 小于上一章终点 {prev_end}ms）"
+                    )
+                prev_end = e_ms
+            except ValueError as exc:
+                errors.append(f"[{clip_label}] chapter.{idx}.time: {exc}")
+
+            base_ch = dict(orig_chapters[idx - 1]) if idx - 1 < len(orig_chapters) and isinstance(orig_chapters[idx - 1], Mapping) else {}
+            base_ch["index"] = idx
+            base_ch["chapter_id"] = str(base_ch.get("chapter_id") or f"ch_{idx:02d}")
+            base_ch["label"] = ch_label
+            base_ch["short_title"] = ch_label
+            base_ch["title"] = base_ch.get("title") or ch_label
+            base_ch["start_ms"] = s_ms
+            base_ch["end_ms"] = e_ms
+            new_chapters.append(base_ch)
+        compiled["chapters"] = new_chapters
+
+    # 4. 金句高亮词
+    raw_kw = edited_fields.get("highlights.keywords", "")
+    # 同时兼容中文逗号、顿号与英文逗号
+    split_kw = [tok.strip() for tok in re.split(r"[,，、;；]+", raw_kw) if tok.strip()]
+    compiled["highlight_keywords"] = split_kw
+
+    # 5. Track B 动效文案 overlay.<id>.<field>
+    overlay_events_by_id: dict[str, dict[str, Any]] = {}
+    if updated_overlay is not None and isinstance(updated_overlay.get("events"), list):
+        for ev in updated_overlay["events"]:
+            if isinstance(ev, dict) and ev.get("event_id"):
+                overlay_events_by_id[str(ev["event_id"])] = ev
+
+    for key, val in edited_fields.items():
+        m = _OVERLAY_KEY_RE.match(key)
+        if not m:
+            continue
+        eid, field_name = m.group(1), m.group(2)
+        cleaned = val.strip()
+        if not cleaned:
+            errors.append(f"[{clip_label}] {key}: 动效文案不能为空")
+            continue
+        ev = overlay_events_by_id.get(eid)
+        if ev is not None:
+            kind = str(ev.get("kind") or "")
+            # 检查单行字数上限（如 slam <= 8 字）
+            for fname, _zhl, max_chars in _OVERLAY_TEXT_FIELDS.get(kind, ()):
+                if fname == field_name and max_chars is not None:
+                    # 按单行最宽行计算字数
+                    max_line_len = max((len(part.strip()) for part in cleaned.splitlines()), default=0)
+                    if max_line_len > max_chars:
+                        errors.append(
+                            f"[{clip_label}] {key}: {kind}.{field_name} 单行长度 {max_line_len} 超过上限 {max_chars} 字"
+                        )
+            ev.setdefault("payload", {})[field_name] = cleaned
+
+    # 6. 封面文案
+    cover = dict(compiled.get("cover") or {}) if isinstance(compiled.get("cover"), Mapping) else {}
+    cover_headline = edited_fields.get("cover.headline", "").strip()
+    if not cover_headline:
+        errors.append(f"[{clip_label}] cover.headline: 封面主标题不能为空")
+    cover["headline"] = cover_headline
+    cover["subhead"] = edited_fields.get("cover.subhead", "").strip()
+    cover["badge"] = edited_fields.get("cover.badge", "").strip()
+    compiled["cover"] = cover
+
+    # 7. 强调色、选色依据与各层字号
+    palette = dict(compiled.get("palette") or {}) if isinstance(compiled.get("palette"), Mapping) else {}
+    accent = edited_fields.get("palette.accent_color", "").strip()
+    if not _HEX_COLOR_RE.match(accent):
+        errors.append(f"[{clip_label}] palette.accent_color: 颜色 {accent!r} 必须严格匹配 #RRGGBB")
+    else:
+        palette["accent_color"] = accent.upper()
+        palette["accent"] = accent.upper()
+    palette["reason"] = edited_fields.get("palette.reason", "").strip()
+    compiled["palette"] = palette
+
+    font_sizes = dict(compiled.get("font_sizes") or {}) if isinstance(compiled.get("font_sizes"), Mapping) else {}
+    for key, val in edited_fields.items():
+        m = _FONT_SIZE_KEY_RE.match(key)
+        if not m:
+            continue
+        fname = m.group(1)
+        try:
+            ival = int(val.strip())
+        except ValueError:
+            errors.append(f"[{clip_label}] {key}: 字号必须为整数，当前为 {val!r}")
+            continue
+        if not (12 <= ival <= 120):
+            errors.append(f"[{clip_label}] {key}: 字号 {ival} 超出合法区间 [12, 120]")
+            continue
+        font_sizes[fname] = ival
+    compiled["font_sizes"] = font_sizes
+
+    return compiled, updated_overlay, errors
+
+
+def apply_copy_sheet(
+    polish_spec_path: str | Path,
+    sheet_path: str | Path,
+    *,
+    approval: str,
+    accept_default: bool = False,
+    overlay_spec_path: str | Path | None = None,
+    srt_path: str | Path | None = None,
+    brand_profile: Mapping[str, Any] | None = None,
+    compiled_out_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """执行 Gate 2 锁版回写：校验哈希与确认门禁、绝不覆写草稿、写出 `polish_spec.compiled.json`。"""
+
+    approval_clean = (approval or "").strip()
+    if not approval_clean:
+        raise CopySheetError("缺少用户确认依据（--approval 不能为空；沉默不是同意）")
+
+    spec_file = Path(polish_spec_path)
+    sheet_file = Path(sheet_path)
+    if not spec_file.is_file():
+        raise CopySheetError(f"未找到原始 polish_spec.json: {spec_file}")
+    if not sheet_file.is_file():
+        raise CopySheetError(f"未找到文案编订表: {sheet_file}")
+
+    raw_spec = read_json(spec_file)
+    if not isinstance(raw_spec, Mapping):
+        raise CopySheetError("polish_spec.json 根节点必须为 JSON 对象")
+
+    overlay_file = Path(overlay_spec_path) if overlay_spec_path is not None else None
+    raw_overlay: dict[str, Any] | None = None
+    if overlay_file is not None and overlay_file.is_file():
+        loaded_ov = read_json(overlay_file)
+        if isinstance(loaded_ov, dict):
+            raw_overlay = loaded_ov
+
+    sheet_text = sheet_file.read_text(encoding="utf-8")
+    parsed = parse_copy_sheet(sheet_text)
+
+    # 1. 校验 base-sha256 防止上游变更后错套旧表
+    expected_base_sha = compute_base_spec_sha256(raw_spec, overlay_spec=raw_overlay)
+    if not parsed["base_sha256"]:
+        raise CopySheetError("文案编订表缺少 <!-- base-sha256: ... --> 校验头")
+    if parsed["base_sha256"] != expected_base_sha:
+        raise CopySheetError(
+            f"base-sha256 漂移拦截：编订表基于 {parsed['base_sha256'][:12]}，当前 polish_spec 为 {expected_base_sha[:12]}，请重新导出编订表"
+        )
+
+    # 2. 校验 copy-status 门禁（沉默不是同意）
+    status = parsed["copy_status"]
+    if not accept_default and status != COPY_STATUS_CONFIRMED:
+        raise CopySheetError(
+            f"文案尚未锁版：当前 copy-status={status!r}，请审阅后改为 {COPY_STATUS_CONFIRMED!r}（或显式传入 accept_default=True 且提供 --approval）"
+        )
+
+    is_batch, base_clips = _normalize_clips_bundle(raw_spec)
+    all_errors: list[str] = []
+    compiled_clips: list[dict[str, Any]] = []
+    final_overlay = raw_overlay
+    all_audit_texts: dict[str, str] = {}
+
+    for idx, clip in enumerate(base_clips, start=1):
+        clip_id = str(clip.get("clip_id") or clip.get("cut_name") or f"clip_{idx:02d}")
+        edited_fields = parsed["clips"].get(clip_id)
+        if edited_fields is None and len(base_clips) == 1 and len(parsed["clips"]) == 1:
+            edited_fields = next(iter(parsed["clips"].values()))
+        if edited_fields is None:
+            all_errors.append(f"文案编订表缺少切片区块 '## {clip_id}'")
+            continue
+
+        clip_overlay = raw_overlay if not is_batch else clip.get("overlay_spec")
+        expected_rows = _extract_rows_for_clip(clip, overlay_spec=clip_overlay)
+        expected_keys = [k for k, _, _ in expected_rows]
+
+        compiled_clip, updated_clip_ov, clip_errors = _apply_clip_edits(
+            clip,
+            edited_fields,
+            expected_keys=expected_keys,
+            overlay_spec=clip_overlay,
+            clip_label=clip_id,
+        )
+        all_errors.extend(clip_errors)
+        if is_batch and updated_clip_ov is not None:
+            compiled_clip["overlay_spec"] = updated_clip_ov
+        elif not is_batch and updated_clip_ov is not None:
+            final_overlay = updated_clip_ov
+
+        compiled_clips.append(compiled_clip)
+        for k, v in edited_fields.items():
+            all_audit_texts[f"{clip_id}.{k}"] = v
+
+    if all_errors:
+        raise CopySheetError("文案编订表校验失败:\n- " + "\n- ".join(all_errors), errors=all_errors)
+
+    audit = audit_copy_against_brand_policy(all_audit_texts, brand_profile=brand_profile)
+    confirmed_at = _utc_now_iso()
+    sheet_sha = file_sha256(sheet_file)
+    srt_sha = file_sha256(srt_path) if srt_path is not None and Path(srt_path).is_file() else None
+
+    if is_batch:
+        compiled_payload: dict[str, Any] = copy.deepcopy(dict(raw_spec))
+        compiled_payload["clips"] = compiled_clips
+    else:
+        compiled_payload = compiled_clips[0]
+
+    compiled_payload["base_spec_sha256"] = expected_base_sha
+    compiled_payload["copy_sheet_sha256"] = sheet_sha
+    compiled_payload["srt_sha256"] = srt_sha
+    compiled_payload["copy_confirmation"] = "confirmed"
+    compiled_payload["copy_approval"] = {
+        "mode": "accept_default" if accept_default and status != COPY_STATUS_CONFIRMED else "user_confirmed",
+        "evidence": approval_clean,
+        "confirmed_at": confirmed_at,
+    }
+    compiled_payload["copy_audit"] = audit
+
+    # 严禁覆盖原始 polish_spec.json：输出到 polish_spec.compiled.json
+    dest_compiled = (
+        Path(compiled_out_path)
+        if compiled_out_path is not None
+        else spec_file.with_name("polish_spec.compiled.json")
+    )
+    if dest_compiled.resolve() == spec_file.resolve():
+        raise CopySheetError("禁止覆盖原始草稿 polish_spec.json，请输出至独立编译文件 polish_spec.compiled.json")
+
+    atomic_write_json(dest_compiled, compiled_payload)
+
+    if overlay_file is not None and final_overlay is not None:
+        atomic_write_json(overlay_file, final_overlay)
+
+    return {
+        "ok": True,
+        "compiled_path": str(dest_compiled),
+        "overlay_synced": bool(overlay_file is not None and final_overlay is not None),
+        "copy_sheet_sha256": sheet_sha,
+        "base_spec_sha256": expected_base_sha,
+        "srt_sha256": srt_sha,
+        "copy_confirmation": "confirmed",
+        "copy_approval": compiled_payload["copy_approval"],
+        "copy_audit": audit,
+    }
+
+
+def verify_copy_confirmation(
+    compiled_spec_path: str | Path,
+    sheet_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """供 `pe polish render` 渲染前核验 Gate 2 锁版是否有效（未锁版或被篡改则阻断）。"""
+
+    cpath = Path(compiled_spec_path)
+    if not cpath.is_file():
+        return {"status": "pending", "ok": False, "reason": "缺少 polish_spec.compiled.json"}
+
+    try:
+        data = read_json(cpath)
+    except (OSError, ValueError) as exc:
+        return {"status": "stale", "ok": False, "reason": f"编译版文案 JSON 损坏: {exc}"}
+
+    if not isinstance(data, Mapping):
+        return {"status": "stale", "ok": False, "reason": "polish_spec.compiled.json 格式非法"}
+
+    if data.get("copy_confirmation") != "confirmed":
+        return {"status": "pending", "ok": False, "reason": "copy_confirmation 非 confirmed"}
+
+    approval = data.get("copy_approval")
+    if not isinstance(approval, Mapping) or not str(approval.get("evidence") or "").strip():
+        return {"status": "pending", "ok": False, "reason": "缺少有效的 copy_approval.evidence"}
+
+    recorded_sha = str(data.get("copy_sheet_sha256") or "")
+    if sheet_path is not None and Path(sheet_path).is_file():
+        actual_sha = file_sha256(sheet_path)
+        if recorded_sha and actual_sha != recorded_sha:
+            return {
+                "status": "stale",
+                "ok": False,
+                "reason": "画面文字编订.md 在锁版后被修改，请重新执行 pe polish copy apply",
+                "copy_sheet_sha256": actual_sha,
+            }
+
+    audit = data.get("copy_audit") if isinstance(data.get("copy_audit"), Mapping) else {}
+    return {
+        "status": "confirmed",
+        "ok": True,
+        "copy_sheet_sha256": recorded_sha or None,
+        "confirmed_at": approval.get("confirmed_at"),
+        "evidence": approval.get("evidence"),
+        "visibility_firewall_pass": bool(audit.get("visibility_firewall_pass", True)),
+        "cold_reader_pass": bool(audit.get("cold_reader_pass", True)),
+    }
+
+
+__all__ = [
+    "COPY_STATUS_CONFIRMED",
+    "COPY_STATUS_PENDING",
+    "EXPLICIT_EMPTY_MARKER",
+    "CopySheetError",
+    "apply_copy_sheet",
+    "audit_copy_against_brand_policy",
+    "compute_base_spec_sha256",
+    "escape_md_cell",
+    "export_copy_sheet",
+    "format_ms_mmss",
+    "generate_copy_sheet_markdown",
+    "parse_copy_sheet",
+    "parse_time_window_ms",
+    "unescape_md_cell",
+    "verify_copy_confirmation",
+]

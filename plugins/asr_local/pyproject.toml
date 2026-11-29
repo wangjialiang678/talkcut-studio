@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "talkcut-asr-local"
+version = "1.0.0"
+description = "Zero-PyTorch local word-level ASR & speaker diarization worker for cutpoint_lab."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "numpy>=1.26,<3",
+    "sherpa-onnx>=1.10.30",
+    "huggingface-hub>=0.26,<1",
+    # Apple Silicon 原生 MLX Qwen3-ASR + ForcedAligner（仅 darwin+arm64 安装，零 PyTorch）
+    "mlx-qwen3-asr>=0.3.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.optional-dependencies]
+# 国内 ModelScope 直下增强（可选，worker 内置纯 urllib / HF_ENDPOINT 兜底，不强依赖 SDK）
+cn = ["modelscope>=1.20"]
+
+[project.scripts]
+asr-local-worker = "asr_local_worker:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["asr_local_worker.py"]

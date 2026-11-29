@@ -1,0 +1,13 @@
+[project]
+name = "talkcut-sfx-engine"
+version = "1.0.0"
+description = "Self-owned CC0 SFX pack, Freesound retriever, anti-noise planner & FFmpeg mixer for TalkCut"
+requires-python = ">=3.11"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["synth_pack", "freesound", "planner", "mixer", "worker"]

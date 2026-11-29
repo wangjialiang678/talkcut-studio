@@ -1,0 +1,17 @@
+[plugin]
+name = "nle_export"
+version = "1.0.0"
+runtime = "uv_python"
+entry = "worker.py"
+python = ">=3.11,<3.13"
+platforms = ["darwin-arm64", "darwin-x86_64", "linux-x86_64", "win32"]
+timeout_default_s = 300
+
+[capabilities]
+actions = ["export"]
+
+[secrets]
+optional = []
+
+[mirrors]
+needs = ["pypi"]

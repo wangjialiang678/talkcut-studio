@@ -1,0 +1,11 @@
+[project]
+name = "talkcut-overlay-bridge"
+version = "1.0.0"
+description = "Track B 14+1 FX dual-backend overlay engine (rk + self-owned Apache-2.0 HyperFrames + native FFmpeg FX)."
+requires-python = ">=3.11"
+dependencies = [
+    "Pillow>=10.4.0",
+]
+
+[tool.uv]
+package = false

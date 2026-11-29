@@ -1,0 +1,17 @@
+[plugin]
+name = "asr_local"
+version = "1.0.0"
+runtime = "uv_python"
+entry = "asr_local_worker.py"
+python = ">=3.11,<3.14"
+platforms = ["darwin-arm64", "darwin-x86_64", "linux-x86_64"]
+timeout_default_s = 3600
+
+[capabilities]
+actions = ["transcribe", "transcribe_batch", "probe"]
+
+[secrets]
+optional = ["HF_TOKEN", "MODELSCOPE_API_TOKEN"]
+
+[mirrors]
+needs = ["pypi", "huggingface", "modelscope"]

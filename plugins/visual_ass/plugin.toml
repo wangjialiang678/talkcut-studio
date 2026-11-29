@@ -1,0 +1,17 @@
+[plugin]
+name = "visual_ass"
+version = "1.0.0"
+runtime = "uv_python"
+entry = "worker.py"
+python = ">=3.11"
+platforms = ["darwin-arm64", "darwin-x86_64", "linux-x86_64"]
+timeout_default_s = 120
+
+[capabilities]
+actions = ["palette", "plate", "ass", "render_track_a", "probe"]
+
+[secrets]
+optional = []
+
+[mirrors]
+needs = ["pypi"]

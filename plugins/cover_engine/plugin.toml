@@ -1,0 +1,5 @@
+[plugin]
+name = "cover_engine"
+version = "1.0.0"
+entry = "worker.py"
+description = "智能挑帧评分器与 3:4 / 4:3 / 16:9 三画幅防压脸封面渲染引擎"

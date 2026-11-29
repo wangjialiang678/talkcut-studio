@@ -1,0 +1,20 @@
+[plugin]
+name = "broll_engine"
+version = "1.0.0"
+entry = "worker.py"
+description = "Auto B-roll stock search (Pexels/Pixabay/Coverr/Unsplash), dual-mode VLM tagger/scorer, and Playwright real proof capture."
+actions = [
+    "stock-search",
+    "vlm-tag",
+    "vlm-score",
+    "proof-capture",
+    "proof-batch",
+    "doctor",
+]
+secret_keys = [
+    "DASHSCOPE_API_KEY",
+    "PEXELS_API_KEY",
+    "PIXABAY_API_KEY",
+    "COVERR_API_KEY",
+    "UNSPLASH_ACCESS_KEY",
+]

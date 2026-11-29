@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "talkcut-plugin-broll-engine"
+version = "1.0.0"
+description = "Isolated Layer 2 plugin for TalkCut video-broll: stock providers, dual-mode VLM tagger/scorer, and Playwright proof capture."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+browser = [
+    "playwright>=1.48",
+    "pillow>=10.4",
+]
+local-vlm = [
+    "mlx-vlm>=0.1",
+]

@@ -1,0 +1,15 @@
+name: tests-macos
+# macOS runner 计费倍率 10x，仅手动触发（Michael 本机每天在跑 mac 测试，这里只做按需交叉确认）
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg
+        run: brew install ffmpeg
+      - name: Run tests
+        run: python scripts/run_tests.py

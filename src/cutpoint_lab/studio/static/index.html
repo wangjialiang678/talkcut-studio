@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paper Edit Studio · 纸面精剪工作台</title>
+  <link rel="stylesheet" href="/static/studio-tokens.css">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app">
+    <!-- 左侧窄轨：全局项目库、导入、看点、设置、反馈 -->
+    <nav class="rail" id="rail" aria-label="主工具栏">
+      <div class="rail-logo" title="Paper Edit Studio">
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="4.5" cy="4.5" r="2"/><circle cx="4.5" cy="11.5" r="2"/><path d="M13.5 3.5L6.2 10.2M6.2 5.8l7.3 6.7"/>
+        </svg>
+      </div>
+      <button class="rail-btn" id="railProjectsBtn" type="button" title="项目库与导入" aria-label="项目库与导入">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5a1.2 1.2 0 0 1 1.2-1.2h3.1l1.4 1.5h5.1A1.2 1.2 0 0 1 14 6v6.2a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.2V4.5z"/></svg>
+        <span class="rail-badge num" id="railProjectCount" hidden></span>
+      </button>
+      <button class="rail-btn" id="railImportBtn" type="button" title="导入新视频" aria-label="导入新视频">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V3M5 5.8L8 2.8l3 3M2.8 13.2h10.4"/></svg>
+      </button>
+      <button class="rail-btn" id="railTopicsBtn" type="button" title="看点与主题策划" aria-label="看点与主题策划">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="8,2.2 14,5.5 8,8.8 2,5.5"/><path d="M2 8.5l6 3.3 6-3.3M2 11.2l6 3.3 6-3.3"/></svg>
+      </button>
+      <span class="rail-spacer"></span>
+      <button class="rail-btn" id="settingsBtn" type="button" title="ASR 与系统设置" aria-label="ASR 与系统设置">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.3" fill="var(--surface-2)"/><circle cx="10.5" cy="8" r="1.3" fill="var(--surface-2)"/><circle cx="6.5" cy="11.5" r="1.3" fill="var(--surface-2)"/></svg>
+      </button>
+      <button class="rail-btn" id="feedbackLink" type="button" title="反馈问题" aria-label="反馈问题" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6.5L3 14.2V12h-.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z"/></svg>
+      </button>
+    </nav>
+
+    <!-- 项目库滑出抽屉 -->
+    <aside class="drawer" id="projectDrawer" hidden aria-label="项目库">
+      <div class="drawer-head">
+        <span class="drawer-title">项目库</span>
+        <button class="btn btn-icon btn-ghost" id="drawerCloseBtn" type="button" aria-label="关闭项目库">
+          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+      <div class="import-zone" id="importZone">
+        <input type="file" id="fileInput" accept="video/*,audio/*" hidden>
+        <div class="import-icon">
+          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V3M5 5.8L8 2.8l3 3M2.8 13.2h10.4"/></svg>
+        </div>
+        <div class="import-hint">拖入视频或音频素材</div>
+        <button class="btn btn-primary btn-sm" id="pickFileBtn" type="button">选择本地文件</button>
+        <div class="import-hint sub">或粘贴本机路径直接引用</div>
+        <div class="path-row">
+          <input type="text" id="pathInput" placeholder="/path/to/video.mp4">
+          <button class="btn btn-sm" id="importPathBtn" type="button">导入</button>
+        </div>
+        <div class="upload-progress" id="uploadProgress" hidden>
+          <div class="upload-bar"><span id="uploadBar"></span></div>
+          <span class="num" id="uploadPct">0%</span>
+        </div>
+      </div>
+      <div class="project-list" id="projectList"></div>
+    </aside>
+    <div class="drawer-mask" id="drawerMask" hidden></div>
+
+    <main class="main">
+      <!-- 顶部剪辑台控条 (46px) -->
+      <header class="appbar" id="appbar">
+        <button class="btn btn-icon btn-ghost" id="navToggleBtn" type="button" title="展开/收起左侧导航栏" aria-label="展开/收起左侧导航栏">
+          <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="10.4" rx="1.4"/><path d="M5.8 2.8v10.4"/></svg>
+        </button>
+
+        <button class="appbar-project-trigger" id="appbarProjectTrigger" type="button" title="切换项目">
+          <span class="appbar-brand">
+            <span class="appbar-name" id="appbarName">Paper Edit Studio</span>
+            <span class="appbar-version" id="appbarVersion" hidden></span>
+          </span>
+          <span class="appbar-meta tc" id="appbarMeta"></span>
+          <svg class="icon-caret" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+        </button>
+
+        <span class="appbar-sep" aria-hidden="true"></span>
+
+        <!-- 多方案切换胶囊 -->
+        <div class="cut-bar" id="cutBar" aria-label="剪辑方案切换"></div>
+
+        <span class="appbar-gap"></span>
+
+        <!-- 顶栏状态遥测与全局控制 -->
+        <div class="appbar-telemetry">
+          <button class="telemetry-pill" id="asrStatusBtn" type="button" title="查看或切换云端/本地双模 ASR 引擎">
+            <span class="status-dot dot-ok"></span>
+            <span class="telemetry-label">ASR</span>
+          </button>
+          <button class="telemetry-pill tc" id="topbarSpeedBtn" type="button" title="成片预览语速（1.0–1.5×）">1.0×</button>
+          <button class="telemetry-pill tc" id="qaStatusBtn" type="button" title="查看声学响度与接缝回检报告">
+            <span class="status-dot dot-idle"></span>
+            <span class="telemetry-label">待导出</span>
+          </button>
+        </div>
+
+        <span class="appbar-sep" aria-hidden="true"></span>
+
+        <div class="appbar-actions">
+          <button class="btn btn-icon btn-ghost" id="undoBtn" type="button" title="撤销（⌘Z）" aria-label="撤销" disabled>
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 4.2L2.5 6.8l2.7 2.6"/><path d="M2.8 6.8h6.4a3.6 3.6 0 1 1 0 7.2H7"/></svg>
+          </button>
+          <button class="btn btn-icon btn-ghost" id="redoBtn" type="button" title="重做（⇧⌘Z）" aria-label="重做" disabled>
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 4.2l2.7 2.6-2.7 2.6"/><path d="M13.2 6.8H6.8a3.6 3.6 0 1 0 0 7.2H9"/></svg>
+          </button>
+          <button class="btn btn-icon btn-ghost" id="themeToggleBtn" type="button" title="切换明暗主题" aria-label="切换明暗主题">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg>
+          </button>
+          <button class="btn btn-icon btn-ghost" id="helpBtn" type="button" title="快捷键与使用指南（?）" aria-label="快捷键与使用指南">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.8" y="3.8" width="12.4" height="8.4" rx="1.6"/><path d="M4.2 6.5h.6M6.8 6.5h.6M9.4 6.5h.6M11.8 6.5h.6M4.8 9.5h6.4"/></svg>
+          </button>
+          <button class="btn btn-sm" id="aiPanelBtn" type="button" title="打开 AI 智能剪辑方案面板">
+            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l1.2 3.3L12.5 6.5 9.2 7.7 8 11 6.8 7.7 3.5 6.5l3.3-1.2L8 2z"/><path d="M12.8 10.8l.6 1.5 1.5.6-1.5.6-.6 1.5-.6-1.5-1.5-.6 1.5-.6.6-1.5z"/></svg>
+            <span>AI 方案</span>
+          </button>
+          <button class="btn btn-primary btn-sm" id="exportBtn" type="button" title="广电声学导出与包装">
+            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5M5 7.5l3 3 3-3M2.8 13.2h10.4"/></svg>
+            <span>导出</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- 空态：优雅的胶片校样引导 -->
+      <section class="empty-view" id="emptyView">
+        <div class="empty-card">
+          <div class="empty-emblem">
+            <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="4.5" cy="4.5" r="2"/><circle cx="4.5" cy="11.5" r="2"/><path d="M13.5 3.5L6.2 10.2M6.2 5.8l7.3 6.7"/>
+            </svg>
+          </div>
+          <h2 class="font-display">像审阅精装校样一样剪视频</h2>
+          <p>导入一段口播或访谈素材，自动生成词级时间戳文稿、重读簇折叠、语义反审与广电级声学母带。</p>
+          <div class="empty-actions">
+            <button class="btn btn-primary" id="emptyImportBtn" type="button">
+              <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V3M5 5.8L8 2.8l3 3M2.8 13.2h10.4"/></svg>
+              <span>导入视频素材</span>
+            </button>
+            <button class="btn" id="emptyProjectsBtn" type="button">打开项目库</button>
+          </div>
+          <div class="empty-shortcuts-hint">
+            <span><kbd>Space</kbd> 播停</span>
+            <span><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd> 穿梭</span>
+            <span><kbd>[</kbd><kbd>]</kbd> 接缝预卷</span>
+            <span><kbd>X</kbd> 划删恢复</span>
+            <span><kbd>?</kbd> 快捷键表</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 流水线进度视图 -->
+      <section class="pipeline-view" id="pipelineView" hidden>
+        <div class="pipeline-card">
+          <div class="pipeline-kicker">INGEST PIPELINE</div>
+          <h2 class="font-display" id="pipelineTitle">处理中…</h2>
+          <ol class="stage-list" id="stageList"></ol>
+          <div class="pipeline-error" id="pipelineError" hidden>
+            <div id="pipelineErrorText"></div>
+            <button class="btn btn-primary" id="retryBtn" type="button">重试流水线</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 主题看点确认页 -->
+      <section class="topics-view" id="topicsView" hidden>
+        <div class="topics-inner" id="topicsBody"></div>
+      </section>
+
+      <!-- 核心三栏自适应剪辑工作台 -->
+      <section class="editor" id="editorView" hidden>
+        <div class="zones">
+          <!-- 左栏：可折叠导航（项目、章节大纲、说话人筛选/改名、状态视图） -->
+          <aside class="left-nav" id="leftNav" aria-label="编辑导航与筛选">
+            <div class="nav-section">
+              <div class="nav-section-head">
+                <span class="nav-section-title">当前素材</span>
+                <button class="btn btn-ghost btn-sm" id="navSwitchProjectBtn" type="button">切换</button>
+              </div>
+              <div class="nav-project-card" id="navProjectCard"></div>
+              <div class="nav-drop-hint" id="navDropHint">拖放新视频到此处即可快速导入</div>
+            </div>
+
+            <div class="nav-section">
+              <div class="nav-section-head">
+                <span class="nav-section-title">状态视图</span>
+              </div>
+              <div class="nav-filters" id="navFilters"></div>
+            </div>
+
+            <div class="nav-section" id="navSpeakersSection">
+              <div class="nav-section-head">
+                <span class="nav-section-title">说话人</span>
+              </div>
+              <div class="nav-speakers" id="navSpeakers"></div>
+            </div>
+
+            <div class="nav-section nav-outline-section">
+              <div class="nav-section-head">
+                <span class="nav-section-title">看点大纲</span>
+                <button class="btn btn-ghost btn-sm" id="navOpenTopicsBtn" type="button">管理</button>
+              </div>
+              <div class="nav-outline" id="navOutline"></div>
+            </div>
+          </aside>
+
+          <!-- 中栏：连续词级纸面精剪流 -->
+          <section class="zone z-plan" aria-label="纸面精剪文稿流">
+            <!-- 语义反审吸顶告警浮条（有未决风险项时出现） -->
+            <div class="semantic-bar" id="semanticBar" hidden></div>
+
+            <!-- 文稿流精简微工具条 -->
+            <div class="flow-toolbar">
+              <div class="flow-tools-left">
+                <button class="tool-chip" id="quotesBtn" type="button" title="金句候选与锁定管理">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="8,2.2 9.8,5.9 13.8,6.5 10.9,9.3 11.6,13.3 8,11.4 4.4,13.3 5.1,9.3 2.2,6.5 6.2,5.9"/></svg>
+                  <span>金句</span>
+                </button>
+                <button class="tool-chip" id="cutFillersBtn" type="button" title="应用规则与 AI 句内气口剪除建议">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="4.5" r="2"/><circle cx="4.5" cy="11.5" r="2"/><path d="M13.5 3.5L6.2 10.2M6.2 5.8l7.3 6.7"/></svg>
+                  <span>剪气口</span>
+                </button>
+                <button class="tool-chip is-warn" id="undoCutFillersBtn" type="button" hidden>
+                  <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 4.2L2.5 6.8l2.7 2.6"/><path d="M2.8 6.8h6.4a3.6 3.6 0 1 1 0 7.2H7"/></svg>
+                  <span>撤销剪气口</span>
+                </button>
+                <button class="tool-chip" id="retakeAlignBtn" type="button" title="无脚本或提词稿多遍重读择优">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 7.2A5.3 5.3 0 1 0 12 11.6"/><path d="M13.5 3.5v3.8H9.7"/></svg>
+                  <span>重读择优</span>
+                </button>
+                <button class="tool-chip is-active" id="retakeFoldToggle" type="button" title="默认折叠多遍重读中的早期淘汰遍" hidden>重读折叠</button>
+                <button class="tool-chip" id="qualityBtn" type="button" title="字幕错字校对与 AI 复核">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4"/><path d="M10.5 10.5l3 3"/></svg>
+                  <span>校对</span>
+                  <span class="chip-n num" id="qualityCount" hidden></span>
+                </button>
+                <span class="budget-chip idle" id="budgetChip" title="设置目标时长与超支压缩建议" hidden>设目标时长</span>
+                <button class="tool-chip" id="origOrderBtn" type="button" hidden>回看原序</button>
+                <button class="tool-chip" id="topicsBtn" type="button" title="查看/调整 AI 划分的看点边界">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="8,2.2 14,5.5 8,8.8 2,5.5"/><path d="M2 8.5l6 3.3 6-3.3M2 11.2l6 3.3 6-3.3"/></svg>
+                  <span>看点</span>
+                </button>
+              </div>
+              <div class="flow-tools-right">
+                <button class="tool-chip" id="foldDroppedBtn" type="button" title="折叠或展开已删除句">折叠已删</button>
+                <div class="flow-search" role="search">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4"/><path d="M10.5 10.5l3 3"/></svg>
+                  <input type="search" id="flowSearchInput" placeholder="搜索文稿…" aria-label="搜索文稿">
+                  <span class="flow-search-meta num" id="flowSearchMeta"></span>
+                  <button class="flow-search-nav" id="flowSearchPrev" type="button" title="上一处（Shift+Enter）" hidden>‹</button>
+                  <button class="flow-search-nav" id="flowSearchNext" type="button" title="下一处（Enter）" hidden>›</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 单一通知槽 -->
+            <div class="notice-slot">
+              <div class="replace-bar" id="replaceBar" hidden></div>
+              <div class="ordered-banner" id="orderedBanner" hidden>
+                <span id="orderedBannerText">自定义成片顺序已启用：列表按输出顺序排列</span>
+                <button class="btn btn-sm" id="exitOrderedBtn" type="button">恢复原始顺序</button>
+              </div>
+            </div>
+
+            <div class="plan-empty" id="planEmpty" hidden></div>
+            <div class="rows" id="rows" tabindex="-1"></div>
+          </section>
+
+          <!-- 可拖拽分隔条 -->
+          <div class="pane-resizer" id="rightResizer" role="separator" aria-orientation="vertical" aria-label="调整右侧监看台宽度"></div>
+
+          <!-- 右栏：暗房监看播放器 + 常驻双段接缝微调器 + 四联专业抽屉 -->
+          <aside class="zone z-right" id="rightPane" aria-label="监看台与属性检查器">
+            <!-- ① 暗房视频监看窗 -->
+            <div class="monitor-section">
+              <div class="monitor-viewport">
+                <div class="video-frame" id="videoFrame">
+                  <video id="video" preload="metadata" playsinline></video>
+                </div>
+                <div class="monitor-rail-stats">
+                  <div class="mstat">
+                    <span class="mstat-label">成片时长</span>
+                    <b class="mstat-val tc" id="statDuration">00:00</b>
+                  </div>
+                  <div class="mstat">
+                    <span class="mstat-label">保留句数</span>
+                    <b class="mstat-val num" id="statKept">0</b>
+                  </div>
+                  <div class="mstat">
+                    <span class="mstat-label">精简幅度</span>
+                    <b class="mstat-val num" id="statCompression">—</b>
+                  </div>
+                  <div class="mstat" id="statSpeedWrap" hidden>
+                    <span class="mstat-label">加速预览</span>
+                    <b class="mstat-val tc accent" id="statSpeedDuration">00:00</b>
+                  </div>
+                </div>
+              </div>
+
+              <div class="transport">
+                <button class="btn btn-icon btn-primary" id="playBtn" type="button" title="播放/暂停（Space）" aria-label="播放或暂停">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="4.5,2.8 13,8 4.5,13.2"/></svg>
+                </button>
+                <div class="progress" id="progressBar">
+                  <div class="progress-seams" id="progressSeams"></div>
+                  <div class="progress-fill" id="progressFill"></div>
+                </div>
+                <span class="time tc" id="timeLabel">00:00 / 00:00</span>
+              </div>
+
+              <div class="transport-sub">
+                <div class="mode-toggle" id="modeToggle" title="切换成片 / 原片播放（M）">
+                  <button class="mode-btn active" type="button" data-mode="edited">成片</button>
+                  <button class="mode-btn" type="button" data-mode="source">原片</button>
+                </div>
+                <div class="speed-control" id="speedControl" title="1.0–1.5× 语速预览（保音高并实时重算成片时长）">
+                  <button class="speed-btn active tc" type="button" data-speed="1">1.0×</button>
+                  <button class="speed-btn tc" type="button" data-speed="1.1">1.1×</button>
+                  <button class="speed-btn tc" type="button" data-speed="1.15">1.15×</button>
+                  <button class="speed-btn tc" type="button" data-speed="1.25">1.25×</button>
+                  <button class="speed-btn tc" type="button" data-speed="1.5">1.5×</button>
+                </div>
+              </div>
+
+              <div class="status" id="statusBox">准备就绪</div>
+              <div class="export-result" id="exportResult" hidden></div>
+            </div>
+
+            <!-- ② 常驻双段拼接接缝微调器 -->
+            <section class="seam-inspector" id="seamInspector" aria-label="接缝波形微调器">
+              <div class="seam-head">
+                <div class="seam-head-left">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 7.5v1"/></svg>
+                  <span class="seam-title">接缝微调台</span>
+                  <span class="seam-meta tc" id="seamTitleMeta">尚无切点</span>
+                </div>
+                <div class="seam-nav">
+                  <button class="btn btn-icon btn-ghost btn-sm" id="seamPrevBtn" type="button" title="上一接缝并预卷试听（[）" aria-label="上一接缝">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3.5v9"/><polygon points="12.5,3.5 6.5,8 12.5,12.5"/></svg>
+                  </button>
+                  <button class="btn btn-icon btn-ghost btn-sm" id="seamNextBtn" type="button" title="下一接缝并预卷试听（]）" aria-label="下一接缝">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5v9"/><polygon points="3.5,3.5 9.5,8 3.5,12.5"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="seam-qa-banner" id="seamQaBanner" hidden></div>
+
+              <div class="seam-wave-wrap">
+                <canvas class="seam-canvas" id="seamCanvas"></canvas>
+              </div>
+
+              <div class="seam-words-caption" id="seamWordsCaption">点击文稿接缝或按 <kbd>[</kbd> / <kbd>]</kbd> 聚焦切点</div>
+
+              <div class="seam-controls">
+                <div class="edge-toggle" id="seamEdgeToggle">
+                  <button class="mode-btn active" type="button" data-edge="out">前段 OUT</button>
+                  <button class="mode-btn" type="button" data-edge="in">后段 IN</button>
+                </div>
+                <div class="nudge-btns">
+                  <button class="btn btn-sm tc" type="button" data-seam-nudge="-100">-100</button>
+                  <button class="btn btn-sm tc nudge-primary" type="button" data-seam-nudge="-20" title="左移 20ms（,）">-20ms</button>
+                  <button class="btn btn-sm tc nudge-primary" type="button" data-seam-nudge="20" title="右移 20ms（.）">+20ms</button>
+                  <button class="btn btn-sm tc" type="button" data-seam-nudge="100">+100</button>
+                </div>
+              </div>
+
+              <div class="seam-controls seam-controls-foot">
+                <button class="btn btn-sm" id="seamListenBtn" type="button" title="试听接缝前后 ±1.5s（P）">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="4.5,2.8 13,8 4.5,13.2"/></svg>
+                  <span>试听 ±1.5s</span>
+                </button>
+                <label class="seam-auto">
+                  <input type="checkbox" id="seamAutoAudition" checked>
+                  <span>自动试听</span>
+                </label>
+                <span class="seam-readout tc" id="seamNudgeReadout">0ms</span>
+                <button class="btn btn-ghost btn-sm" id="seamResetBtn" type="button" title="归零当前接缝偏移">归零</button>
+              </div>
+            </section>
+
+            <!-- ③ 四联专业属性抽屉 -->
+            <div class="inspector-dock">
+              <div class="inspector-tabs" id="inspectorTabs" role="tablist" aria-label="专业工具抽屉">
+                <button class="inspector-tab active" type="button" role="tab" aria-selected="true" data-tab="ai">AI 方案</button>
+                <button class="inspector-tab" type="button" role="tab" aria-selected="false" data-tab="review">反审/校对</button>
+                <button class="inspector-tab" type="button" role="tab" aria-selected="false" data-tab="export">导出/封装</button>
+                <button class="inspector-tab" type="button" role="tab" aria-selected="false" data-tab="settings">ASR/设置</button>
+              </div>
+
+              <div class="inspector-panes">
+                <!-- Tab 1: AI 方案 + 重读整理 -->
+                <section class="inspector-pane" id="aiPanel" role="tabpanel">
+                  <div class="pane-head">
+                    <span class="pane-title">AI 智能方案</span>
+                    <span class="pane-head-actions">
+                      <button class="btn btn-sm" id="aiPromptBtn" type="button" title="定制分主题/挑金句/筛句子提示词">提示词</button>
+                      <button class="btn btn-icon btn-ghost btn-sm" id="aiCloseBtn" type="button" hidden aria-label="关闭">×</button>
+                    </span>
+                  </div>
+                  <div class="pane-body" id="aiBody"><div class="ai-hint">加载中…</div></div>
+                  <div class="pane-sub-section" id="retakeDrawerSection"></div>
+                </section>
+
+                <!-- Tab 2: 语义反审 + 字幕校对 -->
+                <section class="inspector-pane" id="qualityPanel" role="tabpanel" hidden>
+                  <div class="pane-head">
+                    <span class="pane-title">语义反审与字幕校对</span>
+                    <button class="btn btn-icon btn-ghost btn-sm" id="qualityCloseBtn" type="button" hidden aria-label="关闭">×</button>
+                  </div>
+                  <div class="pane-sub-section" id="semanticDrawerSection"></div>
+                  <div class="pane-divider"></div>
+                  <div class="pane-body" id="qualityBody"><div class="ai-hint">打开项目后可查看校对报告。</div></div>
+                </section>
+
+                <!-- Tab 3: 广电声学导出 + QA + 移交 video-polish -->
+                <section class="inspector-pane" id="exportPanel" role="tabpanel" hidden>
+                  <div class="pane-head">
+                    <span class="pane-title">声学母带导出与视觉包装</span>
+                  </div>
+                  <div class="pane-body" id="exportPanelBody"></div>
+                </section>
+
+                <!-- Tab 4: 云端/本地双模 ASR + 全局设置 -->
+                <section class="inspector-pane" id="settingsPanel" role="tabpanel" hidden>
+                  <div class="pane-head">
+                    <span class="pane-title">双模 ASR 与系统配置</span>
+                    <button class="btn btn-icon btn-ghost btn-sm" id="settingsCloseBtn" type="button" hidden aria-label="关闭">×</button>
+                  </div>
+                  <div class="pane-sub-section" id="asrPanelSection"></div>
+                  <div class="pane-divider"></div>
+                  <div class="pane-body" id="settingsBody"><div class="ai-hint">加载设置…</div></div>
+                </section>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </main>
+
+    <!-- 反馈弹窗（保留原始契约 ID 与结构） -->
+    <dialog class="feedback-dialog" id="feedbackDialog">
+      <form id="feedbackForm">
+        <div class="feedback-dialog-head">
+          <div>
+            <h3>反馈问题</h3>
+            <p>提交前预览将随反馈发送的结构化诊断信息。</p>
+          </div>
+          <button class="btn btn-icon btn-ghost" id="feedbackCloseBtn" type="button" aria-label="关闭">×</button>
+        </div>
+        <label>类型
+          <select id="feedbackType">
+            <option value="bug">Bug（功能不正常）</option>
+            <option value="feature">需求（想要新功能）</option>
+            <option value="other">其他</option>
+          </select>
+        </label>
+        <label>标题
+          <input id="feedbackTitle" type="text" maxlength="200" required placeholder="一句话描述问题">
+        </label>
+        <label>详细描述
+          <textarea id="feedbackBody" rows="5" maxlength="20000" placeholder="发生了什么？期望是什么？如何复现？"></textarea>
+        </label>
+        <label>联系方式（选填）
+          <input id="feedbackContact" type="text" maxlength="500">
+        </label>
+        <fieldset class="diagnostic-options">
+          <legend>随反馈附带（默认全选）</legend>
+          <label><input type="checkbox" value="product" checked> 产品版本与 commit</label>
+          <label><input type="checkbox" value="system" checked> 操作系统、Python 与架构</label>
+          <label><input type="checkbox" value="toolchain" checked> ffmpeg 状态</label>
+          <label><input type="checkbox" value="service" checked> 本地服务状态</label>
+          <label><input type="checkbox" value="configuration" checked> 配置是否已设置</label>
+          <label><input type="checkbox" value="recent_errors" checked> 最近错误元数据（代码、组件、时间、HTTP 状态）</label>
+        </fieldset>
+        <details class="diagnostic-preview" open>
+          <summary>诊断包预览</summary>
+          <pre id="diagnosticPreview">正在生成…</pre>
+        </details>
+        <p class="feedback-privacy">诊断包只包含上面所选的结构化元数据；反馈描述和联系方式由你填写。</p>
+        <p class="feedback-status" id="feedbackStatus"></p>
+        <div class="feedback-actions">
+          <button class="btn" id="feedbackCancelBtn" type="button">取消</button>
+          <button class="btn btn-primary" id="feedbackSubmitBtn" type="submit" disabled>确认并提交</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- 快捷键参考与工作流浮层（按 ? 开关） -->
+    <div class="modal-backdrop" id="shortcutsModal" hidden role="dialog" aria-modal="true" aria-label="剪辑师快捷键与使用指南"></div>
+
+    <!-- 非阻塞 Toast 通知宿主 -->
+    <div class="toast-host" id="toastHost" aria-live="polite"></div>
+  </div>
+  <script type="module" src="/static/main.js"></script>
+</body>
+</html>

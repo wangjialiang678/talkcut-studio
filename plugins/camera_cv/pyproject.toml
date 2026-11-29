@@ -1,0 +1,10 @@
+[project]
+name = "talkcut-plugin-camera-cv"
+version = "1.0.0"
+description = "Tier 2 heavy-director plugin: YuNet face tracking + layout probing + Light-ASD 2-4 person director FSM."
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "opencv-python-headless>=4.10.0",
+    "numpy>=1.26.0",
+    "onnxruntime>=1.18.0",
+]

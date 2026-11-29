@@ -1,0 +1,144 @@
+name: VibeLoop 回传外部评审结果
+
+on:
+  pull_request_review:
+    types: [submitted]
+  # Codex 的"无重大问题"裁决以普通评论落地（实测），必须监听 issue_comment 才能回传
+  issue_comment:
+    types: [created]
+  workflow_run:
+    # workflow_run 必须显式列出被监听的 workflow 名，否则整个文件无效（GitHub schema 要求）
+    workflows: ["tests", "CI"]
+    types: [completed]
+  check_suite:
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  actions: read
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 回传评审与 checks 信号
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELAY_URL: ${{ secrets.REVIEW_RELAY_URL }}
+          RELAY_TOKEN: ${{ secrets.REVIEW_RELAY_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REVIEW_BRANCH: ${{ github.event.pull_request.head.ref }}
+          REVIEW_PR: ${{ github.event.pull_request.number }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          REVIEWER: ${{ github.event.review.user.login }}
+          REVIEW_BODY: ${{ github.event.review.body }}
+          REVIEW_AT: ${{ github.event.review.submitted_at }}
+          REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          WORKFLOW_AT: ${{ github.event.workflow_run.updated_at }}
+          WORKFLOW_SHA: ${{ github.event.workflow_run.head_sha }}
+          CHECK_BRANCH: ${{ github.event.check_suite.pull_requests[0].head.ref }}
+          CHECK_PR: ${{ github.event.check_suite.pull_requests[0].number }}
+          CHECK_SHA: ${{ github.event.check_suite.head_sha }}
+          CHECK_AT: ${{ github.event.check_suite.completed_at }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_AT: ${{ github.event.comment.created_at }}
+          COMMENT_ISSUE: ${{ github.event.issue.number }}
+          COMMENT_IS_PR: ${{ github.event.issue.pull_request != null }}
+        run: |
+          set -euo pipefail
+
+          branch=""
+          pr=""
+          review_state="commented"
+          reviewer="${REVIEWER:-${GITHUB_ACTOR}}"
+          body=""
+          event_at=""
+
+          case "$EVENT_NAME" in
+            pull_request_review)
+              branch="${REVIEW_BRANCH:-}"
+              pr="${REVIEW_PR:-}"
+              review_state="${REVIEW_STATE:-commented}"
+              body="${REVIEW_BODY:-}"
+              event_at="${REVIEW_AT:-}"
+              ;;
+            issue_comment)
+              # 只回传 Codex 连接器的裁决评论；且必须是 PR（issue 上的评论忽略）
+              case "${COMMENT_AUTHOR:-}" in *codex-connector*) ;; *) exit 0 ;; esac
+              [ "${COMMENT_IS_PR:-false}" = "true" ] || exit 0
+              pr="${COMMENT_ISSUE:-}"
+              branch="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.head.ref' 2>/dev/null || true)"
+              reviewer="${COMMENT_AUTHOR}"
+              review_state="commented"
+              body="${COMMENT_BODY:-}"
+              event_at="${COMMENT_AT:-}"
+              ;;
+            workflow_run)
+              branch="${WORKFLOW_BRANCH:-}"
+              pr="${WORKFLOW_PR:-}"
+              body="workflow_run completed"
+              event_at="${WORKFLOW_AT:-}"
+              ;;
+            check_suite)
+              branch="${CHECK_BRANCH:-}"
+              pr="${CHECK_PR:-}"
+              body="check_suite completed"
+              event_at="${CHECK_AT:-}"
+              if [ -z "$branch" ] && [ -n "${CHECK_SHA:-}" ]; then
+                branch="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CHECK_SHA}/pulls" --jq '.[0].head.ref' 2>/dev/null || true)"
+              fi
+              ;;
+            *)
+              exit 0
+              ;;
+          esac
+
+          case "$branch" in
+            vibeloop/*) ;;
+            *) echo "非 VibeLoop 分支，跳过：$branch"; exit 0 ;;
+          esac
+
+          if [ -z "$pr" ]; then
+            pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          fi
+          if [ -z "$pr" ]; then
+            echo "找不到对应 open PR，跳过：$branch"
+            exit 0
+          fi
+
+          sha="${REVIEW_SHA:-${WORKFLOW_SHA:-${CHECK_SHA:-}}}"
+          if [ -n "$sha" ]; then
+            checks="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs" --jq '[.check_runs[] | {name, status, conclusion}]' 2>/dev/null || echo '[]')"
+          else
+            checks='[]'
+          fi
+          body="${body:0:4000}"
+          payload="$(jq -n \
+            --arg branch "$branch" \
+            --arg pr "$pr" \
+            --arg eventType "$EVENT_NAME" \
+            --arg reviewState "$review_state" \
+            --arg reviewer "$reviewer" \
+            --arg reviewBody "$body" \
+            --arg eventAt "$event_at" \
+            --argjson checks "$checks" \
+            '{branch:$branch, pr:($pr|tonumber), eventType:$eventType, reviewState:$reviewState, reviewer:$reviewer, reviewBody:$reviewBody, eventAt:$eventAt, checks:$checks}')"
+
+          url="${RELAY_URL%/}/api/external-review"
+          for attempt in 1 2 3; do
+            if curl --fail-with-body --silent --show-error \
+              -X POST "$url" \
+              -H 'content-type: application/json' \
+              -H "x-relay-token: ${RELAY_TOKEN}" \
+              --data "$payload"; then
+              exit 0
+            fi
+            echo "回传失败，第 ${attempt}/3 次重试"
+            sleep 2
+          done
+          exit 1

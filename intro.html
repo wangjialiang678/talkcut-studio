@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Paper Edit Studio · 用文字剪视频</title>
+<style>
+  :root{
+    --ink:#18191c; --ink-2:#565b63; --ink-3:#8a909a;
+    --line:#e9ebef; --line-2:#f0f2f5;
+    --bg:#ffffff; --bg-alt:#f7f8fa;
+    --accent:#0e9d8c; --accent-ink:#0a7365; --accent-bg:#e7f6f3;
+    --gold:#c08a12; --gold-bg:#fbf3e0;
+    --red:#d64c50; --red-bg:#fbeceb;
+    --radius:12px;
+    --fs-hero:38px; --fs-h2:23px; --fs-h3:16px; --fs-body:15px; --fs-sm:13px; --fs-xs:12px;
+    --maxw:1120px;
+    --shadow:0 1px 2px rgba(20,22,28,.04),0 8px 24px -12px rgba(20,22,28,.12);
+    --shadow-sm:0 1px 2px rgba(20,22,28,.05),0 2px 8px -4px rgba(20,22,28,.08);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    color:var(--ink); background:var(--bg); font-size:var(--fs-body);
+    line-height:1.65; -webkit-font-smoothing:antialiased;
+    text-rendering:optimizeLegibility;
+  }
+  a{color:inherit;text-decoration:none}
+  .wrap{max-width:var(--maxw);margin:0 auto;padding:0 28px}
+  section{padding:66px 0}
+  .eyebrow{
+    font-size:var(--fs-xs); letter-spacing:.14em; text-transform:uppercase;
+    color:var(--accent-ink); font-weight:700; margin-bottom:14px;
+  }
+  h2{font-size:var(--fs-h2); font-weight:700; letter-spacing:-.01em; line-height:1.35}
+  .sub{color:var(--ink-2); font-size:var(--fs-body); margin-top:10px; max-width:640px}
+
+  /* ---------- nav ---------- */
+  nav{
+    position:sticky; top:0; z-index:50; background:rgba(255,255,255,.86);
+    backdrop-filter:saturate(180%) blur(12px); border-bottom:1px solid var(--line);
+  }
+  .nav-in{max-width:var(--maxw);margin:0 auto;padding:13px 28px;display:flex;align-items:center;gap:26px}
+  .brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px}
+  .brand .dot{width:20px;height:20px;border-radius:6px;background:linear-gradient(135deg,var(--accent),#14b8a6);
+    display:inline-flex;align-items:center;justify-content:center;color:#fff;font-size:12px;font-weight:800}
+  .nav-links{margin-left:auto;display:flex;gap:22px;font-size:var(--fs-sm);color:var(--ink-2)}
+  .nav-links a:hover{color:var(--accent-ink)}
+  @media(max-width:720px){.nav-links{display:none}}
+
+  /* ---------- hero ---------- */
+  .hero{padding:74px 0 52px; background:
+    radial-gradient(900px 380px at 82% -8%, #e9f7f4 0%, rgba(233,247,244,0) 60%),
+    radial-gradient(700px 320px at 8% 4%, #f2f6fb 0%, rgba(242,246,251,0) 55%);}
+  .hero-grid{display:grid;grid-template-columns:1fr 1fr;gap:44px;align-items:center}
+  @media(max-width:900px){.hero-grid{grid-template-columns:1fr;gap:36px}}
+  .hero h1{font-size:var(--fs-hero);font-weight:800;letter-spacing:-.02em;line-height:1.18}
+  .hero h1 em{font-style:normal;color:var(--accent-ink);
+    background:linear-gradient(180deg,transparent 62%,var(--accent-bg) 62%)}
+  .hero .lede{margin-top:20px;font-size:16px;color:var(--ink-2);line-height:1.7;max-width:520px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}
+  .chip{font-size:var(--fs-sm);color:var(--ink-2);background:#fff;border:1px solid var(--line);
+    padding:5px 12px;border-radius:20px;display:inline-flex;align-items:center;gap:6px}
+  .chip b{color:var(--accent-ink);font-weight:600}
+  .flow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:28px;font-size:var(--fs-sm)}
+  .flow .step{display:inline-flex;align-items:center;gap:7px;background:#fff;border:1px solid var(--line);
+    padding:7px 13px;border-radius:9px;font-weight:600}
+  .flow .step i{width:18px;height:18px;border-radius:50%;background:var(--accent-bg);color:var(--accent-ink);
+    font-style:normal;font-size:11px;font-weight:800;display:inline-flex;align-items:center;justify-content:center}
+  .flow .arr{color:var(--ink-3)}
+
+  /* ---------- editor mockup ---------- */
+  .mock{background:#fff;border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
+  .mock-bar{display:flex;align-items:center;gap:7px;padding:11px 14px;border-bottom:1px solid var(--line);background:#fbfcfd}
+  .tl{width:11px;height:11px;border-radius:50%;background:#e4e7ec}
+  .mock-bar .title{margin-left:8px;font-size:var(--fs-xs);color:var(--ink-3);font-weight:600}
+  .mock-bar .pill{margin-left:auto;font-size:11px;color:var(--accent-ink);background:var(--accent-bg);
+    border-radius:20px;padding:3px 10px;font-weight:700}
+  .player{position:relative;height:150px;background:
+    linear-gradient(135deg,#20242c 0%,#2c333e 100%);display:flex;align-items:center;justify-content:center}
+  .player .play{width:46px;height:46px;border-radius:50%;background:rgba(255,255,255,.16);
+    border:1px solid rgba(255,255,255,.3);display:flex;align-items:center;justify-content:center}
+  .player .play::after{content:"";border-left:14px solid #fff;border-top:9px solid transparent;
+    border-bottom:9px solid transparent;margin-left:4px}
+  .player .seek{position:absolute;left:14px;right:14px;bottom:14px;height:4px;border-radius:4px;background:rgba(255,255,255,.22)}
+  .player .seek::before{content:"";position:absolute;left:0;top:0;height:100%;width:46%;border-radius:4px;background:var(--accent)}
+  .player .mode{position:absolute;top:12px;right:14px;font-size:11px;color:#fff;background:rgba(255,255,255,.14);
+    border:1px solid rgba(255,255,255,.25);border-radius:20px;padding:3px 10px;font-weight:600}
+  .rows{padding:6px 0}
+  .row{display:flex;align-items:flex-start;gap:11px;padding:9px 15px;border-bottom:1px solid var(--line-2);font-size:var(--fs-sm)}
+  .row:last-child{border-bottom:0}
+  .row .grip{color:#c7ccd4;font-size:13px;line-height:1.5;cursor:grab;user-select:none}
+  .row .box{width:16px;height:16px;border-radius:5px;border:1.5px solid #cfd4dc;flex:0 0 auto;margin-top:2px;position:relative}
+  .row.keep .box{background:var(--accent);border-color:var(--accent)}
+  .row.keep .box::after{content:"";position:absolute;left:4.5px;top:1.5px;width:4px;height:8px;
+    border:solid #fff;border-width:0 2px 2px 0;transform:rotate(43deg)}
+  .row .txt{flex:1;color:var(--ink)}
+  .row.cut .txt{color:var(--ink-3);text-decoration:line-through;text-decoration-color:#c8ccd3}
+  .row .tag{flex:0 0 auto;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;margin-top:1px;white-space:nowrap}
+  .tag.keep{color:var(--accent-ink);background:var(--accent-bg)}
+  .tag.del{color:var(--red);background:var(--red-bg)}
+  .tag.gold{color:var(--gold);background:var(--gold-bg)}
+  .row .why{display:block;font-size:11px;color:var(--ink-3);margin-top:3px}
+  /* expanded word-chip row */
+  .row.exp{flex-direction:column;gap:9px;background:#fbfcfd}
+  .chiprow{display:flex;flex-wrap:wrap;gap:5px;align-items:center;padding-left:27px}
+  .wc{font-size:12px;padding:3px 8px;border-radius:6px;background:#eef1f4;color:var(--ink-2)}
+  .wc.del{background:#fff;color:#c2c7cf;text-decoration:line-through;border:1px dashed #e0c2c0}
+  .wc.cut{position:relative}
+  .wc.cut::after{content:"";position:absolute;right:-4px;top:-2px;bottom:-2px;width:2px;background:var(--accent);border-radius:2px}
+  .wave{margin:2px 0 2px 27px;height:34px;display:flex;align-items:flex-end;gap:2px;position:relative}
+  .wave i{flex:1;background:#dfe3e8;border-radius:2px}
+  .wave .cutline{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--accent)}
+  .wave .cutline.y{background:var(--gold)}
+  .exp-note{padding-left:27px;font-size:11px;color:var(--ink-3);display:flex;gap:14px;flex-wrap:wrap}
+  .exp-note b{color:var(--accent-ink);font-weight:600}
+
+  /* ---------- why ---------- */
+  .why-wrap{background:var(--bg-alt)}
+  .why-grid{display:grid;grid-template-columns:1.05fr .95fr;gap:44px;align-items:center}
+  @media(max-width:860px){.why-grid{grid-template-columns:1fr;gap:30px}}
+  .quote{font-size:22px;line-height:1.55;font-weight:600;letter-spacing:-.01em}
+  .quote em{font-style:normal;color:var(--accent-ink)}
+  .why p{color:var(--ink-2);margin-top:16px}
+  .compare{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .cc{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:18px 18px 20px}
+  .cc h4{font-size:var(--fs-sm);font-weight:700;margin-bottom:12px;display:flex;align-items:center;gap:8px}
+  .cc.old h4{color:var(--ink-3)} .cc.new h4{color:var(--accent-ink)}
+  .cc ul{list-style:none;font-size:var(--fs-sm);color:var(--ink-2);display:flex;flex-direction:column;gap:9px}
+  .cc li{display:flex;gap:9px;line-height:1.5}
+  .cc li::before{content:"";flex:0 0 auto;width:5px;height:5px;border-radius:50%;margin-top:8px;background:#cfd4dc}
+  .cc.new li::before{background:var(--accent)}
+
+  /* ---------- steps ---------- */
+  .steps{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-top:34px}
+  @media(max-width:860px){.steps{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:520px){.steps{grid-template-columns:1fr}}
+  .stepc{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:20px 18px;position:relative}
+  .stepc .n{font-size:var(--fs-xs);font-weight:800;color:var(--accent-ink);letter-spacing:.06em}
+  .stepc h3{font-size:var(--fs-h3);font-weight:700;margin:9px 0 7px}
+  .stepc p{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6}
+  .stepc .ic{width:34px;height:34px;border-radius:9px;background:var(--accent-bg);color:var(--accent-ink);
+    display:flex;align-items:center;justify-content:center;font-size:17px;margin-bottom:13px}
+
+  /* ---------- feature grid ---------- */
+  .feat{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:34px}
+  @media(max-width:860px){.feat{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:560px){.feat{grid-template-columns:1fr}}
+  .fc{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:18px 18px 19px;
+    transition:border-color .18s,box-shadow .18s,transform .18s}
+  .fc:hover{border-color:#d5dbe2;box-shadow:var(--shadow-sm);transform:translateY(-2px)}
+  .fc .ic{font-size:19px;margin-bottom:11px;display:block}
+  .fc h3{font-size:var(--fs-h3);font-weight:700;margin-bottom:6px;letter-spacing:-.01em}
+  .fc p{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6}
+  .fc p b{color:var(--ink);font-weight:600}
+
+  /* ---------- AI modes ---------- */
+  .modes-wrap{background:var(--bg-alt)}
+  .modes{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:34px}
+  @media(max-width:860px){.modes{grid-template-columns:1fr}}
+  .mc{background:#fff;border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;display:flex;flex-direction:column}
+  .mc .head{padding:18px 18px 15px;border-bottom:1px solid var(--line-2)}
+  .mc .k{font-size:var(--fs-xs);font-weight:800;letter-spacing:.08em;color:var(--accent-ink);text-transform:uppercase}
+  .mc h3{font-size:17px;font-weight:700;margin:7px 0 6px}
+  .mc .head p{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6}
+  .mc .demo{padding:15px 16px 17px;background:#fbfcfd;flex:1}
+  .mc .demo .lbl{font-size:11px;color:var(--ink-3);font-weight:700;margin-bottom:9px;letter-spacing:.04em}
+  .mini{display:flex;flex-direction:column;gap:6px}
+  .mini .b{display:flex;align-items:center;gap:8px;font-size:12px;background:#fff;border:1px solid var(--line);
+    border-radius:7px;padding:6px 9px;color:var(--ink-2)}
+  .mini .b .t{flex:0 0 auto;font-size:10px;font-weight:800;padding:1px 6px;border-radius:4px}
+  .t.hook{color:#2563c9;background:#e7effb} .t.body{color:var(--ink-2);background:#eef1f4}
+  .t.echo{color:var(--gold);background:var(--gold-bg)} .t.g{color:var(--accent-ink);background:var(--accent-bg)}
+  .topicbar{display:flex;flex-direction:column;gap:7px}
+  .tb{display:flex;align-items:center;gap:9px;font-size:12px;color:var(--ink-2)}
+  .tb .bar{flex:1;height:7px;border-radius:4px;background:#eceff2;position:relative;overflow:hidden}
+  .tb .bar span{position:absolute;left:0;top:0;bottom:0;border-radius:4px;background:var(--accent);opacity:.85}
+  .tb .tm{flex:0 0 auto;font-size:11px;color:var(--ink-3);width:42px;text-align:right}
+  /* two-step core (revamped 07-24) */
+  .twostep{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:34px}
+  @media(max-width:860px){.twostep{grid-template-columns:1fr}}
+  .bigstep{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:22px 22px 24px}
+  .bs-head{display:flex;align-items:center;gap:11px;margin-bottom:8px}
+  .bs-n{font-size:var(--fs-xs);font-weight:800;letter-spacing:.05em;color:var(--accent-ink);
+    background:var(--accent-bg);border-radius:6px;padding:3px 9px;white-space:nowrap}
+  .bs-n.alt{color:var(--gold);background:var(--gold-bg)}
+  .bigstep h3{font-size:18px;font-weight:700;letter-spacing:-.01em}
+  .bs-lede{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6;margin-bottom:16px}
+  .pipe{display:flex;flex-direction:column;gap:10px}
+  .ps{display:flex;gap:11px;align-items:flex-start}
+  .ps-k{flex:0 0 auto;width:22px;height:22px;border-radius:7px;background:var(--accent);color:#fff;
+    font-size:12px;font-weight:800;display:flex;align-items:center;justify-content:center;margin-top:1px}
+  .ps .pt{font-size:var(--fs-sm);color:var(--ink);line-height:1.5}
+  .ps .pt b{font-weight:600}
+  .ps .pt span{display:block;font-size:var(--fs-xs);color:var(--ink-3);margin-top:2px;line-height:1.55}
+  .ps-out{margin-top:15px;font-size:var(--fs-sm);font-weight:600;color:var(--accent-ink);
+    background:var(--accent-bg);border-radius:8px;padding:10px 13px}
+  .intent{margin-top:15px;display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+  .intent .il{font-size:var(--fs-xs);color:var(--ink-3);font-weight:700;width:100%;margin-bottom:1px}
+  .intent .chip{font-size:var(--fs-xs);padding:4px 10px}
+  .intent .chip.on{background:var(--accent-bg);border-color:transparent;color:var(--accent-ink);font-weight:600}
+  .polish{display:flex;flex-direction:column;gap:11px}
+  .pl{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.5}
+  .pl b{color:var(--ink);font-weight:600}
+  .parity{margin-top:16px;background:#fff;border:1px solid var(--line);border-left:3px solid var(--accent);
+    border-radius:10px;padding:15px 18px;font-size:var(--fs-sm);color:var(--ink-2);line-height:1.7}
+  .parity b{color:var(--ink);font-weight:600}
+  .parity .pk{display:inline-block;font-size:var(--fs-xs);font-weight:800;color:var(--accent-ink);
+    background:var(--accent-bg);border-radius:6px;padding:3px 9px;margin-right:10px}
+
+  /* ---------- scenarios ---------- */
+  .scn{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:34px}
+  @media(max-width:860px){.scn{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:520px){.scn{grid-template-columns:1fr}}
+  .sc{border:1px solid var(--line);border-radius:var(--radius);padding:20px 18px;background:#fff}
+  .sc .ic{font-size:22px;margin-bottom:11px}
+  .sc h3{font-size:var(--fs-h3);font-weight:700;margin-bottom:6px}
+  .sc p{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6}
+
+  /* ---------- principles ---------- */
+  .prin-wrap{background:var(--bg-alt)}
+  .prin{display:grid;grid-template-columns:repeat(2,1fr);gap:14px 34px;margin-top:30px}
+  @media(max-width:720px){.prin{grid-template-columns:1fr}}
+  .pr{display:flex;gap:14px;padding:16px 0;border-bottom:1px solid var(--line)}
+  .pr .ic{flex:0 0 auto;width:36px;height:36px;border-radius:9px;background:#fff;border:1px solid var(--line);
+    display:flex;align-items:center;justify-content:center;font-size:17px}
+  .pr h3{font-size:var(--fs-h3);font-weight:700;margin-bottom:4px}
+  .pr p{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6}
+
+  /* ---------- usage ---------- */
+  .use{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:34px}
+  @media(max-width:760px){.use{grid-template-columns:1fr}}
+  .uc{border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+  .uc .top{padding:20px 20px 16px}
+  .uc .k{font-size:var(--fs-xs);font-weight:800;letter-spacing:.08em;color:var(--accent-ink);text-transform:uppercase}
+  .uc h3{font-size:18px;font-weight:700;margin:8px 0 6px}
+  .uc .top p{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6}
+  .uc .code{background:#1c2027;color:#c8d0dc;font-size:12.5px;line-height:1.85;padding:15px 18px;
+    font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-x:auto}
+  .uc .code .c{color:#6b7686} .uc .code .g{color:#7fd6c4}
+  .uc ul{list-style:none;padding:14px 20px 18px;display:flex;flex-direction:column;gap:8px}
+  .uc li{font-size:var(--fs-sm);color:var(--ink-2);display:flex;gap:9px;line-height:1.5}
+  .uc li::before{content:"✓";color:var(--accent);font-weight:800;flex:0 0 auto}
+
+  /* ---------- changelog ---------- */
+  .log{margin-top:34px;display:flex;flex-direction:column;gap:16px}
+  .rel{display:grid;grid-template-columns:120px 1fr;gap:26px;background:#fff;
+    border:1px solid var(--line);border-radius:var(--radius);padding:22px 24px}
+  @media(max-width:640px){.rel{grid-template-columns:1fr;gap:14px}}
+  .rel-side{display:flex;flex-direction:column;gap:9px;align-items:flex-start}
+  .rel-date{font-size:22px;font-weight:800;letter-spacing:-.02em;color:var(--ink)}
+  .rel-tag{font-size:var(--fs-xs);font-weight:700;color:var(--ink-2);background:var(--line-2);
+    border-radius:20px;padding:3px 11px}
+  .rel-tag.now{color:var(--accent-ink);background:var(--accent-bg)}
+  .rel-body h3{font-size:var(--fs-h3);font-weight:700;margin-bottom:12px;letter-spacing:-.01em}
+  .rel-body ul{list-style:none;display:flex;flex-direction:column;gap:10px}
+  .rel-body li{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6;padding-left:18px;position:relative}
+  .rel-body li::before{content:"";position:absolute;left:0;top:9px;width:6px;height:6px;
+    border-radius:50%;background:var(--accent)}
+  .rel-body li b{color:var(--ink);font-weight:600}
+
+  /* ---------- boundary ---------- */
+  .nots{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin-top:34px}
+  @media(max-width:720px){.nots{grid-template-columns:1fr}}
+  .nt{display:flex;gap:13px;background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:17px 19px}
+  .nt.wide{grid-column:1 / -1}
+  .nt .x{flex:0 0 auto;width:22px;height:22px;border-radius:6px;background:var(--red-bg);color:var(--red);
+    font-size:12px;font-weight:800;display:flex;align-items:center;justify-content:center;margin-top:1px}
+  .nt .nb{font-size:var(--fs-sm);color:var(--ink-2);line-height:1.6}
+  .nt .nb b{display:block;color:var(--ink);font-weight:600;margin-bottom:2px}
+
+  /* ---------- footer ---------- */
+  footer{border-top:1px solid var(--line);padding:34px 0 44px;color:var(--ink-3);font-size:var(--fs-sm)}
+  .foot-in{display:flex;flex-wrap:wrap;gap:16px;align-items:center}
+  .foot-in .brand{color:var(--ink-2)}
+  footer .note{margin-left:auto;text-align:right;line-height:1.6}
+
+  .kicker{display:inline-block;font-size:var(--fs-xs);color:var(--accent-ink);background:var(--accent-bg);
+    border-radius:20px;padding:4px 12px;font-weight:700;letter-spacing:.03em}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="nav-in">
+    <div class="brand"><span class="dot">P</span>Paper Edit Studio</div>
+    <div class="nav-links">
+      <a href="#why">为什么</a>
+      <a href="#how">怎么用</a>
+      <a href="#features">能做什么</a>
+      <a href="#modes">AI 剪辑</a>
+      <a href="#who">适合谁</a>
+      <a href="#boundary">边界</a>
+      <a href="#changelog">更新</a>
+    </div>
+  </div>
+</nav>
+
+<!-- ============ HERO ============ -->
+<header class="hero">
+  <div class="wrap hero-grid">
+    <div>
+      <span class="kicker">用文字剪视频 · 本地优先</span>
+      <h1 style="margin-top:16px">把剪口播视频，<br>从「拖时间轴」<br>变成 <em>改一篇文稿</em>。</h1>
+      <p class="lede">
+        导入视频，自动转写成带时间戳的字幕。之后你面对的不再是密密麻麻的轨道，
+        而是一篇可勾选、可编辑的文稿——<b style="color:var(--ink)">留下的句子=成片，划掉的句子=删除</b>。
+        AI 先帮你挑一遍，你说了算，一键导出。
+      </p>
+      <div class="chips">
+        <div class="chip">🎯 <b>句子级</b>剪辑，而非帧级</div>
+        <div class="chip">🤖 AI 只建议，<b>你拍板</b></div>
+        <div class="chip">💻 数据留本机，<b>非破坏性</b></div>
+      </div>
+      <div class="flow">
+        <span class="step"><i>1</i>导入视频</span><span class="arr">→</span>
+        <span class="step"><i>2</i>自动转写</span><span class="arr">→</span>
+        <span class="step"><i>3</i>AI 建议</span><span class="arr">→</span>
+        <span class="step"><i>4</i>勾选确认</span><span class="arr">→</span>
+        <span class="step"><i>5</i>导出成片</span>
+      </div>
+    </div>
+
+    <!-- editor mockup -->
+    <div class="mock" aria-hidden="true">
+      <div class="mock-bar">
+        <span class="tl"></span><span class="tl"></span><span class="tl"></span>
+        <span class="title">我的口播 · 文字快剪</span>
+        <span class="pill">成片 3:24</span>
+      </div>
+      <div class="player">
+        <span class="mode">成片模式 · 只播保留</span>
+        <span class="play"></span>
+        <span class="seek"></span>
+      </div>
+      <div class="rows">
+        <div class="row keep">
+          <span class="grip">⠿</span><span class="box"></span>
+          <span class="txt">今天想聊一个我踩过很多坑才想明白的事。</span>
+          <span class="tag keep">保留</span>
+        </div>
+        <div class="row cut">
+          <span class="grip">⠿</span><span class="box"></span>
+          <span class="txt">呃……那个……就是说，我先喝口水啊。</span>
+          <span class="tag del">口癖·删</span>
+        </div>
+        <div class="row keep">
+          <span class="grip">⠿</span><span class="box"></span>
+          <span class="txt">核心方法其实只有三步，第一步最容易被忽略。</span>
+          <span class="tag gold">⭐ 金句</span>
+        </div>
+        <!-- expanded word-chip row -->
+        <div class="row keep exp">
+          <div style="display:flex;align-items:flex-start;gap:11px;width:100%">
+            <span class="grip">⠿</span><span class="box"></span>
+            <span class="txt">我们要 我们要先把目标拆开，再一件一件去做。 <span style="color:var(--accent-ink);font-weight:600">✂ 句内微调</span></span>
+          </div>
+          <div class="chiprow">
+            <span class="wc del">我们要</span><span class="wc">我们要</span><span class="wc cut">先把目标</span>
+            <span class="wc">拆开</span><span class="wc">再一件</span><span class="wc">一件</span><span class="wc">去做</span>
+          </div>
+          <div class="wave">
+            <i style="height:40%"></i><i style="height:70%"></i><i style="height:55%"></i><i style="height:90%"></i>
+            <i style="height:45%"></i><i style="height:75%"></i><i style="height:35%"></i><i style="height:85%"></i>
+            <i style="height:60%"></i><i style="height:50%"></i><i style="height:80%"></i><i style="height:40%"></i>
+            <i style="height:65%"></i><i style="height:55%"></i><i style="height:75%"></i><i style="height:45%"></i>
+            <span class="cutline" style="left:20%"></span><span class="cutline y" style="left:62%"></span>
+          </div>
+          <div class="exp-note">
+            <span>点词块 <b>删/恢复</b>该词</span><span>拖波形 <b>微移切点</b></span><span>自动<b>接缝试听</b></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<!-- ============ WHY ============ -->
+<section id="why" class="why-wrap">
+  <div class="wrap why-grid">
+    <div class="why">
+      <div class="eyebrow">为什么做这件事</div>
+      <div class="quote">剪口播视频，真正的判断从来不是<em>「这一帧要不要留」</em>，<br>而是<em>「这句话要不要留」</em>。</div>
+      <p>
+        口播、访谈、演讲、课程——这类以「说话」为主的视频，内容都写在字幕里。
+        可传统时间轴剪辑，逼你在波形上反复拖动、试听、定位，把一个「读文稿」就能做的决定，
+        变成了一次次机械的手部操作。效率低，也累。
+      </p>
+      <p>
+        我们换了个思路：<b style="color:var(--ink)">字幕才是视频真正的索引</b>。
+        把视频摊成一篇可读、可勾选的文稿，你像审稿一样决定去留，机器负责把这些决定精确落到时间线上。
+        判断回归内容，操作交给工具。
+      </p>
+    </div>
+    <div class="compare">
+      <div class="cc old">
+        <h4>⏱ 传统时间轴</h4>
+        <ul>
+          <li>在波形里找那句话在哪</li>
+          <li>反复拖动、放大、试听</li>
+          <li>手动对齐每一个切口</li>
+          <li>删口癖、剪重复全靠肉眼</li>
+          <li>改一版重来一遍</li>
+        </ul>
+      </div>
+      <div class="cc new">
+        <h4>📝 用文字剪</h4>
+        <ul>
+          <li>整篇文稿一眼扫完</li>
+          <li>勾选=留，取消=删</li>
+          <li>切口由系统精确落位</li>
+          <li>口癖/重复 AI 自动标出</li>
+          <li>多套剪法并存、随时切换</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ HOW ============ -->
+<section id="how">
+  <div class="wrap">
+    <div class="eyebrow">四步走完</div>
+    <h2>导入到成片，全程只跟文字打交道</h2>
+    <p class="sub">拖入视频后，转写、AI 初筛自动完成；你只做最值钱的那一步——决定留什么。</p>
+    <div class="steps">
+      <div class="stepc">
+        <div class="ic">📥</div>
+        <div class="n">STEP 01</div>
+        <h3>导入视频</h3>
+        <p>拖进一个本地视频，或粘贴文件路径。原始视频只读不改，全程非破坏性。</p>
+      </div>
+      <div class="stepc">
+        <div class="ic">🎙️</div>
+        <div class="n">STEP 02</div>
+        <h3>自动转写</h3>
+        <p>自动把视频里说的话变成字幕，<b>每个字都能对回视频的精确位置</b>；转写过的文件下次不重转。</p>
+      </div>
+      <div class="stepc">
+        <div class="ic">✨</div>
+        <div class="n">STEP 03</div>
+        <h3>AI 出方案</h3>
+        <p>转写完成后默认给出初剪建议，寒暄口癖重复默认取消勾选；想要整套成片，点「AI 智能剪辑」，一次任务会分主题、挑金句、按时长筛句。</p>
+      </div>
+      <div class="stepc">
+        <div class="ic">🎬</div>
+        <div class="n">STEP 04</div>
+        <h3>确认导出</h3>
+        <p>勾选、改字、调顺序，边改边试听。满意后一键导出成片视频。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FEATURES ============ -->
+<section id="features" style="background:var(--bg-alt)">
+  <div class="wrap">
+    <div class="eyebrow">能做什么</div>
+    <h2>不只是「删句子」，而是一套完整的成片工作台</h2>
+    <p class="sub">从粗剪到精修，从单句微调到整片重排，一个界面里全部搞定。</p>
+    <div class="feat">
+      <div class="fc"><span class="ic">✅</span><h3>文字即时间轴</h3>
+        <p>勾选=保留，取消=<b>划线灰显</b>的删除；文本能直接改，改动与勾选自动保存，保存失败会提示。</p></div>
+      <div class="fc"><span class="ic">🔀</span><h3>成片 / 原片双模式</h3>
+        <p>默认只播「保留」的内容，进度条走成片时间轴；一键切回原片对照，点删掉的句子可单句试听、决定要不要捞回。</p></div>
+      <div class="fc"><span class="ic">✂️</span><h3>句内微调到词</h3>
+        <p>展开词块面板，<b>点一个词就删/恢复一个词</b>；波形上的切点竖线可鼠标拖动，默认自动做「接缝试听」，也可手动触发。</p></div>
+      <div class="fc"><span class="ic">🌬️</span><h3>剪气口 · 规则＋AI 双轮</h3>
+        <p>一键先<b>秒剪</b>规则命中的「呃 / 嗯」和紧邻重复；同时 AI 深扫规则漏网的填充语（"就是说""怎么说呢"），逐字落位补剪，一次撤销整批还原。</p></div>
+      <div class="fc"><span class="ic">🗺️</span><h3>长视频看点地图</h3>
+        <p>AI 通读全片，把看点（主题）与背景/案例分开，每段给出时长。它是「AI 出方案」的第一步，也能单独打开查看、改名、合并。</p></div>
+      <div class="fc"><span class="ic">⭐</span><h3>金句候选</h3>
+        <p>AI 在主题里挑 3–5 个「能单句立住」的金句并说明理由，你决定置顶/保留/弃用；任意句子也能手动点⭐自选。</p></div>
+      <div class="fc"><span class="ic">⏱️</span><h3>时长预算</h3>
+        <p>设定目标时长（分钟），实时显示 目标 / 预计 / 差额；超支给「可删清单」，<b>只建议、绝不静默删</b>，锁定的金句不进入预算删减建议。</p></div>
+      <div class="fc"><span class="ic">🔎</span><h3>字幕校对 + AI 复核</h3>
+        <p>点击「AI 复核」后，AI 结合上下文判断：确定的自动改（可整批撤销），拿不准的高亮留人工，宁漏改不错改。</p></div>
+      <div class="fc"><span class="ic">🔁</span><h3>批量纠错闭环</h3>
+        <p>改对一个词，系统提示「其他句还有 N 处，一起换？」，并可把正词存进词典——<b>以后可以一键批量纠正</b>。</p></div>
+      <div class="fc"><span class="ic">↕️</span><h3>拖拽调序</h3>
+        <p>抓住句首把手上下拖，金句提前、结论前置随便排；同一句可重复出现做强调，导出严格按你排的顺序。</p></div>
+      <div class="fc"><span class="ic">📄</span><h3>先写稿，再成片</h3>
+        <p>已经想好留哪些话、什么顺序？把文字稿粘进来，系统自动对回原视频剪成这一版；错字标点自动容错，原片没有的改写只提醒、绝不硬凑。</p></div>
+      <div class="fc"><span class="ic">🗂️</span><h3>多个版本并存</h3>
+        <p>同一个视频可以存多个剪辑版本——AI 出的、你手工精修的、从文字稿导入的，各存一份、随时切换、互不覆盖。</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ TWO-STEP CORE ============ -->
+<section id="modes" class="modes-wrap">
+  <div class="wrap">
+    <div class="eyebrow">工作方式 · 两步核心</div>
+    <h2>第一步 AI 出方案，第二步你来精修</h2>
+    <p class="sub">剪辑被理清成清清爽爽的两步：AI 通读字幕，一次任务分阶段生成整套方案；剩下的判断与手感，交给你在编辑器里精修。原来割裂的「口播精剪 / 主题切片 / 金句混剪」三个模式，已合并成这一条流水线。</p>
+
+    <div class="twostep">
+      <!-- 第 1 步 -->
+      <div class="bigstep">
+        <div class="bs-head"><span class="bs-n">第 1 步</span><h3>🤖 AI 出剪辑方案</h3></div>
+        <p class="bs-lede">给一句意图、一个目标时长，点一下，AI 分三个阶段生成整套方案，耗时随视频长度而变——这条出方案管线只从你已有的句子里选，不编造内容或时间。</p>
+        <div class="pipe">
+          <div class="ps"><span class="ps-k">A</span><div class="pt"><b>分主题</b>（可关闭）<span>长视频拆成能独立成片的看点，宁少勿碎，一般 3–15 分钟一段</span></div></div>
+          <div class="ps"><span class="ps-k">B</span><div class="pt"><b>每主题挑金句</b><span>选 3–5 个能单句立住的金句，最佳一句复制到开头（原位保留）</span></div></div>
+          <div class="ps"><span class="ps-k">C</span><div class="pt"><b>按目标时长筛句</b><span>以你设的时长区间（默认 3–5 分钟）为约束，留下最该留的句子</span></div></div>
+        </div>
+        <div class="ps-out">产出 · 每个主题一套成片方案（Cut）</div>
+        <div class="intent">
+          <span class="il">意图 · 选择题多选，也可自由补充</span>
+          <span class="chip on">✓ 删口癖/重复</span><span class="chip on">✓ 开头放钩子金句</span>
+          <span class="chip">保留干货观点</span><span class="chip">保留案例/故事</span>
+          <span class="chip">删寒暄</span><span class="chip">＋ 自定义</span>
+        </div>
+      </div>
+
+      <!-- 第 2 步 -->
+      <div class="bigstep">
+        <div class="bs-head"><span class="bs-n alt">第 2 步</span><h3>✋ 人工精修</h3></div>
+        <p class="bs-lede">看实际效果，做最后的判断——AI 只出方案，你说了算。每次 AI 出方案都<b>只新增一套</b>，绝不覆盖你手工的成果。</p>
+        <div class="polish">
+          <div class="pl">✅ <b>勾选留 / 删</b>，随时把删掉的句子捞回来</div>
+          <div class="pl">✂️ <b>句内微调</b>：点词删词、拖波形切点、自动接缝试听</div>
+          <div class="pl">🌬️ <b>剪气口（规则＋AI 双轮）</b>：秒剪明显气口，AI 再深扫漏网填充语</div>
+          <div class="pl">🔎 <b>字幕校对</b>：错词自动纠，拿不准的留人工</div>
+          <div class="pl">↕️ <b>拖拽调序</b>：金句提前、结论前置</div>
+          <div class="pl">⏱️ <b>时长预算</b>：超支给可删清单，只建议不静默删</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="parity">
+      <span class="pk">两条路平级</span>
+      出方案可以用内置 AI，也可以把你自己用 Codex / AI 排好的成片稿<b>直接粘进来</b>，系统按原话对回视频生成方案。
+      换句话说——出方案的活儿，AI 或你都行；工具真正的价值，在第 2 步的精修体验。
+    </div>
+  </div>
+</section>
+
+<!-- ============ WHO / SCENARIOS ============ -->
+<section id="who">
+  <div class="wrap">
+    <div class="eyebrow">适合谁 · 什么场景</div>
+    <h2>只要视频里「说的话」是重点，它就帮得上</h2>
+    <p class="sub">越是以语言为主、越是长的内容，用文字剪的效率优势越明显。</p>
+    <div class="scn">
+      <div class="sc"><div class="ic">🎤</div><h3>口播博主 / 自媒体</h3><p>一条几分钟的口播，删掉废话口癖、提炼金句，几分钟出干净成片。</p></div>
+      <div class="sc"><div class="ic">📚</div><h3>知识 / 课程内容</h3><p>长课程按主题切片，一次录制拆成一系列可单发的知识短片。</p></div>
+      <div class="sc"><div class="ic">💬</div><h3>访谈 / 播客</h3><p>长对话通读全片、定位重点段落，抓出可传播的高光片段。</p></div>
+      <div class="sc"><div class="ic">🎓</div><h3>演讲 / 分享回放</h3><p>把一场长演讲的精华浓缩成短片，金句前置，为社交平台重新组织节奏。</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ BOUNDARY ============ -->
+<section id="boundary" style="background:var(--bg-alt)">
+  <div class="wrap">
+    <div class="eyebrow">边界 · 有所不为</div>
+    <h2>它不做什么</h2>
+    <p class="sub">专注把一件事做透——用文字剪「以说话为主」的视频。下面这些它刻意不做，好让它在自己的领域足够好用。</p>
+    <div class="nots">
+      <div class="nt"><span class="x">✕</span><div class="nb"><b>不做花活</b>多轨剪辑、特效、转场、配乐、贴纸、封面、花字样式，都不做。</div></div>
+      <div class="nt"><span class="x">✕</span><div class="nb"><b>不碰画面</b>不生成、也不改动画面，只在「句子 / 词」的层面做取舍。</div></div>
+      <div class="nt"><span class="x">✕</span><div class="nb"><b>不全自动</b>不追求「剪完不用人看」——AI 只出建议，你拍板；原视频不改，改坏能回退。</div></div>
+      <div class="nt"><span class="x">✕</span><div class="nb"><b>不万能</b>主要服务口播 / 访谈 / 演讲；纯画面叙事（风景、无人声）帮不上。</div></div>
+      <div class="nt wide"><span class="x">✕</span><div class="nb"><b>暂时还没有</b>移动端、多人协作、一键发布到平台，目前都还没做。</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ PRINCIPLES ============ -->
+<section id="principles" class="prin-wrap">
+  <div class="wrap">
+    <div class="eyebrow">可以放心的地方</div>
+    <h2>四条底线，决定了你能信任它</h2>
+    <div class="prin">
+      <div class="pr"><div class="ic">💻</div><div>
+        <h3>本地优先</h3>
+        <p>项目、字幕、剪辑决策、成片都存在你自己电脑里；转写时会把从视频提取的音频上传到 DashScope；气口深扫、内容规划等 AI 功能会把字幕文本发送给你自己配置的 LLM 服务。源视频不上云，重启不丢。</p></div></div>
+      <div class="pr"><div class="ic">🙋</div><div>
+        <h3>AI 只建议，你拍板</h3>
+        <p>AI 出剪辑方案时只从你已有的句子里选，不会生成或改动时间戳；它给的判断都能被你推翻。</p></div></div>
+      <div class="pr"><div class="ic">🛡️</div><div>
+        <h3>非破坏性</h3>
+        <p>全程不修改原始视频，所有决定都可回退。删错的句子随时勾回来，改坏的方案切回上一套。</p></div></div>
+      <div class="pr"><div class="ic">🔗</div><div>
+        <h3>可追溯</h3>
+        <p>成片里的每一段都能追回到原始的那句话，删了什么、改了什么都有据可查。</p></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ USAGE ============ -->
+<section id="usage">
+  <div class="wrap">
+    <div class="eyebrow">两种用法</div>
+    <h2>一套引擎，人和 AI 都能开</h2>
+    <p class="sub">网页版用来人工精修，命令行用来让脚本 / AI 批量驱动——两边产物互通，可以来回接力。</p>
+    <div class="use">
+      <div class="uc">
+        <div class="top">
+          <div class="k">给人用</div>
+          <h3>网页版工作台</h3>
+          <p>浏览器里拖入视频，边看边改。播放器、字幕行、AI 面板、质检、预算、导出全在一个页面。</p>
+        </div>
+        <ul>
+          <li>拖入即用，勾选与改动自动保存</li>
+          <li>成片/原片对照、句内微调、接缝试听</li>
+          <li>主题地图、金句候选、时长预算一站式</li>
+          <li>提示词可视化编辑，随时调 AI 口味</li>
+        </ul>
+      </div>
+      <div class="uc">
+        <div class="top">
+          <div class="k">给 AI / 批处理用</div>
+          <h3>无头命令行</h3>
+          <p>同一套引擎的 CLI，适合脚本或 AI 批量跑。产物与网页版共用工作区，可来回接力。</p>
+        </div>
+        <div class="code"><span class="c"># 一条命令跑完整流程：转写 → AI 初剪 → 导出</span>
+pe <span class="g">run</span> a.mp4 b.mp4 --brief <span class="g">"保留高光，删口癖重复"</span>
+
+<span class="c"># AI 出剪辑方案：分主题 → 挑金句 → 按时长筛句</span>
+pe <span class="g">plan</span> 项目ID --duration 3-5 --intent cut_fillers,hook_first
+
+<span class="c"># 或分步来：转写 / 出方案 / 浏览器确认 / 导出</span>
+pe transcribe · plan · review · export</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ CHANGELOG ============ -->
+<section id="changelog" style="background:var(--bg-alt)">
+  <div class="wrap">
+    <div class="eyebrow">最近更新</div>
+    <h2>这两天，AI 剪辑有一次大升级</h2>
+    <p class="sub">昨晚（07-23）补齐了内容规划的闭环，今天（07-24）把 AI 剪辑彻底重构成「两步核心」。以下是这两次更新的要点。</p>
+    <div class="log">
+      <!-- 今天 -->
+      <div class="rel">
+        <div class="rel-side">
+          <span class="rel-date">7 / 24</span>
+          <span class="rel-tag now">最新</span>
+        </div>
+        <div class="rel-body">
+          <h3>大重构 · 统一 AI 管线，两步核心</h3>
+          <ul>
+            <li><b>三模式合一</b>：原来割裂的「口播精剪 / 主题切片 / 金句混剪」，合并成一次任务的「AI 出剪辑方案」，整体重构为「AI 出方案 → 人工精修」两步。</li>
+            <li><b>工作区重设计</b>：项目列表收进抽屉，编辑器变成「预览 ＋ 剪辑方案」两个平级工作区，动线更顺。</li>
+            <li><b>剪气口 规则＋AI 双轮</b>：规则秒剪之外，AI 再深扫漏网的填充语（"就是说""怎么说呢"）自动补剪，一次撤销整批还原。</li>
+            <li><b>意图做成选择题</b>：删口癖 / 钩子前置 / 保留观点… 勾一勾即可；目标时长改为按分钟设定，默认 3–5 分钟区间并记住上次。</li>
+            <li><b>更快更干净</b>：AI 出方案提速约一个数量级（≈12.6×）；方案协议去理由化，界面更清爽；方案条 ⋯ 菜单统一「复制 / 改名 / 删除」。</li>
+          </ul>
+        </div>
+      </div>
+      <!-- 昨晚 -->
+      <div class="rel">
+        <div class="rel-side">
+          <span class="rel-date">7 / 23</span>
+          <span class="rel-tag">昨晚</span>
+        </div>
+        <div class="rel-body">
+          <h3>V2 · 内容规划闭环</h3>
+          <ul>
+            <li><b>看点地图</b>：长视频先出主题地图，把主题与背景 / 案例分开，每段给出时长。</li>
+            <li><b>金句候选</b>：AI 挑出能单句立住的金句，你逐条裁决 置顶 / 保留 / 弃用。</li>
+            <li><b>时长预算</b>：目标 / 预计 / 差额实时显示，超支时给「可删清单」，只建议、绝不静默删。</li>
+            <li><b>导出前检查清单</b>：主题确认 / 时长达标 / 金句在位 / 背景露出，逐项自检，只提醒不阻断。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FOOTER ============ -->
+<footer>
+  <div class="wrap foot-in">
+    <div class="brand"><span class="dot" style="width:18px;height:18px;font-size:11px">P</span>Paper Edit Studio</div>
+    <div class="note">
+      用文字剪视频 · 本地优先 · AI 辅助，你做主<br>
+      导入 → 转写 → AI 建议 → 勾选确认 → 导出成片
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>
