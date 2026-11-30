@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -25,14 +26,20 @@ from cutpoint_lab.engine import (
     DEFAULT_API_VAULT_PATH,
     DEFAULT_BRANDS_DIR,
     LOCAL_ASR_DEFAULT_MODELS,
+    SCENE_FORMATS,
+    SCHEMA_MULTICAM_PLAN,
+    SCHEMA_MULTICAM_SYNC,
     AiSelector,
     AsrRunner,
     AudioMasterConfig,
     AudioMasterResult,
+    AudioTrackInput,
     BrollGateError,
     BrollLibrary,
     BrollPlanError,
     CachingAsrRunner,
+    CameraAngleInput,
+    ColorMatchConfig,
     CopySheetError,
     CorrectionSet,
     CutNameConflict,
@@ -40,8 +47,15 @@ from cutpoint_lab.engine import (
     GapCompactConfig,
     LlmClient,
     LocalSubprocessAsrRunner,
+    MulticamDirectorPolicy,
+    MulticamPrivacyBlockError,
+    MulticamRenderError,
+    PluginError,
+    PluginExitCode,
+    PluginRunner,
     PolishError,
     PolishOrchestrator,
+    PrivacyGateError,
     Project,
     PromptStore,
     SemanticReviewPolicy,
@@ -58,12 +72,15 @@ from cutpoint_lab.engine import (
     apply_corrections,
     apply_grade,
     apply_manual_nudges,
+    apply_shot_override,
     assemble_pcm_segments,
+    assert_publish_privacy_safe,
     atomic_write_json,
     backfill_cache_entry,
     budget_report,
     build_audio_speed_filter,
     build_handoff_v1,
+    build_multicam_plan,
     build_plan_from_selection,
     build_review_dashboard,
     build_semantic_review_payload,
@@ -82,11 +99,13 @@ from cutpoint_lab.engine import (
     export_video_plan,
     extract_audio,
     extract_audio_file,
+    extract_speaker_activity,
     fetch_broll,
     ffprobe_duration_ms,
     file_sha256,
     fit_budget,
     generate_plans,
+    generate_synthetic_multicam_fixture,
     import_review_decisions,
     list_brands,
     load_brand_profile,
@@ -107,6 +126,8 @@ from cutpoint_lab.engine import (
     read_json,
     relocate_handoff_v1,
     remux_media,
+    render_multicam_review_html,
+    render_multicam_video,
     render_redline_markdown,
     render_review_html,
     resolve_library_dir,
@@ -124,11 +145,15 @@ from cutpoint_lab.engine import (
     save_suggestion,
     scan_confidence,
     scan_library,
+    scan_redaction_candidates,
     search_library,
     strip_deadzones,
     sync_external_audio,
+    sync_multicam_sources,
     undo_changeset,
     update_handoff_qc,
+    update_redaction_zone,
+    validate_contract,
     validate_speed,
     validate_speed_with_mode,
     verify_copy_confirmation,
@@ -1598,8 +1623,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="可选：启动后自动打开的项目 ID",
     )
     studio.add_argument("--workspace", default="workspace", help="项目工作区目录")
-    studio.add_argument("--host", default="127.0.0.1", help="监听地址（默认：127.0.0.1）")
+    studio.add_argument("--host", default="127.0.0.1", help="监听地址（默认：127.0.0.1；非回环监听须配合 --auth-token 或 TALKCUT_STUDIO_TOKEN）")
     studio.add_argument("--port", type=int, default=0, help="监听端口（默认：0=自动分配）")
+    studio.add_argument("--auth-token", default=None, help="可选：Studio 访问令牌（监听非回环地址时必填）")
     studio.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     studio.add_argument(
         "--feedback-url",
@@ -1737,8 +1763,16 @@ def _build_parser() -> argparse.ArgumentParser:
     polish_init.add_argument("--framing", choices=("auto", "center", "light-director", "heavy-director"), default="auto")
     polish_init.add_argument("--brand", default=None)
     polish_init.add_argument("--brands-dir", default=None)
+    polish_init.add_argument("--style", default=None, metavar="PACK_ID", help="风格包 ID（如 dense-knowledge-v2 / ceibs-cinema-restraint）")
+    polish_init.add_argument("--scene", choices=sorted(SCENE_FORMATS), default=None, help="场景形态（如 solo-talking-head / multi-person-interview）")
     polish_init.add_argument("--srt", default=None)
     polish_init.add_argument("--visual-only", action="store_true")
+    polish_init.add_argument(
+        "--subtitle-polish",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="是否启用展示字幕自动精校（--no-subtitle-polish 可显式关闭）",
+    )
     polish_init.add_argument("--workdir", default=None)
     _add_shared_arguments(polish_init)
 
@@ -1755,6 +1789,14 @@ def _build_parser() -> argparse.ArgumentParser:
     polish_copy.add_argument("--srt", default=None)
     polish_copy.add_argument("--brand", default=None)
     polish_copy.add_argument("--brands-dir", default=None)
+    polish_copy.add_argument("--style", default=None, metavar="PACK_ID", help="风格包 ID（可选，用于导出编订表时同步字幕精校）")
+    polish_copy.add_argument("--scene", choices=sorted(SCENE_FORMATS), default=None, help="场景形态（可选）")
+    polish_copy.add_argument(
+        "--subtitle-polish",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="是否启用展示字幕自动精校（--no-subtitle-polish 可显式关闭）",
+    )
     polish_copy.add_argument("--workdir", default=None)
     _add_shared_arguments(polish_copy)
 
@@ -1783,13 +1825,29 @@ def _build_parser() -> argparse.ArgumentParser:
     polish_render.add_argument("--cover", action=argparse.BooleanOptionalAction, default=True, help="是否生成封面（--cover / --no-cover）")
     polish_render.add_argument("--brand", default=None)
     polish_render.add_argument("--brands-dir", default=None)
+    polish_render.add_argument("--style", default=None, metavar="PACK_ID", help="风格包 ID（如 dense-knowledge-v2 / ceibs-cinema-restraint）")
+    polish_render.add_argument("--scene", choices=sorted(SCENE_FORMATS), default=None, help="场景形态（如 solo-talking-head / multi-person-interview）")
+    polish_render.add_argument("--preview-window", type=float, default=None, metavar="SECONDS", help="极速短窗预演时长秒数（如 15 或 30）")
     polish_render.add_argument("--srt", default=None)
     polish_render.add_argument("--visual-only", action="store_true")
+    polish_render.add_argument(
+        "--subtitle-polish",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="是否启用展示字幕自动精校（--no-subtitle-polish 可显式关闭）",
+    )
+    polish_render.add_argument(
+        "--track-b",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="是否启用 Track B 自动动效与毛玻璃叠层（--no-track-b 可显式关闭）",
+    )
     polish_render.add_argument("--camera-plan", default=None)
     polish_render.add_argument("--broll-plan", default=None)
     polish_render.add_argument("--overlay-spec", default=None)
     polish_render.add_argument("--encoder", default="auto")
     polish_render.add_argument("--allow-unconfirmed-copy", action="store_true")
+    polish_render.add_argument("--allow-unconfirmed-bgm", action="store_true")
     polish_render.add_argument("--force", action="store_true")
     polish_render.add_argument("--dry-run", action="store_true")
     polish_render.add_argument("--skip-review-board", action="store_true")
@@ -1929,6 +1987,199 @@ def _build_parser() -> argparse.ArgumentParser:
     blib_unmount.add_argument("--purge", action="store_true")
     blib_unmount.add_argument("--library-dir", default=None)
     _add_shared_arguments(blib_unmount)
+
+    mc_parser = subparsers.add_parser("multicam", help="物理多机位同步、智能导播、锁母带渲染与多格式 NLE 导出")
+    mc_sub = mc_parser.add_subparsers(dest="multicam_command", required=True)
+
+    mc_sync = mc_sub.add_parser("sync", help="探测多机位分卷与外录音轨，执行自适应漂移同步并产出 multicam_sync.json")
+    mc_sync.add_argument("--manifest", default=None, metavar="JSON", help="会话素材清单 JSON（可替代或配合 --cam）")
+    mc_sync.add_argument(
+        "--cam",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help="机位素材声明（可重复）：role=path1,path2 或 cam_id:role=path1,path2",
+    )
+    mc_sync.add_argument(
+        "--audio-iso",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help="独立 ISO 麦音轨（可重复）：role=wav 或 track_id:role=wav",
+    )
+    mc_sync.add_argument("--master-audio", default=None, metavar="WAV", help="单路外录 Master 混音轨路径")
+    mc_sync.add_argument("--project", default=None, help="项目 ID（默认取清单或 multicam）")
+    mc_sync.add_argument("--anchor-interval", type=float, default=900.0, metavar="SEC", help="长片自适应锚点采样间隔秒数")
+    mc_sync.add_argument("--search-radius", type=float, default=30.0, metavar="SEC", help="首窗互相关搜索半径秒数")
+    mc_sync.add_argument("--window", type=float, default=45.0, metavar="SEC", help="声学互相关分析窗长秒数")
+    mc_sync.add_argument("--min-confidence", type=float, default=0.60, help="同步锚点最低置信度阈值")
+    mc_sync.add_argument(
+        "--manual-anchor",
+        action="append",
+        default=[],
+        metavar="CLIP:SESS_MS:SRC_MS",
+        help="手动注入同步锚点（可重复）：clip_id:session_ms:source_ms",
+    )
+    mc_sync.add_argument("--work-dir", default=None, metavar="DIR", help="同步中间参考音轨输出目录")
+    mc_sync.add_argument("--out", default=None, metavar="JSON", help="multicam_sync.json 输出路径")
+    _add_shared_arguments(mc_sync)
+
+    mc_plan = mc_sub.add_parser("plan", help="基于同步清单与说话人活动生成多机位导播方案 multicam_plan.json")
+    mc_plan.add_argument("target", metavar="SYNC_OR_PROJECT", help="multicam_sync.json 路径、目录或项目 ID")
+    mc_plan.add_argument("--handoff", default=None, metavar="JSON", help="可选 TalkCut Paper Edit handoff.json")
+    mc_plan.add_argument("--transcript", default=None, metavar="JSON", help="可选带 speaker_id 的转写 transcript.json")
+    mc_plan.add_argument("--cut", default="multicam", help="切口名称（默认 multicam）")
+    mc_plan.add_argument(
+        "--speaker-map",
+        action="append",
+        default=[],
+        metavar="MAP",
+        help="说话人到机位映射（可重复或逗号分隔）：SPEAKER_00=cam_a,SPEAKER_01=cam_b",
+    )
+    mc_plan.add_argument("--min-shot", type=int, default=None, metavar="MS", help="最短镜头时长（ms）")
+    mc_plan.add_argument("--max-shot", type=int, default=None, metavar="MS", help="单机位最大连续时长（ms）")
+    mc_plan.add_argument("--breather", type=int, default=None, metavar="MS", help="超长镜头切全景呼吸时长（ms）")
+    mc_plan.add_argument("--l-cut", type=int, default=None, metavar="MS", help="L-Cut 声音提前量（ms）")
+    mc_plan.add_argument("--j-cut", type=int, default=None, metavar="MS", help="J-Cut 画面提前量（ms）")
+    mc_plan.add_argument("--opening-wide", type=int, default=None, metavar="MS", help="开场全景建立时长（ms）")
+    mc_plan.add_argument("--closing-wide", type=int, default=None, metavar="MS", help="结尾全景收尾时长（ms）")
+    mc_plan.add_argument("--no-hide-jumpcuts", action="store_true", help="关闭 Paper Edit 内部跳切自动遮罩")
+    mc_plan.add_argument("--reaction-bridge", action="store_true", help="允许使用严格静默的听者反应镜桥接跳切")
+    mc_plan.add_argument("--size", default=None, metavar="WxH", help="目标成片分辨率（如 1920x1080）")
+    mc_plan.add_argument("--package-mode", choices=("trusted-edit", "sanitized"), default="trusted-edit")
+    mc_plan.add_argument("--preserve-locks", action="store_true", help="更新已有计划时保留人工已锁定镜头")
+    mc_plan.add_argument("--out", default=None, metavar="JSON", help="multicam_plan.json 输出路径")
+    _add_shared_arguments(mc_plan)
+
+    mc_override = mc_sub.add_parser("override", aliases=["lock"], help="人工指定镜头/区间的机位并锁定")
+    mc_override.add_argument("plan_json", metavar="PLAN_JSON", help="multicam_plan.json 路径或所在目录")
+    mc_override.add_argument("--sync", default=None, metavar="JSON", help="multicam_sync.json 路径（缺省自动解析）")
+    mc_override.add_argument("--cam", default=None, metavar="CAMERA_ID", help="目标机位 ID（单条覆写必填；--from-file 模式可省略）")
+    mc_override.add_argument("--shot", default=None, metavar="SHOT_ID", help="目标镜头 ID（与 --from-ms/--to-ms 二选一）")
+    mc_override.add_argument("--from-ms", type=int, default=None, metavar="MS", help="区间起点输出毫秒")
+    mc_override.add_argument("--to-ms", type=int, default=None, metavar="MS", help="区间终点输出毫秒")
+    mc_override.add_argument("--from-file", default=None, metavar="JSON", help="批量导入 review_html 导出的 talkcut.multicam_overrides/v1 补丁 JSON")
+    mc_override.add_argument("--unlock", action="store_true", help="取消人工锁定（默认 locked_by_human=True）")
+    mc_override.add_argument("--expect-edit-sha", default=None, metavar="SHA", help="乐观锁校验的 edit_sha256")
+    mc_override.add_argument("--expect-plan-revision", type=int, default=None, metavar="REV", help="乐观锁校验的 plan_revision / revision 版本号")
+    mc_override.add_argument("--out", default=None, metavar="JSON", help="输出路径（默认原子覆写原计划）")
+    _add_shared_arguments(mc_override)
+
+    mc_privacy = mc_sub.add_parser("privacy", help="列出或裁决多机位敏感红区（redaction_zones）")
+    mc_privacy.add_argument("plan_json", metavar="PLAN_JSON", help="multicam_plan.json 路径或所在目录")
+    mc_privacy.add_argument("--list", action="store_true", help="列出全部敏感红区（默认行为）")
+    mc_privacy.add_argument("--zone", default=None, metavar="ZONE_ID", help="待更新的红区 ID")
+    mc_privacy.add_argument("--status", choices=("pending", "confirmed", "dismissed"), default=None)
+    mc_privacy.add_argument("--action", choices=("review", "mute", "bleep", "mask", "omit"), default=None)
+    mc_privacy.add_argument("--out", default=None, metavar="JSON", help="输出路径（默认原子覆写原计划）")
+    _add_shared_arguments(mc_privacy)
+
+    mc_review = mc_sub.add_parser("review", help="生成零 CDN 离线多机位审看与覆写 HTML 页面")
+    mc_review.add_argument("plan_json", metavar="PLAN_JSON", help="multicam_plan.json 路径或所在目录")
+    mc_review.add_argument("--out", default=None, metavar="HTML", help="审看 HTML 输出路径")
+    mc_review.add_argument("--title", default=None, help="审看页面标题")
+    mc_review.add_argument("--open", action="store_true", help="生成后在默认浏览器中打开")
+    _add_shared_arguments(mc_review)
+
+    mc_render = mc_sub.add_parser("render", help="锁母带分段并行渲染多机位成片并可选导出兼容 handoff.json")
+    mc_render.add_argument("plan_json", metavar="PLAN_JSON", help="multicam_plan.json 路径或所在目录")
+    mc_render.add_argument("--sync", default=None, metavar="JSON", help="multicam_sync.json 路径（缺省自动解析）")
+    mc_render.add_argument("--out", default=None, metavar="MP4", help="最终成片 MP4 输出路径")
+    mc_render.add_argument("--srt", default=None, metavar="SRT", help="可选重定时字幕 SRT 输出路径")
+    mc_render.add_argument("--handoff-out", default=None, metavar="JSON", help="可选兼容 talkcut.handoff/v1 输出路径")
+    mc_render.add_argument("--transcript", default=None, metavar="JSON", help="可选转写 JSON（用于生成 SRT 与 handoff 片段）")
+    mc_render.add_argument("--color-match", choices=("off", "lut", "match"), default="off")
+    mc_render.add_argument("--ref-cam", default=None, metavar="CAMERA_ID", help="色彩匹配参考机位 ID")
+    mc_render.add_argument("--lut", action="append", default=[], metavar="CAM=FILE", help="机位技术 .cube LUT（可重复）")
+    mc_render.add_argument("--color-roi", default=None, metavar="X,Y,W,H", help="色彩采样 ROI 框")
+    mc_render.add_argument("--encoder", default="auto", help="视频编码器（auto / libx264 / h264_videotoolbox 等）")
+    mc_render.add_argument("--jobs", type=int, default=2, help="分段并行渲染线程数（1-4，默认 2）")
+    mc_render.add_argument("--cache-dir", default=None, metavar="DIR", help="SHA-256 分段与母带增量缓存目录")
+    mc_render.add_argument("--purpose", choices=("preview", "publish"), default="preview")
+    mc_render.add_argument("--package-mode", choices=("trusted-edit", "sanitized"), default="trusted-edit")
+    mc_render.add_argument("--work-dir", default=None, metavar="DIR", help="渲染临时工作目录")
+    _add_shared_arguments(mc_render)
+
+    mc_nle = mc_sub.add_parser("export-nle", aliases=["nle"], help="导出堆叠多机位 OTIO / FCPXML / Premiere XML / EDL / 剪映草稿")
+    mc_nle.add_argument("plan_json", metavar="PLAN_JSON", help="multicam_plan.json 路径或所在目录")
+    mc_nle.add_argument("--sync", default=None, metavar="JSON", help="multicam_sync.json 路径（缺省自动解析）")
+    mc_nle.add_argument("--handoff", default=None, metavar="JSON", help="可选 handoff.json（注入字幕/章节/金句）")
+    mc_nle.add_argument(
+        "--format",
+        dest="nle_formats",
+        default="otio,xmeml,fcpxml,jianying",
+        help="逗号分隔导出格式或 all（otio|fcpxml|xmeml|edl|jianying|all）",
+    )
+    mc_nle.add_argument("--layout", choices=("stacked", "flat"), default="stacked")
+    mc_nle.add_argument("--package-mode", choices=("trusted-edit", "sanitized"), default="trusted-edit")
+    mc_nle.add_argument("--drift-mode", choices=("portable-reanchor", "native-retime"), default="portable-reanchor")
+    mc_nle.add_argument("--include-sync-map", action="store_true", help="同时导出完整未裁切的 SYNC_MAP 同步序列")
+    mc_nle.add_argument("--copy-media", action="store_true", help="将多机位音视频素材一并打包至 media/ 目录")
+    mc_nle.add_argument("--out-dir", "--out", dest="out_dir", default=None, metavar="DIR", help="NLE 工程包输出目录")
+    mc_nle.add_argument("--jianying-drafts-dir", default=None, metavar="DIR", help="剪映草稿目标目录")
+    _add_shared_arguments(mc_nle)
+
+    mc_run = mc_sub.add_parser("run", help="一键串联多机位全流程（sync -> plan -> render，可选 review HTML 与 NLE 导出）")
+    mc_run.add_argument("--manifest", default=None, metavar="JSON", help="会话素材清单 JSON")
+    mc_run.add_argument("--cam", action="append", default=[], metavar="SPEC", help="机位声明（可重复）")
+    mc_run.add_argument("--audio-iso", action="append", default=[], metavar="SPEC", help="独立 ISO 麦（可重复）")
+    mc_run.add_argument("--master-audio", default=None, metavar="WAV", help="单路 Master 混音轨")
+    mc_run.add_argument("--project", default=None, help="项目 ID")
+    mc_run.add_argument("--cut", default="multicam", help="切口名称（默认 multicam）")
+    mc_run.add_argument("--handoff", default=None, metavar="JSON", help="可选 Paper Edit handoff.json")
+    mc_run.add_argument("--transcript", default=None, metavar="JSON", help="可选转写 transcript.json")
+    mc_run.add_argument("--speaker-map", action="append", default=[], metavar="MAP", help="说话人到机位映射")
+    mc_run.add_argument("--anchor-interval", type=float, default=900.0, metavar="SEC")
+    mc_run.add_argument("--search-radius", type=float, default=30.0, metavar="SEC")
+    mc_run.add_argument("--manual-anchor", action="append", default=[], metavar="CLIP:SESS_MS:SRC_MS")
+    mc_run.add_argument("--min-shot", type=int, default=None, metavar="MS")
+    mc_run.add_argument("--max-shot", type=int, default=None, metavar="MS")
+    mc_run.add_argument("--breather", type=int, default=None, metavar="MS")
+    mc_run.add_argument("--l-cut", type=int, default=None, metavar="MS")
+    mc_run.add_argument("--j-cut", type=int, default=None, metavar="MS")
+    mc_run.add_argument("--no-hide-jumpcuts", action="store_true")
+    mc_run.add_argument("--reaction-bridge", action="store_true")
+    mc_run.add_argument("--size", default=None, metavar="WxH")
+    mc_run.add_argument("--out", default=None, metavar="MP4", help="最终成片 MP4 输出路径")
+    mc_run.add_argument("--srt", default=None, metavar="SRT", help="可选 SRT 输出路径")
+    mc_run.add_argument("--handoff-out", default=None, metavar="JSON", help="兼容 handoff.json 输出路径")
+    mc_run.add_argument("--color-match", choices=("off", "lut", "match"), default="off")
+    mc_run.add_argument("--ref-cam", default=None, metavar="CAMERA_ID")
+    mc_run.add_argument("--lut", action="append", default=[], metavar="CAM=FILE")
+    mc_run.add_argument("--color-roi", default=None, metavar="X,Y,W,H")
+    mc_run.add_argument("--encoder", default="auto")
+    mc_run.add_argument("--jobs", type=int, default=2)
+    mc_run.add_argument("--cache-dir", default=None, metavar="DIR")
+    mc_run.add_argument("--purpose", choices=("preview", "publish"), default="preview")
+    mc_run.add_argument("--package-mode", choices=("trusted-edit", "sanitized"), default="trusted-edit")
+    mc_run.add_argument("--export-nle", default="", metavar="FORMATS", help="可选导出 NLE 格式（如 otio,xmeml,jianying 或 all）")
+    mc_run.add_argument("--nle-layout", choices=("stacked", "flat"), default="stacked")
+    mc_run.add_argument("--drift-mode", choices=("portable-reanchor", "native-retime"), default="portable-reanchor")
+    mc_run.add_argument("--include-sync-map", action="store_true")
+    mc_run.add_argument("--copy-media", action="store_true")
+    mc_run.add_argument("--jianying-drafts-dir", default=None, metavar="DIR")
+    mc_run.add_argument(
+        "--review-html",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        metavar="HTML",
+        help="生成离线审看 HTML（不带参数则自动写入 work-dir/multicam_review.html）",
+    )
+    mc_run.add_argument("--work-dir", default=None, metavar="DIR", help="中间产物与工程文件目录")
+    _add_shared_arguments(mc_run)
+
+    mc_synth = mc_sub.add_parser("synth", help="生成带真值 truth.json 的 3 机位合成测试素材套件")
+    mc_synth.add_argument("--out-dir", required=True, metavar="DIR", help="测试素材输出目录")
+    mc_synth.add_argument("--duration", type=float, default=16.0, metavar="SEC", help="合成时长秒数（默认 16.0）")
+    mc_synth.add_argument("--fps", type=int, default=25, help="帧率（默认 25）")
+    mc_synth.add_argument("--size", default="640x360", metavar="WxH", help="视频分辨率（默认 640x360）")
+    mc_synth.add_argument("--bleed-db", type=float, default=-10.0, help="双麦串音电平 dB（默认 -10.0）")
+    mc_synth.add_argument("--split-gap", action="store_true", help="为 cam_b 注入换电池 2s 分卷缺口")
+    mc_synth.add_argument("--color-shift", action="store_true", help="为 cam_b/cam_c 注入色偏测试色彩匹配")
+    mc_synth.add_argument("--no-contamination", action="store_true", help="关闭相机内录污染指纹音")
+    mc_synth.add_argument("--seed", type=int, default=42, help="确定性随机种子")
+    _add_shared_arguments(mc_synth)
 
     return parser
 
@@ -3994,6 +4245,33 @@ def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[
     return [result]
 
 
+def _find_fallback_project_dir(target: str, workspace: Workspace) -> Path | None:
+    """当多机位项目不含 state.json 时，安全定位 `<workspace>/<project_id>` 目录。"""
+
+    cleaned = str(target or "").strip()
+    if not cleaned or cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
+        return None
+    ws_root = workspace.root.resolve()
+    cand = (ws_root / cleaned).resolve()
+    if cand.parent != ws_root or not cand.is_dir():
+        return None
+    return cand
+
+
+def _find_handoff_in_dir_cli(directory: Path) -> Path | None:
+    if not directory.is_dir():
+        return None
+    direct = directory / "handoff.json"
+    if direct.is_file():
+        return direct.resolve()
+    versioned = sorted(
+        (p for p in directory.glob("handoff-*.json") if p.is_file()),
+        key=lambda p: (p.stat().st_mtime_ns, p.name),
+        reverse=True,
+    )
+    return versioned[0].resolve() if versioned else None
+
+
 def _resolve_polish_target(target: str, workspace: Workspace, cut: str) -> Path:
     raw = Path(target).expanduser()
     if raw.exists():
@@ -4001,12 +4279,27 @@ def _resolve_polish_target(target: str, workspace: Workspace, cut: str) -> Path:
     project = workspace.get(target)
     if project is not None:
         cut_dir = project.cut_dir(cut)
-        handoff_file = cut_dir / "handoff.json"
-        if handoff_file.is_file():
+        handoff_file = _find_handoff_in_dir_cli(cut_dir)
+        if handoff_file is not None:
             return handoff_file
         if cut_dir.is_dir():
             return cut_dir
         return project.dir
+
+    # 多机位等无 state.json 项目兜底：只要 <workspace>/<project_id>/cuts/<cut>/handoff.json 存在即命中
+    fallback_dir = _find_fallback_project_dir(target, workspace)
+    if fallback_dir is not None:
+        cut_name = str(cut or "default").strip() or "default"
+        candidate_dirs = [fallback_dir / "cuts" / cut_name]
+        if cut_name == "default":
+            candidate_dirs.extend([fallback_dir / "cuts" / "multicam", fallback_dir])
+        for cand_dir in candidate_dirs:
+            hfile = _find_handoff_in_dir_cli(cand_dir)
+            if hfile is not None:
+                return hfile
+        cut_dir = fallback_dir / "cuts" / cut_name
+        if (cut_dir / "polish" / "polish_manifest.json").is_file() or (cut_dir / "polish" / "polish_spec.json").is_file():
+            return cut_dir.resolve()
     raise ValueError(f"未找到精加工目标路径或项目：{target}")
 
 
@@ -4017,13 +4310,17 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
     result = _new_result(project_id=None, source=str(target_path))
 
     if cmd == "init":
+        disable_sub_polish = getattr(args, "subtitle_polish", None) is False
         payload = orch.init_project(
             target_path,
             aspect=args.aspect,
             framing=args.framing,
             brand=args.brand,
+            style=args.style,
+            scene=args.scene,
             srt_path=args.srt,
             visual_only=bool(args.visual_only),
+            disable_subtitle_polish=disable_sub_polish,
             workdir=args.workdir,
             brands_dir=args.brands_dir,
         )
@@ -4033,6 +4330,8 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             "polish_dir": payload["polish_dir"],
             "polish_spec": payload["polish_spec_path"],
             "copy_sheet": payload["copy_sheet_path"],
+            "subtitle_polished_srt": payload.get("subtitle_polished_srt_path"),
+            "subtitle_polish_diff": payload.get("subtitle_polish_diff_path"),
             "camera_plan": payload.get("camera_plan_path"),
         }
         return [result]
@@ -4047,6 +4346,9 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             else:
                 action = "export"
 
+        disable_sub_polish = getattr(args, "subtitle_polish", None) is False
+        ctx = None
+        sidecars = None
         if target_path.is_file() and target_path.name == "polish_spec.json":
             polish_dir = target_path.parent
             spec_path = target_path
@@ -4066,7 +4368,10 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
                 orch.init_project(
                     target_path,
                     brand=args.brand,
+                    style=getattr(args, "style", None),
+                    scene=getattr(args, "scene", None),
                     srt_path=args.srt,
+                    disable_subtitle_polish=disable_sub_polish,
                     workdir=args.workdir,
                     brands_dir=args.brands_dir,
                 )
@@ -4080,14 +4385,65 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
                 raise CopySheetError(f"未找到 polish_spec.json：{spec_path}，请先执行 pe polish init")
             ov_path = Path(args.overlay_spec).expanduser().resolve() if args.overlay_spec else None
             ov_data = read_json(ov_path) if (ov_path and ov_path.is_file()) else None
+            spec_data = read_json(spec_path)
+            sub_diff_md: str | None = None
+            sub_polish_info: dict[str, Any] | None = None
+            if ctx is not None and sidecars is not None:
+                from cutpoint_lab.polish.orchestrator import (
+                    _is_picture_locked_context,
+                    _resolve_polish_style_bundle,
+                    _run_subtitle_polish_if_enabled,
+                )
+
+                style_bundle = _resolve_polish_style_bundle(
+                    ctx,
+                    brand_profile=sidecars["brand_profile"],
+                    is_picture_locked=_is_picture_locked_context(ctx),
+                    style_arg=getattr(args, "style", None),
+                    scene_arg=getattr(args, "scene", None),
+                    style_state=sidecars.get("style_state"),
+                    spec_meta=spec_data if isinstance(spec_data, dict) else None,
+                )
+                sub_polish_info = _run_subtitle_polish_if_enabled(
+                    ctx.segments,
+                    effective_plan=style_bundle["effective_plan"],
+                    brand_profile=sidecars["brand_profile"],
+                    out_dir=polish_dir,
+                    disable_subtitle_polish=disable_sub_polish,
+                    visual_only=ctx.visual_only,
+                )
+                if sub_polish_info is not None:
+                    sub_diff_md = sub_polish_info["diff_markdown"]
+            elif not disable_sub_polish:
+                existing_diff_path = polish_dir / "subtitle_polish_diff.json"
+                if existing_diff_path.is_file():
+                    try:
+                        from cutpoint_lab.polish.subtitle_polisher import render_diff_markdown
+
+                        diff_doc = read_json(existing_diff_path)
+                        if isinstance(diff_doc, dict):
+                            sub_diff_md = render_diff_markdown(diff_doc)
+                    except (OSError, ValueError):
+                        pass
+
             info = export_copy_sheet(
-                read_json(spec_path),
+                spec_data,
                 sheet_path,
                 overlay_spec=ov_data,
                 srt_rel_path=str(ctx_srt) if ctx_srt else None,
+                subtitle_polish_diff_md=sub_diff_md,
             )
             result.update(info)
-            result["outputs"] = {"copy_sheet": str(sheet_path), "polish_spec": str(spec_path)}
+            if sub_polish_info is not None:
+                result["subtitle_polished_srt_path"] = str(sub_polish_info["srt_path"])
+                result["subtitle_polish_diff_path"] = str(sub_polish_info["diff_json_path"])
+                result["subtitle_polish_stats"] = sub_polish_info["stats"]
+            result["outputs"] = {
+                "copy_sheet": str(sheet_path),
+                "polish_spec": str(spec_path),
+                "subtitle_polished_srt": str(sub_polish_info["srt_path"]) if sub_polish_info else None,
+                "subtitle_polish_diff": str(sub_polish_info["diff_json_path"]) if sub_polish_info else None,
+            }
             return [result]
 
         if action == "apply":
@@ -4128,12 +4484,14 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             brands_dir=args.brands_dir,
         )
         brand_prof = sidecars["brand_profile"]
+        handoff_payload = read_json(ctx.handoff_path) if (ctx.handoff_path and ctx.handoff_path.is_file()) else None
         rec = detect_framing_recommendation(
             (ctx.width, ctx.height),
             ctx.speakers,
             target_aspect=args.aspect,
             brand_profile=brand_prof,
             requested_framing=args.framing,
+            handoff=handoff_payload,
         )
         cam_res = orch.generate_camera_plan(
             ctx,
@@ -4152,18 +4510,23 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
 
     if cmd == "render":
         nle_formats = [f.strip() for f in (args.export_nle or "").split(",") if f.strip()]
-        sfx_arg = None if (args.sfx and str(args.sfx).strip().lower() == "off") else args.sfx
+        sfx_off = bool(args.sfx and str(args.sfx).strip().lower() == "off")
+        sfx_arg = None if sfx_off else args.sfx
         payload = orch.render(
             target_path,
             aspect=args.aspect,
             framing=args.framing,
             brand=args.brand,
+            style=args.style,
+            scene=args.scene,
+            preview_window=args.preview_window,
             srt_path=args.srt,
             visual_only=bool(args.visual_only),
             camera_plan_path=args.camera_plan,
             broll_plan_path=args.broll_plan,
             overlay_spec_path=args.overlay_spec,
             sfx_plan_path=sfx_arg,
+            disable_sfx=sfx_off,
             bgm_path=args.bgm,
             workdir=args.workdir,
             brands_dir=args.brands_dir,
@@ -4173,11 +4536,17 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             skip_review_board=bool(args.skip_review_board),
             export_nle_formats=nle_formats,
             allow_unconfirmed_copy=bool(args.allow_unconfirmed_copy),
+            allow_unconfirmed_bgm=bool(getattr(args, "allow_unconfirmed_bgm", False)),
+            disable_subtitle_polish=(getattr(args, "subtitle_polish", None) is False),
+            disable_track_b=(getattr(args, "track_b", True) is False),
             force=bool(args.force),
             dry_run=bool(args.dry_run),
         )
         result["project_id"] = (payload.get("manifest") or {}).get("project_id")
         result["overlay_backend_requested"] = args.overlay_backend
+        result["style_pack"] = ((payload.get("manifest") or {}).get("pipeline_config") or {}).get("style_pack")
+        result["scene"] = ((payload.get("manifest") or {}).get("pipeline_config") or {}).get("scene")
+        result["preview_window"] = payload.get("preview_window")
         result["manifest"] = payload["manifest"]
         result["warnings"] = list(payload.get("warnings") or [])
         outputs_map: dict[str, Any] = {
@@ -4337,6 +4706,30 @@ def _resolve_broll_plan_path(target: str, workspace: Workspace, cut: str) -> Pat
             if cand.is_file():
                 return cand.resolve()
         raise BrollPlanError(f"项目 {project.id} (cut={cut}) 尚未生成 broll_plan.json", exit_code=2)
+
+    # 多机位等无 state.json 项目兜底寻址
+    fallback_dir = _find_fallback_project_dir(target, workspace)
+    if fallback_dir is not None:
+        cut_name = str(cut or "default").strip() or "default"
+        candidates = [
+            fallback_dir / "cuts" / cut_name / "broll_plan.json",
+            fallback_dir / "cuts" / cut_name / "polish" / "broll_plan.json",
+        ]
+        if cut_name == "default":
+            candidates.extend(
+                [
+                    fallback_dir / "cuts" / "multicam" / "broll_plan.json",
+                    fallback_dir / "cuts" / "multicam" / "polish" / "broll_plan.json",
+                ]
+            )
+        candidates.append(fallback_dir / "broll_plan.json")
+        for cand in candidates:
+            if cand.is_file():
+                return cand.resolve()
+        if _find_handoff_in_dir_cli(fallback_dir / "cuts" / cut_name) is not None or (
+            cut_name == "default" and _find_handoff_in_dir_cli(fallback_dir / "cuts" / "multicam") is not None
+        ):
+            raise BrollPlanError(f"项目 {fallback_dir.name} (cut={cut_name}) 尚未生成 broll_plan.json", exit_code=2)
     raise BrollPlanError(f"未找到 B-roll 方案文件或项目：{target}", exit_code=2)
 
 
@@ -4375,17 +4768,34 @@ def _handle_broll(args: argparse.Namespace, workspace: Workspace) -> list[dict[s
                 project_dir = resolved.parent
         else:
             project = workspace.get(args.target)
-            if project is None:
-                raise BrollPlanError(f"未找到目标文件或项目：{args.target}", exit_code=2)
-            project_id = project.id
-            project_dir = project.cut_dir(args.cut)
-            hfile = project_dir / "handoff.json"
-            if hfile.is_file():
-                handoff_path = hfile
-            elif project.source_path and project.source_path.is_file():
-                video_path = project.source_path
+            if project is not None:
+                project_id = project.id
+                project_dir = project.cut_dir(args.cut)
+                hfile = _find_handoff_in_dir_cli(project_dir)
+                if hfile is not None:
+                    handoff_path = hfile
+                elif project.source_path and project.source_path.is_file():
+                    video_path = project.source_path
+                else:
+                    raise BrollPlanError(f"项目 {project.id} 缺少 handoff.json 或源视频", exit_code=2)
             else:
-                raise BrollPlanError(f"项目 {project.id} 缺少 handoff.json 或源视频", exit_code=2)
+                # 多机位等无 state.json 项目兜底：只要 <workspace>/<project_id>/cuts/<cut>/handoff.json 存在即命中
+                fallback_dir = _find_fallback_project_dir(args.target, workspace)
+                found_hfile: Path | None = None
+                if fallback_dir is not None:
+                    cut_name = str(args.cut or "default").strip() or "default"
+                    cand_dirs = [fallback_dir / "cuts" / cut_name]
+                    if cut_name == "default":
+                        cand_dirs.extend([fallback_dir / "cuts" / "multicam", fallback_dir])
+                    for cdir in cand_dirs:
+                        found_hfile = _find_handoff_in_dir_cli(cdir)
+                        if found_hfile is not None:
+                            break
+                if found_hfile is None:
+                    raise BrollPlanError(f"未找到目标文件或项目：{args.target}", exit_code=2)
+                project_id = fallback_dir.name if fallback_dir is not None else args.target
+                project_dir = found_hfile.parent
+                handoff_path = found_hfile
 
         brand_prof = (
             load_brand_profile(args.brand, project_dir=project_dir, brands_dir=args.brands_dir)
@@ -4561,6 +4971,1192 @@ def _handle_broll_lib(args: argparse.Namespace, workspace: Workspace) -> list[di
     raise ValueError(f"未知 broll-lib 子命令：{cmd}")
 
 
+_MULTICAM_ANGLE_ROLES = frozenset({"host", "guest", "wide", "aux", "speaker_close", "alternate", "detail"})
+
+
+class _CliExitError(RuntimeError):
+    """携带标准 CLI 退出码的受控错误（1=业务错误，2=依赖缺失，3=隐私拦截，4=契约校验失败）。"""
+
+    def __init__(self, message: str, *, exit_code: int = 1, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.exit_code = int(exit_code)
+        self.details = dict(details or {})
+
+
+def _parse_multicam_size(raw: str | None) -> list[int] | None:
+    if not raw:
+        return None
+    text = str(raw).strip().lower().replace(":", "x")
+    parts = [p.strip() for p in text.split("x") if p.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"非法分辨率参数 {raw!r}，应为 WxH（例如 1920x1080）")
+    try:
+        w, h = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"分辨率必须为正偶数整数：{raw!r}") from exc
+    if w < 64 or h < 64 or w % 2 != 0 or h % 2 != 0:
+        raise ValueError(f"分辨率必须为 >=64 的正偶数：{w}x{h}")
+    return [w, h]
+
+
+def _parse_multicam_color_roi(raw: str | None) -> tuple[int, int, int, int] | None:
+    if not raw:
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) != 4:
+        raise ValueError(f"非法 --color-roi 参数 {raw!r}，应为 x,y,w,h")
+    try:
+        vals = tuple(int(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError(f"--color-roi 必须为 4 个整数：{raw!r}") from exc
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _parse_multicam_cam_specs(specs: list[str], *, seen_ids: set[str] | None = None) -> list[CameraAngleInput]:
+    angles: list[CameraAngleInput] = []
+    used_ids = set(seen_ids or ())
+    for idx, raw in enumerate(specs):
+        text = str(raw or "").strip()
+        if "=" not in text:
+            raise ValueError(
+                f"非法 --cam 参数 {raw!r}，格式应为 role=path1,path2 或 cam_id:role=path1,path2"
+            )
+        lhs, rhs = text.split("=", 1)
+        lhs = lhs.strip()
+        clip_paths = [str(Path(p.strip()).expanduser().resolve()) for p in rhs.split(",") if p.strip()]
+        if not clip_paths:
+            raise ValueError(f"--cam {raw!r} 缺少视频文件路径")
+
+        speaker_id: str | None = None
+        if ":" in lhs:
+            parts = [p.strip() for p in lhs.split(":")]
+            if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+                raise ValueError(f"非法机位声明 {lhs!r}，应为 cam_id:role 或 cam_id:role:speaker_id")
+            cam_id = parts[0]
+            role = parts[1].lower()
+            if len(parts) == 3 and parts[2]:
+                speaker_id = parts[2]
+        else:
+            role = lhs.lower()
+            if role not in _MULTICAM_ANGLE_ROLES:
+                allowed = ", ".join(sorted(_MULTICAM_ANGLE_ROLES))
+                raise ValueError(
+                    f"未知机位角色 {lhs!r}（支持：{allowed}），自定义机位 ID 请使用 cam_id:role=path 语法"
+                )
+            base_id = role
+            cam_id = base_id
+            suffix = 2
+            while cam_id in used_ids:
+                cam_id = f"{base_id}_{suffix}"
+                suffix += 1
+
+        if role not in _MULTICAM_ANGLE_ROLES:
+            allowed = ", ".join(sorted(_MULTICAM_ANGLE_ROLES))
+            raise ValueError(f"机位 {cam_id!r} 的角色 {role!r} 非法，允许：{allowed}")
+        if cam_id in used_ids:
+            raise ValueError(f"重复的机位 ID：{cam_id!r}")
+        used_ids.add(cam_id)
+        angles.append(
+            CameraAngleInput(
+                camera_id=cam_id,
+                role=role,
+                clip_paths=clip_paths,
+                speaker_id=speaker_id,
+                priority=idx,
+            )
+        )
+    return angles
+
+
+def _parse_multicam_audio_specs(
+    iso_specs: list[str],
+    master_audio: str | None,
+) -> list[AudioTrackInput]:
+    if iso_specs and master_audio:
+        raise ValueError("--audio-iso 与 --master-audio 不能同时指定，请按录音拓扑二选一")
+
+    tracks: list[AudioTrackInput] = []
+    used_ids: set[str] = set()
+    for raw in iso_specs:
+        text = str(raw or "").strip()
+        if "=" not in text:
+            raise ValueError(f"非法 --audio-iso 参数 {raw!r}，格式应为 role=wav 或 track_id:role=wav")
+        lhs, rhs = text.split("=", 1)
+        lhs = lhs.strip()
+        audio_path = str(Path(rhs.strip()).expanduser().resolve())
+        if not rhs.strip():
+            raise ValueError(f"--audio-iso {raw!r} 缺少音频文件路径")
+
+        if ":" in lhs:
+            parts = [p.strip() for p in lhs.split(":")]
+            if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+                raise ValueError(f"非法 ISO 音轨声明 {lhs!r}，应为 track_id:role 或 track_id:role:speaker_id")
+            track_id = parts[0]
+            role = parts[1].lower()
+            speaker_id = parts[2] if len(parts) == 3 and parts[2] else (role if role in {"host", "guest"} else track_id)
+        else:
+            key = lhs
+            role_l = key.lower()
+            if role_l in {"host", "guest", "iso"}:
+                role = role_l
+                base_tid = f"iso_{role_l}"
+                track_id = base_tid
+                suffix = 2
+                while track_id in used_ids:
+                    track_id = f"{base_tid}_{suffix}"
+                    suffix += 1
+                speaker_id = role_l if role_l in {"host", "guest"} else track_id
+            else:
+                role = "iso"
+                track_id = key
+                speaker_id = key
+
+        if track_id in used_ids:
+            raise ValueError(f"重复的音轨 ID：{track_id!r}")
+        used_ids.add(track_id)
+        tracks.append(
+            AudioTrackInput(
+                track_id=track_id,
+                path=audio_path,
+                role=role,
+                speaker_id=speaker_id,
+            )
+        )
+
+    if master_audio:
+        tracks.append(
+            AudioTrackInput(
+                track_id="master",
+                path=str(Path(master_audio).expanduser().resolve()),
+                role="master",
+                speaker_id=None,
+            )
+        )
+    return tracks
+
+
+def _parse_multicam_manual_anchors(specs: list[str]) -> dict[str, list[dict[str, int]]]:
+    anchors: dict[str, list[dict[str, int]]] = {}
+    for raw in specs:
+        text = str(raw or "").strip()
+        parts = text.rsplit(":", 2)
+        if len(parts) != 3 or not parts[0].strip():
+            raise ValueError(f"非法 --manual-anchor {raw!r}，格式应为 clip_id:session_ms:source_ms")
+        clip_id = parts[0].strip()
+        try:
+            sess_ms = int(round(float(parts[1].strip())))
+            src_ms = int(round(float(parts[2].strip())))
+        except ValueError as exc:
+            raise ValueError(f"--manual-anchor 时间戳必须为整数毫秒：{raw!r}") from exc
+        anchors.setdefault(clip_id, []).append({"session_ms": sess_ms, "source_ms": src_ms})
+    return anchors
+
+
+def _parse_multicam_speaker_map(specs: list[str] | None) -> dict[str, str] | None:
+    if not specs:
+        return None
+    mapping: dict[str, str] = {}
+    for entry in specs:
+        for item in str(entry or "").split(","):
+            piece = item.strip()
+            if not piece:
+                continue
+            if "=" not in piece:
+                raise ValueError(f"非法 --speaker-map 项 {piece!r}，应为 SPEAKER_ID=CAMERA_ID")
+            k, v = piece.split("=", 1)
+            k_s, v_s = k.strip(), v.strip()
+            if not k_s or not v_s:
+                raise ValueError(f"非法 --speaker-map 项 {piece!r}")
+            mapping[k_s] = v_s
+    return mapping or None
+
+
+def _parse_multicam_luts(specs: list[str] | None) -> dict[str, str]:
+    luts: dict[str, str] = {}
+    for raw in specs or ():
+        text = str(raw or "").strip()
+        if "=" not in text:
+            raise ValueError(f"非法 --lut 参数 {raw!r}，应为 camera_id=path/to/lut.cube")
+        cam_id, lut_path = text.split("=", 1)
+        cam_s = cam_id.strip()
+        path_s = lut_path.strip()
+        if not cam_s or not path_s:
+            raise ValueError(f"非法 --lut 参数 {raw!r}")
+        luts[cam_s] = str(Path(path_s).expanduser().resolve())
+    return luts
+
+
+def _load_multicam_session_manifest(
+    manifest_path: Path,
+) -> tuple[str | None, list[CameraAngleInput], list[AudioTrackInput], dict[str, list[dict[str, Any]]]]:
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"会话清单不存在：{manifest_path}")
+    try:
+        raw = read_json(manifest_path)
+    except Exception as exc:  # noqa: BLE001
+        raise _CliExitError(f"会话清单 JSON 解析失败：{exc}", exit_code=4) from exc
+    if not isinstance(raw, Mapping):
+        raise _CliExitError("会话清单必须为 JSON 对象", exit_code=4)
+
+    base_dir = manifest_path.parent
+
+    def _resolve_rel(p: str) -> str:
+        cand = Path(str(p)).expanduser()
+        if not cand.is_absolute():
+            cand = base_dir / cand
+        return str(cand.resolve())
+
+    project_id = str(raw.get("project_id")).strip() if raw.get("project_id") else None
+
+    angles: list[CameraAngleInput] = []
+    raw_angles = raw.get("angles") or raw.get("cameras") or []
+    for idx, item in enumerate(raw_angles):
+        if not isinstance(item, Mapping):
+            continue
+        cam_id = str(item.get("camera_id") or item.get("id") or f"cam_{idx + 1}").strip()
+        role = str(item.get("role") or "aux").strip().lower()
+        raw_clips = item.get("clip_paths") or item.get("clips")
+        if raw_clips is None and item.get("path"):
+            raw_clips = [item["path"]]
+        clip_paths: list[str] = []
+        for cp in raw_clips or ():
+            if isinstance(cp, Mapping) and cp.get("path"):
+                clip_paths.append(_resolve_rel(str(cp["path"])))
+            elif isinstance(cp, str) and cp.strip():
+                clip_paths.append(_resolve_rel(cp.strip()))
+        angles.append(
+            CameraAngleInput(
+                camera_id=cam_id,
+                role=role,
+                clip_paths=clip_paths,
+                speaker_id=str(item["speaker_id"]).strip() if item.get("speaker_id") else None,
+                priority=int(item.get("priority", idx)),
+            )
+        )
+
+    audio_tracks: list[AudioTrackInput] = []
+    raw_tracks = raw.get("audio_tracks") or []
+    for idx, tr in enumerate(raw_tracks):
+        if not isinstance(tr, Mapping) or not tr.get("path"):
+            continue
+        audio_tracks.append(
+            AudioTrackInput(
+                track_id=str(tr.get("track_id") or tr.get("id") or f"track_{idx + 1}").strip(),
+                path=_resolve_rel(str(tr["path"])),
+                role=str(tr.get("role") or "master").strip().lower(),
+                speaker_id=str(tr["speaker_id"]).strip() if tr.get("speaker_id") else None,
+            )
+        )
+    if not audio_tracks and isinstance(raw.get("audio_iso"), Mapping):
+        for k, v in raw["audio_iso"].items():
+            if v:
+                key = str(k).strip()
+                role = key.lower() if key.lower() in {"host", "guest", "iso"} else "iso"
+                audio_tracks.append(
+                    AudioTrackInput(
+                        track_id=f"iso_{key}",
+                        path=_resolve_rel(str(v)),
+                        role=role,
+                        speaker_id=key,
+                    )
+                )
+    if not audio_tracks and raw.get("master_audio"):
+        audio_tracks.append(
+            AudioTrackInput(
+                track_id="master",
+                path=_resolve_rel(str(raw["master_audio"])),
+                role="master",
+                speaker_id=None,
+            )
+        )
+
+    manual_anchors: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(raw.get("manual_anchors"), Mapping):
+        for k, v in raw["manual_anchors"].items():
+            if isinstance(v, list):
+                manual_anchors[str(k)] = [dict(a) for a in v if isinstance(a, Mapping)]
+
+    return project_id, angles, audio_tracks, manual_anchors
+
+
+def _load_and_validate_multicam_json(path: Path, schema_version: str, label: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} 不存在：{path}")
+    try:
+        payload = read_json(path)
+    except Exception as exc:  # noqa: BLE001
+        raise _CliExitError(f"{label} JSON 解析失败（{path}）：{exc}", exit_code=4) from exc
+    if not isinstance(payload, dict):
+        raise _CliExitError(f"{label} 必须为 JSON 对象：{path}", exit_code=4)
+    errs = validate_contract(payload, schema_version)
+    if errs:
+        raise _CliExitError(
+            f"{label} 契约校验失败（{schema_version}）：" + "; ".join(errs),
+            exit_code=4,
+            details={"validation_errors": errs},
+        )
+    return payload
+
+
+def _resolve_multicam_sync_target(target: str, workspace: Workspace) -> Path:
+    raw = Path(target).expanduser()
+    if raw.is_file():
+        return raw.resolve()
+    if raw.is_dir():
+        cand = raw / "multicam_sync.json"
+        if cand.is_file():
+            return cand.resolve()
+        raise FileNotFoundError(f"目录中未找到 multicam_sync.json：{raw}")
+    for cand in (
+        workspace.root / target / "multicam_sync.json",
+        workspace.root / target / "cuts" / "multicam" / "multicam_sync.json",
+    ):
+        if cand.is_file():
+            return cand.resolve()
+    project = workspace.get(target)
+    if project is not None:
+        cand = project.dir / "multicam_sync.json"
+        if cand.is_file():
+            return cand.resolve()
+    raise FileNotFoundError(f"未找到 multicam_sync.json 或对应项目：{target}")
+
+
+def _resolve_multicam_plan_target(target: str, workspace: Workspace) -> Path:
+    raw = Path(target).expanduser()
+    if raw.is_file():
+        return raw.resolve()
+    if raw.is_dir():
+        for cand in (
+            raw / "multicam_plan.json",
+            raw / "cuts" / "multicam" / "multicam_plan.json",
+        ):
+            if cand.is_file():
+                return cand.resolve()
+        raise FileNotFoundError(f"目录中未找到 multicam_plan.json：{raw}")
+    for cand in (
+        workspace.root / target / "cuts" / "multicam" / "multicam_plan.json",
+        workspace.root / target / "multicam_plan.json",
+    ):
+        if cand.is_file():
+            return cand.resolve()
+    project = workspace.get(target)
+    if project is not None:
+        for cand in (
+            project.cut_dir("multicam") / "multicam_plan.json",
+            project.dir / "multicam_plan.json",
+        ):
+            if cand.is_file():
+                return cand.resolve()
+    raise FileNotFoundError(f"未找到 multicam_plan.json：{target}")
+
+
+def _resolve_sync_for_plan(plan: Mapping[str, Any], plan_path: Path, explicit_sync: str | None) -> Path:
+    if explicit_sync:
+        p = Path(explicit_sync).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"指定的 multicam_sync.json 不存在：{p}")
+        return p.resolve()
+    embedded = plan.get("sync_manifest_path")
+    if isinstance(embedded, str) and embedded.strip():
+        cand = Path(embedded).expanduser()
+        if not cand.is_absolute():
+            cand = plan_path.parent / cand
+        if cand.is_file():
+            return cand.resolve()
+    for ancestor in (plan_path.parent, plan_path.parent.parent, plan_path.parent.parent.parent):
+        cand = ancestor / "multicam_sync.json"
+        if cand.is_file():
+            return cand.resolve()
+    raise FileNotFoundError("无法自动解析 multicam_sync.json，请通过 --sync 显式指定路径")
+
+
+def _build_multicam_policy_from_args(args: argparse.Namespace) -> MulticamDirectorPolicy:
+    kwargs: dict[str, Any] = {}
+    if getattr(args, "min_shot", None) is not None:
+        kwargs["min_shot_ms"] = max(200, int(args.min_shot))
+    if getattr(args, "max_shot", None) is not None:
+        kwargs["max_single_shot_ms"] = max(1000, int(args.max_shot))
+    if getattr(args, "breather", None) is not None:
+        kwargs["breather_ms"] = max(500, int(args.breather))
+    if getattr(args, "l_cut", None) is not None:
+        kwargs["l_cut_lead_ms"] = max(0, int(args.l_cut))
+    if getattr(args, "j_cut", None) is not None:
+        kwargs["j_cut_lag_ms"] = max(0, int(args.j_cut))
+    if getattr(args, "opening_wide", None) is not None:
+        kwargs["opening_wide_ms"] = max(0, int(args.opening_wide))
+    if getattr(args, "closing_wide", None) is not None:
+        kwargs["closing_wide_ms"] = max(0, int(args.closing_wide))
+    if getattr(args, "no_hide_jumpcuts", False):
+        kwargs["hide_jumpcuts"] = False
+    if getattr(args, "reaction_bridge", False):
+        kwargs["reaction_bridge"] = True
+    return MulticamDirectorPolicy(**kwargs)
+
+
+def _run_multicam_nle_export(
+    *,
+    sync_manifest: Mapping[str, Any],
+    plan: Mapping[str, Any],
+    handoff: Mapping[str, Any] | None,
+    formats_raw: str,
+    layout: str,
+    package_mode: str,
+    drift_mode: str,
+    include_sync_map: bool,
+    copy_media: bool,
+    out_dir: Path,
+    project_dir: Path,
+    jianying_drafts_dir: str | None,
+) -> dict[str, Any]:
+    """通过隔离插件 `plugins/nle_export/worker.py` 执行多机位 NLE 工程导出。"""
+
+    # 隐私门禁：sanitized 模式下若仍存在 pending 红区，直接触发 exit_code=3 硬拦截
+    assert_publish_privacy_safe(plan, package_mode=package_mode, purpose="export")
+
+    formats = [f.strip() for f in str(formats_raw or "").split(",") if f.strip()]
+    if not formats:
+        formats = ["otio", "xmeml", "fcpxml", "jianying"]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plugin_out_json = out_dir / ".nle_plugin_result.json"
+    req_payload = {
+        "schema_version": "talkcut.plugin_req/v1",
+        "action": "export",
+        "params": {
+            "multicam_sync": dict(sync_manifest),
+            "multicam_plan": dict(plan),
+            "handoff": dict(handoff) if isinstance(handoff, Mapping) else None,
+            "layout": layout,
+            "package_mode": package_mode,
+            "drift_mode": drift_mode,
+            "include_sync_map": bool(include_sync_map),
+            "copy_media": bool(copy_media),
+            "project_dir": str(project_dir),
+            "out_dir": str(out_dir),
+            "formats": formats,
+            "jianying_drafts_dir": str(Path(jianying_drafts_dir).expanduser().resolve()) if jianying_drafts_dir else None,
+        },
+    }
+
+    runner = PluginRunner(repo_root=_REPO_ROOT)
+    try:
+        res = runner.run(
+            "nle_export",
+            ["--action", "export"],
+            input_payload=req_payload,
+            output_path=plugin_out_json,
+            timeout_sec=300,
+            check=False,
+        )
+    except PluginError as exc:
+        code = 2 if exc.exit_category == PluginExitCode.MISSING_DEP else 1
+        raise _CliExitError(f"调用 nle_export 插件失败：{exc.message}", exit_code=code) from exc
+
+    if not res.ok:
+        err_msg = (
+            str(res.error.get("message"))
+            if isinstance(res.error, Mapping) and res.error.get("message")
+            else f"nle_export 插件执行失败 (exit_code={res.exit_code})"
+        )
+        if res.exit_category == PluginExitCode.MISSING_DEP:
+            raise _CliExitError(f"NLE 导出插件依赖缺失：{err_msg}", exit_code=2)
+        if "sanitized" in err_msg and (
+            "pending" in err_msg or "未脱敏" in err_msg or "红区" in err_msg or "SYNC_MAP" in err_msg
+        ):
+            raise PrivacyGateError(err_msg)
+        raise RuntimeError(f"多机位 NLE 工程导出失败：{err_msg}")
+
+    data = (
+        res.output_data.get("data")
+        if isinstance(res.output_data, Mapping) and isinstance(res.output_data.get("data"), Mapping)
+        else (res.output_data or {})
+    )
+    return dict(data)
+
+
+def _summarize_sync_manifest(sync_manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    summary: list[dict[str, Any]] = []
+    for angle in sync_manifest.get("angles") or []:
+        if not isinstance(angle, Mapping):
+            continue
+        clips_info = []
+        for clip in angle.get("clips") or []:
+            if not isinstance(clip, Mapping):
+                continue
+            off_us = int(clip.get("offset_us", 0))
+            clips_info.append(
+                {
+                    "clip_id": clip.get("clip_id"),
+                    "path": clip.get("path"),
+                    "offset_us": off_us,
+                    "offset_ms": round(off_us / 1000.0, 3),
+                    "drift_ppm": clip.get("drift_ppm", 0.0),
+                    "reliable": bool(clip.get("reliable", False)),
+                    "confidence": clip.get("confidence", 0.0),
+                    "anchors_count": len(clip.get("anchors") or []),
+                }
+            )
+        summary.append(
+            {
+                "camera_id": angle.get("camera_id"),
+                "role": angle.get("role"),
+                "clips": clips_info,
+                "coverage_gaps_ms": angle.get("coverage_gaps_ms") or [],
+            }
+        )
+    return summary
+
+
+def _collect_sync_inputs_from_args(
+    args: argparse.Namespace,
+) -> tuple[str, list[CameraAngleInput], list[AudioTrackInput], dict[str, list[dict[str, Any]]]]:
+    project_id_from_manifest: str | None = None
+    angles: list[CameraAngleInput] = []
+    audio_tracks: list[AudioTrackInput] = []
+    manual_anchors: dict[str, list[dict[str, Any]]] = {}
+
+    if args.manifest:
+        m_path = Path(args.manifest).expanduser().resolve()
+        project_id_from_manifest, angles, audio_tracks, manual_anchors = _load_multicam_session_manifest(m_path)
+
+    if args.cam:
+        cli_angles = _parse_multicam_cam_specs(args.cam, seen_ids={a.camera_id for a in angles})
+        angles.extend(cli_angles)
+
+    if args.audio_iso or args.master_audio:
+        audio_tracks = _parse_multicam_audio_specs(list(args.audio_iso or ()), args.master_audio)
+
+    if args.manual_anchor:
+        cli_anchors = _parse_multicam_manual_anchors(args.manual_anchor)
+        for clip_id, items in cli_anchors.items():
+            manual_anchors.setdefault(clip_id, []).extend(items)
+
+    if not angles:
+        raise ValueError("必须通过 --manifest 或至少一个 --cam 提供多机位视频素材")
+
+    project_id = str(args.project or project_id_from_manifest or "multicam").strip() or "multicam"
+    return project_id, angles, audio_tracks, manual_anchors
+
+
+def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dict[str, Any]]:
+    cmd = args.multicam_command
+    result = _new_result(project_id=None, source=None)
+    result["subcommand"] = cmd
+
+    if cmd == "synth":
+        out_dir = Path(args.out_dir).expanduser().resolve()
+        size = _parse_multicam_size(args.size) or [640, 360]
+        truth = generate_synthetic_multicam_fixture(
+            out_dir,
+            duration_s=float(args.duration),
+            fps=int(args.fps),
+            width=size[0],
+            height=size[1],
+            bleed_db=float(args.bleed_db),
+            include_split_gap=bool(args.split_gap),
+            include_color_shift=bool(args.color_shift),
+            include_camera_contamination=not bool(args.no_contamination),
+            seed=int(args.seed),
+        )
+        result["project_id"] = out_dir.name
+        result["source"] = str(out_dir)
+        result["truth"] = truth
+        result["outputs"] = {
+            "out_dir": str(out_dir),
+            "truth": truth["truth_path"],
+        }
+        return [result]
+
+    if cmd == "sync":
+        project_id, angles, audio_tracks, manual_anchors = _collect_sync_inputs_from_args(args)
+        out_path = (
+            Path(args.out).expanduser().resolve()
+            if args.out
+            else (workspace.root / project_id / "multicam_sync.json").resolve()
+        )
+        work_dir = Path(args.work_dir).expanduser().resolve() if args.work_dir else None
+        sync_manifest = sync_multicam_sources(
+            angles,
+            audio_tracks=audio_tracks or None,
+            project_id=project_id,
+            anchor_interval_s=float(args.anchor_interval),
+            search_radius_s=float(args.search_radius),
+            window_s=float(args.window),
+            min_confidence=float(args.min_confidence),
+            manual_anchors=manual_anchors or None,
+            out_path=out_path,
+            work_dir=work_dir,
+        )
+        result["project_id"] = project_id
+        result["source"] = args.manifest or (angles[0].clip_paths[0] if angles else None)
+        result["topology"] = sync_manifest["topology"]
+        result["master_clock"] = sync_manifest["master_clock"]
+        result["angles"] = _summarize_sync_manifest(sync_manifest)
+        result["warnings"] = list(sync_manifest.get("warnings") or [])
+        result["outputs"] = {"multicam_sync": str(out_path)}
+        return [result]
+
+    if cmd == "plan":
+        sync_path = _resolve_multicam_sync_target(args.target, workspace)
+        sync_manifest = _load_and_validate_multicam_json(sync_path, SCHEMA_MULTICAM_SYNC, "multicam_sync.json")
+        project_id = str(sync_manifest["project_id"])
+        cut_name = str(args.cut or "multicam").strip() or "multicam"
+        out_path = (
+            Path(args.out).expanduser().resolve()
+            if args.out
+            else (sync_path.parent / "cuts" / cut_name / "multicam_plan.json").resolve()
+        )
+
+        handoff_data: dict[str, Any] | None = None
+        if args.handoff:
+            hp = Path(args.handoff).expanduser().resolve()
+            if not hp.is_file():
+                raise FileNotFoundError(f"handoff.json 不存在：{hp}")
+            handoff_data = read_json(hp)
+
+        transcript_data: Any = None
+        if args.transcript:
+            tp = Path(args.transcript).expanduser().resolve()
+            if not tp.is_file():
+                raise FileNotFoundError(f"transcript.json 不存在：{tp}")
+            transcript_data = read_json(tp)
+
+        speaker_map = _parse_multicam_speaker_map(args.speaker_map)
+
+        existing_overrides: list[dict[str, Any]] | None = None
+        prev_plan_revision = 0
+        if out_path.is_file():
+            try:
+                prev_plan = _load_and_validate_multicam_json(out_path, SCHEMA_MULTICAM_PLAN, "现有 multicam_plan.json")
+                prev_plan_revision = int(prev_plan.get("plan_revision") or prev_plan.get("revision") or 1)
+                if args.preserve_locks:
+                    existing_overrides = [
+                        {
+                            "camera_id": sh["camera_id"],
+                            "output_start_ms": int(sh["output_start_ms"]),
+                            "output_end_ms": int(sh["output_end_ms"]),
+                            "locked_by_human": True,
+                        }
+                        for sh in (prev_plan.get("shots") or [])
+                        if isinstance(sh, Mapping) and bool(sh.get("locked_by_human", False))
+                    ]
+            except Exception:
+                if args.preserve_locks:
+                    raise
+
+        policy = _build_multicam_policy_from_args(args)
+        target_size = _parse_multicam_size(args.size)
+        plan = build_multicam_plan(
+            sync_manifest,
+            handoff=handoff_data,
+            transcript=transcript_data,
+            policy=policy,
+            cut_name=cut_name,
+            target_size=target_size,
+            speaker_map=speaker_map,
+            existing_overrides=existing_overrides,
+            base_plan_revision=prev_plan_revision,
+            package_mode=args.package_mode,
+            out_path=None,
+        )
+        plan["sync_manifest_path"] = str(sync_path.resolve())
+        plan["available_cameras"] = [
+            str(a["camera_id"]) for a in (sync_manifest.get("angles") or []) if isinstance(a, Mapping)
+        ]
+        errs = validate_contract(plan, SCHEMA_MULTICAM_PLAN)
+        if errs:
+            raise _CliExitError("生成的 multicam_plan.json 契约校验失败：" + "; ".join(errs), exit_code=4)
+        atomic_write_json(out_path, plan)
+
+        result["project_id"] = project_id
+        result["source"] = str(sync_path)
+        result["cut_name"] = cut_name
+        result["edit_sha256"] = plan["edit_sha256"]
+        result["revision"] = plan["revision"]
+        result["plan_revision"] = plan.get("plan_revision", plan["revision"])
+        result["output_duration_ms"] = plan["output_duration_ms"]
+        result["speaker_camera_map"] = plan.get("speaker_camera_map", {})
+        result["summary"] = plan["summary"]
+        result["splices"] = plan.get("splices", [])
+        result["redaction_zones"] = plan.get("redaction_zones", [])
+        result["warnings"] = list(plan.get("warnings") or [])
+        result["outputs"] = {"multicam_plan": str(out_path)}
+        return [result]
+
+    if cmd in {"override", "lock"}:
+        plan_path = _resolve_multicam_plan_target(args.plan_json, workspace)
+        plan = _load_and_validate_multicam_json(plan_path, SCHEMA_MULTICAM_PLAN, "multicam_plan.json")
+        sync_path = _resolve_sync_for_plan(plan, plan_path, args.sync)
+        sync_manifest = _load_and_validate_multicam_json(sync_path, SCHEMA_MULTICAM_SYNC, "multicam_sync.json")
+
+        current_rev_raw = plan.get("plan_revision")
+        if current_rev_raw is None:
+            current_rev_raw = plan.get("revision", 1)
+        current_rev = int(current_rev_raw)
+        if args.expect_plan_revision is not None and current_rev != int(args.expect_plan_revision):
+            raise ValueError(
+                f"plan_revision 冲突：期望 {args.expect_plan_revision}，当前计划为 {current_rev}，拒绝应用过期锁镜覆盖"
+            )
+        if args.expect_edit_sha is not None and str(args.expect_edit_sha) != str(plan.get("edit_sha256") or ""):
+            raise ValueError(
+                f"edit_sha256 冲突：期望 {args.expect_edit_sha!r}，当前计划为 {plan.get('edit_sha256')!r}，拒绝应用过期锁镜覆盖"
+            )
+
+        supports_expect_rev = _accepts_kwarg(apply_shot_override, "expect_plan_revision")
+
+        if args.from_file:
+            ov_path = Path(args.from_file).expanduser().resolve()
+            if not ov_path.is_file():
+                raise FileNotFoundError(f"overrides 补丁文件不存在：{ov_path}")
+            try:
+                patch = read_json(ov_path)
+            except (OSError, ValueError) as exc:
+                raise _CliExitError(f"无法解析 overrides 补丁 JSON ({ov_path})：{exc}", exit_code=4) from exc
+            if not isinstance(patch, Mapping):
+                raise _CliExitError("overrides 补丁根对象必须为 JSON 对象 (dict)", exit_code=4)
+            patch_schema = patch.get("schema_version")
+            if patch_schema is not None and str(patch_schema).strip() != "talkcut.multicam_overrides/v1":
+                raise _CliExitError(
+                    f"不支持的 overrides 补丁 schema_version={patch_schema!r}（期望 'talkcut.multicam_overrides/v1'）",
+                    exit_code=4,
+                )
+            overrides_list = patch.get("overrides")
+            if not isinstance(overrides_list, list):
+                raise _CliExitError("overrides 补丁缺少合法的 overrides 数组", exit_code=4)
+
+            patch_edit_sha = patch.get("base_edit_sha256") or patch.get("edit_sha256")
+            if isinstance(patch_edit_sha, str) and patch_edit_sha.strip():
+                if patch_edit_sha.strip() != str(plan.get("edit_sha256") or ""):
+                    raise ValueError(
+                        f"overrides 补丁的 base_edit_sha256 ({patch_edit_sha.strip()!r}) 与当前计划不匹配，拒绝应用"
+                    )
+            patch_plan_rev = patch.get("base_plan_revision")
+            if patch_plan_rev is None:
+                patch_plan_rev = patch.get("plan_revision")
+            if isinstance(patch_plan_rev, int) and not isinstance(patch_plan_rev, bool):
+                if patch_plan_rev != current_rev:
+                    raise ValueError(
+                        f"overrides 补丁的 base_plan_revision ({patch_plan_rev}) 与当前计划版本 ({current_rev}) 冲突，拒绝应用"
+                    )
+            patch_plan_sha = patch.get("base_plan_sha256")
+            plan_sha_current = plan.get("plan_sha256")
+            if (
+                isinstance(patch_plan_sha, str)
+                and patch_plan_sha.strip()
+                and isinstance(plan_sha_current, str)
+                and plan_sha_current.strip()
+            ):
+                if patch_plan_sha.strip() not in {plan_sha_current.strip(), str(plan.get("edit_sha256") or "")}:
+                    raise ValueError(
+                        f"overrides 补丁的 base_plan_sha256 ({patch_plan_sha.strip()!r}) 与当前计划哈希不匹配，拒绝应用"
+                    )
+
+            initial_shot_ids = {
+                str(sh.get("shot_id"))
+                for sh in (plan.get("shots") or [])
+                if isinstance(sh, Mapping) and sh.get("shot_id")
+            }
+            updated = plan
+            for idx_ov, entry in enumerate(overrides_list):
+                if not isinstance(entry, Mapping):
+                    raise _CliExitError(f"overrides[{idx_ov}] 必须为对象 (dict)", exit_code=4)
+                cam_id = str(entry.get("camera_id") or "").strip()
+                if not cam_id:
+                    raise _CliExitError(f"overrides[{idx_ov}] 缺少非空 camera_id", exit_code=4)
+                ov_shot_id = entry.get("shot_id")
+                if ov_shot_id is not None and str(ov_shot_id).strip():
+                    ov_shot_str: str | None = str(ov_shot_id).strip()
+                    if ov_shot_str not in initial_shot_ids:
+                        raise ValueError(f"overrides[{idx_ov}] 引用了不存在的镜头：{ov_shot_str!r}")
+                else:
+                    ov_shot_str = None
+                ov_start = entry.get("output_start_ms")
+                ov_end = entry.get("output_end_ms")
+                if "locked_by_human" in entry:
+                    ov_lock = bool(entry["locked_by_human"])
+                elif "lock" in entry:
+                    ov_lock = bool(entry["lock"])
+                else:
+                    ov_lock = not bool(args.unlock)
+
+                # 当补丁同时给出精确输出区间 [output_start_ms, output_end_ms) 时按区间定向覆写，
+                # 避免批量应用中前序拆镜影响后续镜头 ID 查找
+                use_shot_id = None if (ov_start is not None and ov_end is not None) else ov_shot_str
+                ov_kwargs: dict[str, Any] = {
+                    "camera_id": cam_id,
+                    "shot_id": use_shot_id,
+                    "output_start_ms": int(ov_start) if ov_start is not None else None,
+                    "output_end_ms": int(ov_end) if ov_end is not None else None,
+                    "lock": ov_lock,
+                    "expect_edit_sha": args.expect_edit_sha if idx_ov == 0 else None,
+                }
+                if supports_expect_rev and idx_ov == 0 and args.expect_plan_revision is not None:
+                    ov_kwargs["expect_plan_revision"] = int(args.expect_plan_revision)
+                updated = apply_shot_override(updated, sync_manifest, **ov_kwargs)
+            applied_count = len(overrides_list)
+        else:
+            if not args.cam:
+                raise ValueError("单条覆写模式必须提供 --cam CAMERA_ID（或使用 --from-file 批量导入）")
+            ov_kwargs = {
+                "camera_id": args.cam,
+                "shot_id": args.shot,
+                "output_start_ms": args.from_ms,
+                "output_end_ms": args.to_ms,
+                "lock": not bool(args.unlock),
+                "expect_edit_sha": args.expect_edit_sha,
+            }
+            if supports_expect_rev and args.expect_plan_revision is not None:
+                ov_kwargs["expect_plan_revision"] = int(args.expect_plan_revision)
+            updated = apply_shot_override(plan, sync_manifest, **ov_kwargs)
+            applied_count = 1
+
+        errs = validate_contract(updated, SCHEMA_MULTICAM_PLAN)
+        if errs:
+            raise _CliExitError("应用人工覆盖后的 multicam_plan.json 契约校验失败：" + "; ".join(errs), exit_code=4)
+
+        out_path = Path(args.out).expanduser().resolve() if args.out else plan_path
+        atomic_write_json(out_path, updated)
+
+        locked_shots = [
+            {
+                "shot_id": sh["shot_id"],
+                "camera_id": sh["camera_id"],
+                "output_start_ms": sh["output_start_ms"],
+                "output_end_ms": sh["output_end_ms"],
+            }
+            for sh in (updated.get("shots") or [])
+            if isinstance(sh, Mapping) and sh.get("locked_by_human")
+        ]
+        result["project_id"] = updated["project_id"]
+        result["source"] = str(plan_path)
+        result["revision"] = updated["revision"]
+        result["plan_revision"] = updated.get("plan_revision", updated["revision"])
+        result["edit_sha256"] = updated["edit_sha256"]
+        result["applied_overrides_count"] = applied_count
+        result["summary"] = updated["summary"]
+        result["locked_shots"] = locked_shots
+        result["outputs"] = {"multicam_plan": str(out_path)}
+        return [result]
+
+    if cmd == "privacy":
+        plan_path = _resolve_multicam_plan_target(args.plan_json, workspace)
+        plan = _load_and_validate_multicam_json(plan_path, SCHEMA_MULTICAM_PLAN, "multicam_plan.json")
+        out_path = Path(args.out).expanduser().resolve() if args.out else plan_path
+
+        if args.zone:
+            if not args.status:
+                raise ValueError("更新敏感红区时必须指定 --status (pending|confirmed|dismissed)")
+            updated = update_redaction_zone(
+                plan,
+                args.zone,
+                status=args.status,
+                action=args.action,
+            )
+            errs = validate_contract(updated, SCHEMA_MULTICAM_PLAN)
+            if errs:
+                raise _CliExitError("更新红区后的 multicam_plan.json 契约校验失败：" + "; ".join(errs), exit_code=4)
+            atomic_write_json(out_path, updated)
+            active_plan = updated
+            result["updated_zone_id"] = args.zone
+        else:
+            active_plan = plan
+
+        zones = list(active_plan.get("redaction_zones") or [])
+        pending_count = sum(1 for z in zones if isinstance(z, Mapping) and z.get("status") == "pending")
+        result["project_id"] = active_plan["project_id"]
+        result["source"] = str(plan_path)
+        result["redaction_zones"] = zones
+        result["pending_count"] = pending_count
+        result["summary"] = active_plan.get("summary", {})
+        result["outputs"] = {"multicam_plan": str(out_path if args.zone else plan_path)}
+        return [result]
+
+    if cmd == "review":
+        plan_path = _resolve_multicam_plan_target(args.plan_json, workspace)
+        plan = _load_and_validate_multicam_json(plan_path, SCHEMA_MULTICAM_PLAN, "multicam_plan.json")
+        out_html = (
+            Path(args.out).expanduser().resolve()
+            if args.out
+            else (plan_path.parent / "multicam_review.html").resolve()
+        )
+        render_multicam_review_html(plan, out_path=out_html, title=args.title)
+        if args.open:
+            webbrowser.open(out_html.resolve().as_uri())
+
+        result["project_id"] = plan["project_id"]
+        result["source"] = str(plan_path)
+        result["shot_count"] = len(plan.get("shots") or [])
+        result["outputs"] = {"review_html": str(out_html)}
+        return [result]
+
+    if cmd == "render":
+        plan_path = _resolve_multicam_plan_target(args.plan_json, workspace)
+        plan = _load_and_validate_multicam_json(plan_path, SCHEMA_MULTICAM_PLAN, "multicam_plan.json")
+        sync_path = _resolve_sync_for_plan(plan, plan_path, args.sync)
+        sync_manifest = _load_and_validate_multicam_json(sync_path, SCHEMA_MULTICAM_SYNC, "multicam_sync.json")
+
+        sync_for_render = dict(sync_manifest)
+        sync_for_render["manifest_path"] = str(sync_path.resolve())
+        plan_for_render = dict(plan)
+        plan_for_render["plan_path"] = str(plan_path.resolve())
+
+        out_video = (
+            Path(args.out).expanduser().resolve()
+            if args.out
+            else (plan_path.parent / "exports" / "multicam_edited.mp4").resolve()
+        )
+        out_srt = Path(args.srt).expanduser().resolve() if args.srt else None
+        handoff_out = Path(args.handoff_out).expanduser().resolve() if args.handoff_out else None
+        transcript_data: Any = None
+        if args.transcript:
+            tp = Path(args.transcript).expanduser().resolve()
+            if not tp.is_file():
+                raise FileNotFoundError(f"transcript.json 不存在：{tp}")
+            transcript_data = read_json(tp)
+
+        color_cfg = ColorMatchConfig(
+            mode=args.color_match,
+            reference_camera_id=args.ref_cam,
+            camera_luts=_parse_multicam_luts(args.lut),
+            roi=_parse_multicam_color_roi(args.color_roi),
+        )
+        render_res = render_multicam_video(
+            sync_for_render,
+            plan_for_render,
+            out_video,
+            output_srt=out_srt,
+            handoff_out=handoff_out,
+            transcript=transcript_data,
+            color_config=color_cfg,
+            encoder=args.encoder,
+            jobs=int(args.jobs),
+            cache_dir=Path(args.cache_dir).expanduser().resolve() if args.cache_dir else None,
+            purpose=args.purpose,
+            package_mode=args.package_mode,
+            work_dir=Path(args.work_dir).expanduser().resolve() if args.work_dir else None,
+        )
+        outputs_map: dict[str, Any] = {"output_video": render_res["output_video"]}
+        if render_res.get("output_srt"):
+            outputs_map["output_srt"] = render_res["output_srt"]
+        if render_res.get("handoff_path"):
+            outputs_map["handoff"] = render_res["handoff_path"]
+
+        result["project_id"] = plan["project_id"]
+        result["source"] = str(plan_path)
+        result.update(render_res)
+        result["warnings"] = list(render_res.get("warnings") or [])
+        result["outputs"] = outputs_map
+        return [result]
+
+    if cmd in {"export-nle", "nle"}:
+        plan_path = _resolve_multicam_plan_target(args.plan_json, workspace)
+        plan = _load_and_validate_multicam_json(plan_path, SCHEMA_MULTICAM_PLAN, "multicam_plan.json")
+        sync_path = _resolve_sync_for_plan(plan, plan_path, args.sync)
+        sync_manifest = _load_and_validate_multicam_json(sync_path, SCHEMA_MULTICAM_SYNC, "multicam_sync.json")
+
+        handoff_data: dict[str, Any] | None = None
+        if args.handoff:
+            hp = Path(args.handoff).expanduser().resolve()
+            if not hp.is_file():
+                raise FileNotFoundError(f"handoff.json 不存在：{hp}")
+            handoff_data = read_json(hp)
+
+        out_dir = (
+            Path(args.out_dir).expanduser().resolve()
+            if args.out_dir
+            else (plan_path.parent / "nle").resolve()
+        )
+        nle_res = _run_multicam_nle_export(
+            sync_manifest=sync_manifest,
+            plan=plan,
+            handoff=handoff_data,
+            formats_raw=args.nle_formats,
+            layout=args.layout,
+            package_mode=args.package_mode,
+            drift_mode=args.drift_mode,
+            include_sync_map=bool(args.include_sync_map),
+            copy_media=bool(args.copy_media),
+            out_dir=out_dir,
+            project_dir=plan_path.parent,
+            jianying_drafts_dir=args.jianying_drafts_dir,
+        )
+        result["project_id"] = plan["project_id"]
+        result["source"] = str(plan_path)
+        result.update(nle_res)
+        result["outputs"] = {
+            "out_dir": str(out_dir),
+            "nle_exports": nle_res.get("exports", []),
+            "sync_map_exports": nle_res.get("sync_map_exports", []),
+            "report_path": nle_res.get("report_path"),
+            "compatibility_report": nle_res.get("compatibility_report_path"),
+        }
+        return [result]
+
+    if cmd == "run":
+        project_id, angles, audio_tracks, manual_anchors = _collect_sync_inputs_from_args(args)
+        cut_name = str(args.cut or "multicam").strip() or "multicam"
+        if args.work_dir:
+            work_dir = Path(args.work_dir).expanduser().resolve()
+        elif args.out:
+            work_dir = Path(args.out).expanduser().resolve().parent / f"{project_id}_work"
+        else:
+            work_dir = (workspace.root / project_id / "cuts" / cut_name).resolve()
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        sync_path = work_dir / "multicam_sync.json"
+        plan_path = work_dir / "multicam_plan.json"
+        out_video = (
+            Path(args.out).expanduser().resolve()
+            if args.out
+            else (work_dir / "exports" / "multicam_edited.mp4").resolve()
+        )
+        out_srt = Path(args.srt).expanduser().resolve() if args.srt else None
+        handoff_out = (
+            Path(args.handoff_out).expanduser().resolve()
+            if args.handoff_out
+            else (out_video.parent / "handoff.json").resolve()
+        )
+
+        # 1) sync
+        sync_manifest = sync_multicam_sources(
+            angles,
+            audio_tracks=audio_tracks or None,
+            project_id=project_id,
+            anchor_interval_s=float(args.anchor_interval),
+            search_radius_s=float(args.search_radius),
+            manual_anchors=manual_anchors or None,
+            out_path=sync_path,
+            work_dir=work_dir / "sync_work",
+        )
+
+        # 2) plan
+        handoff_in: dict[str, Any] | None = None
+        if args.handoff:
+            hp = Path(args.handoff).expanduser().resolve()
+            if not hp.is_file():
+                raise FileNotFoundError(f"handoff.json 不存在：{hp}")
+            handoff_in = read_json(hp)
+        transcript_data = None
+        if args.transcript:
+            tp = Path(args.transcript).expanduser().resolve()
+            if not tp.is_file():
+                raise FileNotFoundError(f"transcript.json 不存在：{tp}")
+            transcript_data = read_json(tp)
+
+        speaker_map = _parse_multicam_speaker_map(args.speaker_map)
+        policy = _build_multicam_policy_from_args(args)
+        target_size = _parse_multicam_size(args.size)
+        plan = build_multicam_plan(
+            sync_manifest,
+            handoff=handoff_in,
+            transcript=transcript_data,
+            policy=policy,
+            cut_name=cut_name,
+            target_size=target_size,
+            speaker_map=speaker_map,
+            package_mode=args.package_mode,
+            out_path=None,
+        )
+        plan["sync_manifest_path"] = str(sync_path.resolve())
+        plan["available_cameras"] = [
+            str(a["camera_id"]) for a in (sync_manifest.get("angles") or []) if isinstance(a, Mapping)
+        ]
+        atomic_write_json(plan_path, plan)
+
+        outputs_map: dict[str, Any] = {
+            "multicam_sync": str(sync_path),
+            "multicam_plan": str(plan_path),
+        }
+
+        # 3) optional review HTML
+        if args.review_html is not None:
+            review_html_path = (
+                (work_dir / "multicam_review.html").resolve()
+                if args.review_html == "__AUTO__"
+                else Path(args.review_html).expanduser().resolve()
+            )
+            render_multicam_review_html(plan, out_path=review_html_path)
+            outputs_map["review_html"] = str(review_html_path)
+
+        # 4) render
+        sync_for_render = dict(sync_manifest)
+        sync_for_render["manifest_path"] = str(sync_path.resolve())
+        plan_for_render = dict(plan)
+        plan_for_render["plan_path"] = str(plan_path.resolve())
+        color_cfg = ColorMatchConfig(
+            mode=args.color_match,
+            reference_camera_id=args.ref_cam,
+            camera_luts=_parse_multicam_luts(args.lut),
+            roi=_parse_multicam_color_roi(args.color_roi),
+        )
+        render_res = render_multicam_video(
+            sync_for_render,
+            plan_for_render,
+            out_video,
+            output_srt=out_srt,
+            handoff_out=handoff_out,
+            transcript=transcript_data,
+            color_config=color_cfg,
+            encoder=args.encoder,
+            jobs=int(args.jobs),
+            cache_dir=Path(args.cache_dir).expanduser().resolve() if args.cache_dir else None,
+            purpose=args.purpose,
+            package_mode=args.package_mode,
+            work_dir=work_dir / "render_work",
+        )
+        outputs_map["output_video"] = render_res["output_video"]
+        if render_res.get("output_srt"):
+            outputs_map["output_srt"] = render_res["output_srt"]
+        if render_res.get("handoff_path"):
+            outputs_map["handoff"] = render_res["handoff_path"]
+
+        all_warnings = list(sync_manifest.get("warnings") or []) + list(render_res.get("warnings") or [])
+
+        # 5) optional NLE export
+        nle_res: dict[str, Any] | None = None
+        if args.export_nle and str(args.export_nle).strip():
+            nle_out_dir = work_dir / "nle"
+            handoff_for_nle = handoff_in
+            if handoff_for_nle is None and handoff_out.is_file():
+                handoff_for_nle = read_json(handoff_out)
+            nle_res = _run_multicam_nle_export(
+                sync_manifest=sync_manifest,
+                plan=plan,
+                handoff=handoff_for_nle,
+                formats_raw=args.export_nle,
+                layout=args.nle_layout,
+                package_mode=args.package_mode,
+                drift_mode=args.drift_mode,
+                include_sync_map=bool(args.include_sync_map),
+                copy_media=bool(args.copy_media),
+                out_dir=nle_out_dir,
+                project_dir=work_dir,
+                jianying_drafts_dir=args.jianying_drafts_dir,
+            )
+            outputs_map["nle_out_dir"] = str(nle_out_dir)
+            outputs_map["nle_exports"] = nle_res.get("exports", [])
+            outputs_map["compatibility_report"] = nle_res.get("compatibility_report_path")
+
+        result["project_id"] = project_id
+        result["source"] = args.manifest or (angles[0].clip_paths[0] if angles else None)
+        result["topology"] = sync_manifest["topology"]
+        result["angles"] = _summarize_sync_manifest(sync_manifest)
+        result["plan_summary"] = plan["summary"]
+        result["render"] = render_res
+        if nle_res is not None:
+            result["nle"] = {
+                "exports": nle_res.get("exports", []),
+                "sync_map_exports": nle_res.get("sync_map_exports", []),
+                "report_path": nle_res.get("report_path"),
+                "compatibility_report_path": nle_res.get("compatibility_report_path"),
+            }
+        result["warnings"] = all_warnings
+        result["outputs"] = outputs_map
+        return [result]
+
+    raise ValueError(f"未知 multicam 子命令：{cmd}")
+
+
 def _build_studio_url(host: str, port: int, project_id: str | None) -> str:
     """构造本地 Studio 访问地址；传入 project_id 时附带 ?project= 查询参数。"""
     from urllib.parse import urlencode
@@ -4579,12 +6175,17 @@ def _handle_studio(args: argparse.Namespace) -> int:
         default_asr_runner as studio_default_asr_runner,
     )
 
+    app_kwargs: dict[str, Any] = {
+        "prompts_dir": Path(args.prompts_dir),
+        "asr_runner": studio_default_asr_runner(),
+        "auto_ai": True,
+        "feedback_url": args.feedback_url,
+    }
+    if getattr(args, "auth_token", None):
+        app_kwargs["auth_token"] = args.auth_token
     app = StudioApplication(
         Workspace(args.workspace),
-        prompts_dir=Path(args.prompts_dir),
-        asr_runner=studio_default_asr_runner(),
-        auto_ai=True,
-        feedback_url=args.feedback_url,
+        **app_kwargs,
     )
     server, actual_port = bind_server(app, host=args.host, port=args.port)
     url = _build_studio_url(args.host, actual_port, args.project_id)
@@ -4671,6 +6272,8 @@ def main(argv: list[str] | None = None) -> int:
             results = _handle_broll(args, workspace)
         elif args.command == "broll-lib":
             results = _handle_broll_lib(args, workspace)
+        elif args.command == "multicam":
+            results = _handle_multicam(args, workspace)
         else:
             raise ValueError(f"未知命令：{args.command}")
     except (BrollGateError, BrollPlanError) as exc:
@@ -4682,11 +6285,47 @@ def main(argv: list[str] | None = None) -> int:
                 "exit_code": exit_code_override,
             }
         ]
-    except Exception as exc:  # noqa: BLE001 - 参数关联错误也输出统一 manifest。
+    except (PrivacyGateError, MulticamPrivacyBlockError) as exc:
+        exit_code_override = int(getattr(exc, "exit_code", 3) or 3)
+        err_item: dict[str, Any] = {
+            **_new_result(project_id=None, source=None),
+            "error": str(exc),
+            "exit_code": exit_code_override,
+        }
+        pending = getattr(exc, "pending_zones", None)
+        if pending is not None:
+            err_item["pending_zones"] = pending
+        results = [err_item]
+    except _CliExitError as exc:
+        exit_code_override = exc.exit_code
         results = [
             {
                 **_new_result(project_id=None, source=None),
                 "error": str(exc),
+                "exit_code": exit_code_override,
+                **exc.details,
+            }
+        ]
+    except PluginError as exc:
+        exit_code_override = 2 if exc.exit_category == PluginExitCode.MISSING_DEP else 1
+        results = [
+            {
+                **_new_result(project_id=None, source=None),
+                "error": exc.message,
+                "exit_code": exit_code_override,
+            }
+        ]
+    except Exception as exc:  # noqa: BLE001 - 参数关联错误也输出统一 manifest。
+        err_msg = str(exc)
+        if isinstance(exc, PolishError) and exc.exit_code is not None:
+            exit_code_override = int(exc.exit_code)
+        elif isinstance(exc, RuntimeError) and "找不到必需工具" in err_msg:
+            exit_code_override = 2
+        results = [
+            {
+                **_new_result(project_id=None, source=None),
+                "error": err_msg,
+                **({"exit_code": exit_code_override} if exit_code_override is not None else {}),
             }
         ]
     finally:

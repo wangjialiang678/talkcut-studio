@@ -26,9 +26,12 @@ from cutpoint_lab.polish.light_director import build_center_camera_plan
 from cutpoint_lab.polish.orchestrator import (
     PolishError,
     PolishOrchestrator,
+    _escape_ffmpeg_filter_path,
+    _sanitize_ffmpeg_hex_color,
     build_single_pass_filtergraph,
     load_polish_input_context,
     parse_and_validate_srt,
+    run_machine_qc,
 )
 
 
@@ -170,8 +173,10 @@ class PolishOrchestratorTests(unittest.TestCase):
             self.assertEqual(fg_skip["broll_slots_applied"], 0)
             self.assertEqual(len(fg_skip["inputs"]), 1)
 
-            # 2. 全功能单遍滤镜图：Z-Order + tpad 在 ass 之前 + amix normalize=0 + sidechaincompress + alimiter
+            # 2. 全功能单遍滤镜图：Z-Order + tpad 在 ass 之前 + 统一外接 sfx_engine 终混母带（零内联 sidechaincompress）
             locked_broll = {**unlocked_broll, "status": "locked", "assets_ready": True}
+            master_audio = root / "master_audio.m4a"
+            master_audio.write_bytes(b"fake-master-audio")
             sfx_plan = {
                 "schema_version": SCHEMA_SFX_PLAN,
                 "project_id": "p1",
@@ -204,6 +209,7 @@ class PolishOrchestratorTests(unittest.TestCase):
                 overlay_windows=[{"window_id": "win_01", "start_ms": 2000, "end_ms": 4000, "path": str(ov_mov)}],
                 sfx_plan=sfx_plan,
                 bgm_path=bgm,
+                master_audio_path=master_audio,
                 has_voice_audio=True,
                 tail_pad_s=0.5,
             )
@@ -224,10 +230,12 @@ class PolishOrchestratorTests(unittest.TestCase):
             idx_ov = fc.index("[v_ov0]")
             self.assertTrue(idx_cam < idx_jc < idx_br < idx_tpad < idx_bg < idx_ass < idx_ov)
 
-            # 音频硬护栏校验
-            self.assertIn("sidechaincompress=", fc)
-            self.assertIn("normalize=0", fc)
-            self.assertIn("alimiter=limit=0.7079", fc)
+            # 统一音频母带接入校验：零内联 sidechaincompress，直接映射 sfx_engine 终混母带输入
+            self.assertNotIn("sidechaincompress", fc)
+            self.assertTrue(fg_full["master_audio_used"])
+            self.assertTrue(fg_full["audio_mixed"])
+            self.assertEqual(fg_full["audio_map"], f"{len(fg_full['inputs']) - 1}:a:0")
+            self.assertEqual(fg_full["inputs"][-1], ["-i", str(master_audio)])
 
             # 3. 导播含 focus 特写镜头时必须自动禁用跳切推近
             focus_cam = {
@@ -440,6 +448,88 @@ class PolishOrchestratorTests(unittest.TestCase):
             self.assertEqual(full_res["filter_summary"]["broll_slots_applied"], 1)
             self.assertTrue(full_res["manifest"]["qc"]["machine_qc"]["decode_ok"])
             self.assertEqual(len(full_res["manifest"]["outputs"]["nle_exports"]), 2)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要本机 ffmpeg/ffprobe")
+    def test_p1_08_run_machine_qc_silence_and_ebur128_failure_hard_status(self) -> None:
+        """P1-08: 纯静音返回 verified_silence + null 读数；ebur128 测量失败严禁假绿 True。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            silent_mp4 = root / "silent.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=1.5",
+                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1.5",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+                    "-c:a", "aac", "-b:a", "128k", str(silent_mp4),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            qc_sil = run_machine_qc(silent_mp4, expected_size=(640, 360))
+            self.assertTrue(qc_sil["decode_ok"])
+            self.assertTrue(qc_sil["is_silence"])
+            self.assertEqual(qc_sil["audio_qc_status"], "verified_silence")
+            self.assertIsNone(qc_sil["measured_lufs"])
+            self.assertIsNone(qc_sil["measured_true_peak_dbtp"])
+            self.assertTrue(qc_sil["true_peak_ok"])
+            self.assertFalse(qc_sil["audio_measurement_failed"])
+            self.assertNotEqual(qc_sil["status"], "fail")
+
+            # 模拟有声视频 ebur128 失败：必须返回 fail 且 true_peak_ok=False / audio_measurement_failed=True
+            voiced_mp4 = root / "voiced.mp4"
+            _make_test_video(voiced_mp4, duration_s=1.5, width=640, height=360)
+            orig_run = subprocess.run
+
+            def _fake_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and any("ebur128" in str(a) for a in cmd):
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ebur128 crash")
+                return orig_run(cmd, *args, **kwargs)
+
+            with mock.patch("cutpoint_lab.polish.orchestrator.subprocess.run", side_effect=_fake_run):
+                qc_fail = run_machine_qc(voiced_mp4, expected_size=(640, 360))
+            self.assertEqual(qc_fail["status"], "fail")
+            self.assertTrue(qc_fail["audio_measurement_failed"])
+            self.assertFalse(qc_fail["true_peak_ok"])
+            self.assertFalse(qc_fail["audio_lufs_ok"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要本机 ffmpeg/ffprobe")
+    def test_p1_12_formal_camera_plan_validation_rejects_mismatched_duration_or_size(self) -> None:
+        """P1-12: 正式 sidecar camera_plan.json 时长或目标画幅失配时必须拒用并重生成。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vid_path = root / "clip_2s.mp4"
+            _make_test_video(vid_path, duration_s=2.0, width=640, height=360)
+            polish_dir = root / "polish"
+            polish_dir.mkdir(parents=True)
+            # 故意写一份短窗 500ms 遗留 camera_plan.json（与 2000ms 原片失配）
+            stale_plan = build_center_camera_plan((640, 360), 500, target_aspect="9:16")
+            atomic_write_json(polish_dir / "camera_plan.json", stale_plan)
+
+            orch = PolishOrchestrator(repo_root=REPO_ROOT)
+            res = orch.render(
+                vid_path,
+                aspect="9:16",
+                framing="center",
+                workdir=root,
+                visual_only=True,
+                allow_unconfirmed_copy=True,
+                dry_run=True,
+            )
+            self.assertTrue(res["ok"])
+            reloaded = read_json(polish_dir / "camera_plan.json")
+            self.assertGreaterEqual(int(reloaded["duration_ms"]), 1800)
+            self.assertTrue(any("camera_plan.json" in w and "不匹配" in w for w in res["warnings"]))
+
+    def test_p2_03_ffmpeg_filter_path_escaping_and_hex_color_sanitization(self) -> None:
+        """P2-03: FFmpeg 单引号路径特殊字符安全转义与非法十六进制色值拦截。"""
+        escaped = _escape_ffmpeg_filter_path(r"/tmp/dir:1/sub'name/a.ass")
+        self.assertIn("\\:", escaped)
+        self.assertIn("'\\''", escaped)
+        self.assertEqual(_sanitize_ffmpeg_hex_color("#a1b2c3"), "#A1B2C3")
+        self.assertEqual(_sanitize_ffmpeg_hex_color("#FFFFFF:x=10"), "#0E0D0C")
+        self.assertEqual(_sanitize_ffmpeg_hex_color("#12345"), "#0E0D0C")
 
 
 if __name__ == "__main__":

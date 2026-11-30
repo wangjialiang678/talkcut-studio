@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hmac
+import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import platform
@@ -14,8 +17,20 @@ import threading
 import time
 import uuid
 import webbrowser
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import fcntl
+except ImportError:  # Windows 等非 POSIX 平台无 fcntl
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -30,7 +45,7 @@ from ..asr_local import (
 )
 from ..brand_profile import list_brands, load_brand_profile
 from ..broll import plan_broll
-from ..contracts import atomic_write_json, file_sha256
+from ..contracts import atomic_write_json, canonical_sha256, file_sha256
 from ..export.audio_master import (
     AudioMasterConfig,
     AudioMasterResult,
@@ -52,6 +67,7 @@ from ..export.video import export_video_plan, ffprobe_duration_ms
 from ..features import AudioFrame, load_rms_frames
 from ..hw_encoder import pick_video_encoder
 from ..io import load_transcript, load_vad, read_json, write_json
+from ..models import Transcript, TranscriptSegment, TranscriptToken
 from ..paper_edit.gap_compact import GapCompactConfig, compact_plan_gaps
 from ..paper_edit.retake_align import (
     align_retakes_with_script,
@@ -84,7 +100,20 @@ from ..planning.pipeline import (
     generate_plans,
     validate_plan_request,
 )
-from ..polish import PolishError, PolishOrchestrator
+from ..plugin_runner import run_plugin
+from ..polish import PolishError, PolishOrchestrator, verify_copy_confirmation
+from ..polish.subtitle_polisher import SUBTITLE_POLISH_SCHEMA
+from ..style_pack import (
+    DEFAULT_STYLE_PACK_ID,
+    SCENE_FORMATS,
+    StylePackError,
+    StylePackNotFoundError,
+    compute_bgm_confirm_sha256,
+    discover_style_packs,
+    list_style_packs as list_ordered_style_packs,
+    resolve_effective_plan,
+)
+from ..style_packs_builtin import BUILTIN_STYLE_PACKS_DIR
 from ..prep.probe import probe_media, resolve_media_tool
 from ..quality import (
     CorrectionSet,
@@ -133,7 +162,7 @@ from .plans import apply_manual_nudges, build_ordered_plan, silence_gaps
 from .prompt_store import PromptStore
 from .span_match import join_tokens, sanitize_cut
 from .vocabulary import VocabularyClient, VocabularyError, VocabularyHttpError
-from .workspace import Project, Workspace
+from .workspace import Project, Workspace, is_within_root
 
 logger = logging.getLogger("studio.server")
 
@@ -422,7 +451,157 @@ RETIRED_AI_MODES = {"topic_slicing", "highlight_remix"}
 
 
 class ConflictError(ValueError):
-    """请求与当前 Cut 状态冲突。"""
+    """请求与当前 Cut 状态冲突（HTTP 409）。"""
+
+    def __init__(self, message: str, *, payload: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.payload = payload
+
+
+class UnauthorizedError(ValueError):
+    """未提供有效 Studio 访问令牌（HTTP 401）。"""
+
+
+class ForbiddenError(ValueError):
+    """路径越界、未授权媒体访问或非法标识符拦截（HTTP 403）。"""
+
+
+class PreconditionRequiredError(ValueError):
+    """缺少乐观并发控制前置条件 base_sha256（HTTP 428）。"""
+
+    def __init__(self, message: str, *, payload: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.payload = payload
+
+
+_ALLOWED_BGM_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"})
+_PREVIEW_AUDIO_EXTENSIONS: frozenset[str] = frozenset({".m4a", ".wav", ".mp3", ".aac", ".ogg"})
+_ALLOWED_SOURCE_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".mp4",
+        ".mov",
+        ".m4v",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".ts",
+        ".mts",
+        ".m2ts",
+        ".flv",
+        ".wav",
+        ".mp3",
+        ".m4a",
+        ".aac",
+        ".flac",
+        ".ogg",
+        ".opus",
+    }
+)
+_PROXY_FORWARD_HEADERS: tuple[str, ...] = (
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Real-IP",
+    "Forwarded",
+)
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if cleaned in {"localhost", "localhost."}:
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _extract_host_hostname(host_header: str | None) -> str:
+    raw = (host_header or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end != -1:
+            return raw[1:end].strip().lower()
+        return raw.strip().lower()
+    if raw.count(":") == 1:
+        return raw.split(":", 1)[0].strip().lower()
+    return raw.lower()
+
+
+# Gate 2 专业微调（5 组人话开关：严格遵守 3 层精简披露，严禁展开 200 字段大表单）
+STYLE_TWEAK_GROUPS: list[dict[str, Any]] = [
+    {
+        "group": "camera",
+        "label": "镜头",
+        "field": "motion",
+        "description": "控制口播画面是否跟随语义微推或锁定构图",
+        "options": [
+            {"value": "static", "label": "固定稳定", "hint": "零缩放，适合访谈与演示"},
+            {"value": "subtle", "label": "克制微推 (1.08×)", "hint": "句间轻推拉，增强节奏"},
+            {"value": "dynamic", "label": "动感跳切 (1.12×)", "hint": "高密口播强化情绪"},
+        ],
+    },
+    {
+        "group": "text",
+        "label": "文字",
+        "field": "density",
+        "description": "控制顶黑压暗、进度条与标题出现时机",
+        "options": [
+            {"value": "minimal", "label": "极简干净", "hint": "无压暗、无进度条、仅字幕"},
+            {"value": "clean", "label": "正文轻标", "hint": "无压暗，正文段显示简洁标题"},
+            {"value": "structured", "label": "结构强化", "hint": "顶黑压暗 + 章节进度条"},
+        ],
+    },
+    {
+        "group": "audio",
+        "label": "声音",
+        "field": "style",
+        "description": "控制背景音乐与轻拟音的克制程度",
+        "options": [
+            {"value": "dry", "label": "纯人声干声", "hint": "零配乐、零花字音效"},
+            {"value": "restraint", "label": "电影克制", "hint": "宏推乐 + 干声窗，仅开场轻转场"},
+            {"value": "punchy", "label": "饱满节奏", "hint": "单曲侧链压低 + 适度轻音效"},
+        ],
+    },
+    {
+        "group": "broll",
+        "label": "空镜",
+        "field": "density",
+        "description": "控制 B-roll 视觉外延的插入密度",
+        "options": [
+            {"value": "none", "label": "不插空镜", "hint": "全程保留人物原画"},
+            {"value": "sparse", "label": "稀疏点缀", "hint": "仅关键转折处插入"},
+            {"value": "balanced", "label": "均衡铺放", "hint": "默认推荐节奏"},
+            {"value": "dense", "label": "高密视觉", "hint": "高频画面切换增强留存"},
+        ],
+    },
+    {
+        "group": "pacing",
+        "label": "节奏",
+        "field": "pause_retention",
+        "description": "控制气口与自然停顿的保留程度",
+        "options": [
+            {"value": "tight", "label": "紧凑利落", "hint": "快节奏知识输出"},
+            {"value": "balanced", "label": "自然平衡", "hint": "兼顾信息量与呼吸感"},
+            {"value": "reflective", "label": "留白呼吸", "hint": "适合深度访谈与叙事"},
+        ],
+    },
+]
+
+_VALID_BGM_MODES = {"single", "segmented", "none"}
+_VALID_GAIN_MODES = {"static", "sidechain", "macro_swell"}
+_POLISH_STYLE_STATE_SCHEMA = "talkcut.polish_style_state/v1"
+_BUILTIN_PACK_ORDER = (
+    "dense-knowledge-v2",
+    "ceibs-cinema-restraint",
+    "supplier-talking-head-v1",
+)
 
 
 class NotFoundError(ValueError):
@@ -447,8 +626,20 @@ class StudioApplication:
         api_vault_path: str | Path = DEFAULT_API_VAULT_PATH,
         vocabulary_transport=None,
         feedback_transport=None,
+        allowed_bgm_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+        allowed_import_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+        auth_token: str | None = None,
     ):
         self.workspace = workspace
+        self._allowed_bgm_roots_extra: list[Path] = [
+            Path(p).expanduser().resolve() for p in (allowed_bgm_roots or [])
+        ]
+        self._allowed_import_roots_extra: list[Path] = [
+            Path(p).expanduser().resolve() for p in (allowed_import_roots or [])
+        ]
+        env_token = os.environ.get("TALKCUT_STUDIO_TOKEN", "").strip()
+        resolved_token = (auth_token.strip() if isinstance(auth_token, str) else "") or env_token
+        self.auth_token: str | None = resolved_token or None
         self.feedback_url = _feedback_url_from_env() if feedback_url is None else feedback_url
         self.env_store = env_store or EnvStore()
         self.api_vault_path = Path(api_vault_path).expanduser()
@@ -500,6 +691,7 @@ class StudioApplication:
         self._export_threads: dict[str, threading.Thread] = {}
         self._semantic_threads: dict[str, threading.Thread] = {}
         self._polish_threads: dict[str, threading.Thread] = {}
+        self._polish_active: set[str] = set()
         self._lock = threading.Lock()
         self._quality_io_lock = threading.RLock()
         # EDL、内容地图与金句候选的读改写共用一把进程内锁，避免 Web
@@ -868,10 +1060,49 @@ class StudioApplication:
         self.prompt_store.reset(mode)
 
     # ---------- 导入 ----------
-    def import_path(self, raw_path: str, name: str | None = None) -> dict[str, Any]:
-        source = Path(raw_path).expanduser().resolve()
+    def _allowed_import_roots(self) -> list[Path]:
+        roots: list[Path] = [self.workspace.root.resolve()]
+        talkcut_home = (Path.home() / ".talkcut").resolve()
+        for sub in ("media", "bgm", "audio", "assets", "broll-library"):
+            roots.append((talkcut_home / sub).resolve())
+        roots.extend(self._allowed_import_roots_extra)
+        env_dirs = os.environ.get("TALKCUT_ALLOWED_IMPORT_DIRS", "")
+        for item in env_dirs.split(os.pathsep):
+            cleaned = item.strip()
+            if cleaned:
+                roots.append(Path(cleaned).expanduser().resolve())
+        return roots
+
+    def _is_authorized_source_media(self, project: Project, resolved: Path) -> bool:
+        proj_root = project.dir.resolve()
+        if resolved.is_relative_to(proj_root):
+            return True
+        return any(resolved.is_relative_to(root) for root in self._allowed_import_roots())
+
+    def import_path(
+        self,
+        raw_path: str,
+        name: str | None = None,
+        *,
+        enforce_allowed_roots: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("缺少本地媒体文件路径")
+        if "\x00" in raw_path:
+            raise ForbiddenError("导入路径包含非法空字节，已拒绝")
+        source = Path(raw_path.strip()).expanduser().resolve()
         if not source.is_file():
             raise ValueError(f"文件不存在：{source}")
+        if source.suffix.lower() not in _ALLOWED_SOURCE_MEDIA_EXTENSIONS:
+            raise ForbiddenError(
+                f"拒绝导入非音视频媒体文件（后缀 {source.suffix or '<无>'!r} 不在安全白名单中）"
+            )
+        if enforce_allowed_roots:
+            allowed_roots = self._allowed_import_roots()
+            if not any(source.is_relative_to(root) for root in allowed_roots):
+                raise ForbiddenError(
+                    "本地路径导入越出授权目录边界，已拒绝；请改用文件上传或配置 TALKCUT_ALLOWED_IMPORT_DIRS"
+                )
         project = self.workspace.create_project(name or source.stem, source_path=source, imported_via="path")
         self.pipeline.start(project)
         return project.read_state()
@@ -959,13 +1190,20 @@ class StudioApplication:
 
     # ---------- 编辑器 ----------
     @staticmethod
-    def _transcript_sha256(project: Project) -> str | None:
-        if not project.transcript_path.is_file():
-            return None
-        try:
-            return file_sha256(project.transcript_path)
-        except OSError:
-            return None
+    def _transcript_sha256(project: Project, *, cut: str = "default") -> str | None:
+        trusted_root = project._trusted_root()
+        if project.transcript_path.is_file() and is_within_root(project.transcript_path, trusted_root):
+            try:
+                return file_sha256(project.transcript_path)
+            except OSError:
+                return None
+        found = project.find_fallback_handoff(cut)
+        if found is not None and is_within_root(found[1], trusted_root):
+            try:
+                return file_sha256(found[1])
+            except OSError:
+                return None
+        return None
 
     def project_detail(self, project: Project, *, cut: str | None = None) -> dict[str, Any]:
         state = project.read_state()
@@ -1049,13 +1287,94 @@ class StudioApplication:
                 row["ai_labels"] = decision.get("labels") or []
         return rows
 
+    def _load_transcript_for_project(self, project: Project, *, cut: str = "default") -> tuple[Transcript, str]:
+        """优先读取 transcript.json；多机位无 state.json/transcript.json 项目回退从 handoff.json 构建只读 Transcript（严守符号链接越界校验）。"""
+        ws_root = self.workspace.root.resolve(strict=False)
+        proj_root = project.dir.resolve(strict=False)
+        if not proj_root.is_relative_to(ws_root) or proj_root == ws_root:
+            raise ForbiddenError("非法项目路径访问")
+        if project.transcript_path.exists():
+            if not is_within_root(project.transcript_path, proj_root) or not is_within_root(project.transcript_path, ws_root):
+                raise ForbiddenError("非法转写路径访问")
+            if project.transcript_path.is_file():
+                return load_transcript(project.transcript_path), str(project.transcript_path)
+        found = project.find_fallback_handoff(cut)
+        if found is not None:
+            _cut_name, hpath = found
+            if not is_within_root(hpath, proj_root) or not is_within_root(hpath, ws_root):
+                raise ForbiddenError("非法 handoff 路径访问")
+            try:
+                handoff = read_json(hpath)
+            except (OSError, ValueError, json.JSONDecodeError):
+                handoff = {}
+            if isinstance(handoff, dict):
+                segs: list[TranscriptSegment] = []
+                for idx, raw_seg in enumerate(handoff.get("segments") or [], start=1):
+                    if not isinstance(raw_seg, dict):
+                        continue
+                    sid = str(raw_seg.get("id") or f"seg_{idx:04d}")
+                    s_ms = max(0, int(raw_seg.get("start_ms", 0) or 0))
+                    e_ms = max(s_ms + 1, int(raw_seg.get("end_ms", s_ms + 1) or (s_ms + 1)))
+                    txt = str(raw_seg.get("text") or "")
+                    raw_toks = raw_seg.get("tokens") if isinstance(raw_seg.get("tokens"), list) else raw_seg.get("words")
+                    toks: list[TranscriptToken] = []
+                    if isinstance(raw_toks, list):
+                        for rt in raw_toks:
+                            if not isinstance(rt, dict):
+                                continue
+                            w_txt = str(rt.get("text") if rt.get("text") is not None else (rt.get("word") or ""))
+                            if not w_txt:
+                                continue
+                            if "start_ms" in rt and "end_ms" in rt:
+                                ws = max(0, int(rt["start_ms"]))
+                                we = max(ws + 1, int(rt["end_ms"]))
+                            elif "start" in rt and "end" in rt:
+                                ws = max(0, int(round(float(rt["start"]) * 1000.0)))
+                                we = max(ws + 1, int(round(float(rt["end"]) * 1000.0)))
+                            else:
+                                continue
+                            conf_val = rt.get("confidence")
+                            conf = float(conf_val) if isinstance(conf_val, (int, float)) and not isinstance(conf_val, bool) else None
+                            toks.append(TranscriptToken(text=w_txt, start_ms=ws, end_ms=we, confidence=conf))
+                    segs.append(
+                        TranscriptSegment(
+                            id=sid,
+                            start_ms=s_ms,
+                            end_ms=e_ms,
+                            text=txt,
+                            tokens=toks,
+                            speaker_id=str(raw_seg["speaker_id"]) if raw_seg.get("speaker_id") is not None else None,
+                        )
+                    )
+                edited = handoff.get("edited") if isinstance(handoff.get("edited"), dict) else {}
+                dur_ms = int(edited.get("duration_ms") or 0) or (max((s.end_ms for s in segs), default=0) or None)
+                return (
+                    Transcript(
+                        segments=segs,
+                        selected_segment_ids=[s.id for s in segs],
+                        source_video=self._source_str(project),
+                        duration_ms=dur_ms,
+                    ),
+                    str(hpath),
+                )
+        pstate = project.read_state()
+        return (
+            Transcript(
+                segments=[],
+                selected_segment_ids=[],
+                source_video=self._source_str(project),
+                duration_ms=pstate.get("duration_ms"),
+            ),
+            str(project.transcript_path),
+        )
+
     def editor_state(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
         if not project.transcript_ready():
             raise ValueError("字幕尚未就绪")
-        transcript = load_transcript(project.transcript_path)
+        transcript, transcript_ref = self._load_transcript_for_project(project, cut=cut)
         state = build_editor_state(
             transcript,
-            transcript_path=str(project.transcript_path),
+            transcript_path=transcript_ref,
             source_video=self._source_str(project),
         )
         segs_by_id = {seg.id: seg for seg in transcript.segments}
@@ -1079,7 +1398,7 @@ class StudioApplication:
             "order": list(edl.get("order") or []),
             "label": edl.get("label"),
             "brief": edl.get("brief"),
-            "transcript_sha256": self._transcript_sha256(project),
+            "transcript_sha256": self._transcript_sha256(project, cut=cut),
             "edl_reset": bool(edl.get("transcript_reset")),
             # 打开已有方案时直接恢复播放范围，不重做音频分析。
             "plan": cached_plan,
@@ -1103,7 +1422,7 @@ class StudioApplication:
             return None
         if not isinstance(plan, dict):
             return None
-        current_sha = self._transcript_sha256(project)
+        current_sha = self._transcript_sha256(project, cut=cut)
         plan_sha = plan.get("transcript_sha256")
         if current_sha and isinstance(plan_sha, str) and plan_sha and plan_sha != current_sha:
             return None
@@ -1122,7 +1441,7 @@ class StudioApplication:
         rows = payload.get("rows") or []
         if not isinstance(rows, list):
             raise ValueError("rows 必须是数组")
-        transcript = self._transcript_with_source(project)
+        transcript = self._transcript_with_source(project, cut=cut)
         with self._planning_io_lock:
             current = project.read_edl(cut)
             edl = dict(current)
@@ -2563,7 +2882,7 @@ class StudioApplication:
         latest_handoff = project.cut_dir(cut) / "handoff.json"
         work_dir = exports_dir / f"segments-{stamp}"
         rows = project.read_edl(cut).get("rows") or []
-        source_transcript = self._transcript_with_source(project)
+        source_transcript = self._transcript_with_source(project, cut=cut)
         transcript = apply_editor_rows(source_transcript, rows) if rows else source_transcript
         self._update_cut_export_state(
             project,
@@ -2724,9 +3043,17 @@ class StudioApplication:
                     "warnings": export_warnings,
                     "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 }
+                shutil.rmtree(work_dir, ignore_errors=True)
+                with self._lock:
+                    if self._export_threads.get(export_key) is threading.current_thread():
+                        self._export_threads.pop(export_key, None)
                 self._update_cut_export_state(project, cut, export_state, pacing={"speed": speed})
             except Exception as exc:  # noqa: BLE001 - 后台导出线程需把异常落回 state。
                 logger.exception("export %s failed", project.id)
+                shutil.rmtree(work_dir, ignore_errors=True)
+                with self._lock:
+                    if self._export_threads.get(export_key) is threading.current_thread():
+                        self._export_threads.pop(export_key, None)
                 self._update_cut_export_state(
                     project,
                     cut,
@@ -2739,6 +3066,9 @@ class StudioApplication:
                 )
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
+                with self._lock:
+                    if self._export_threads.get(export_key) is threading.current_thread():
+                        self._export_threads.pop(export_key, None)
 
         thread = threading.Thread(target=_run, daemon=True, name=f"export-{project.id}-{cut}")
         with self._lock:
@@ -2781,6 +3111,7 @@ class StudioApplication:
     def project_speakers(self, project: Project) -> dict[str, Any]:
         overrides = self._read_speaker_overrides(project)
         stats: dict[str, dict[str, Any]] = {}
+        handoff_speaker_meta: dict[str, dict[str, Any]] = {}
         total_ms = 0
         if project.transcript_path.is_file():
             try:
@@ -2794,6 +3125,28 @@ class StudioApplication:
                     bucket["segment_count"] += 1
             except Exception:  # noqa: BLE001
                 pass
+        else:
+            found = project.find_fallback_handoff()
+            if found is not None:
+                try:
+                    handoff = read_json(found[1])
+                except Exception:  # noqa: BLE001
+                    handoff = {}
+                if isinstance(handoff, dict):
+                    for sp in handoff.get("speakers") or []:
+                        if isinstance(sp, dict):
+                            sid = _normalize_speaker_id(sp.get("speaker_id") or sp.get("id"))
+                            handoff_speaker_meta[sid] = sp
+                            stats.setdefault(sid, {"speaking_ms": 0, "segment_count": 0})
+                    for seg in handoff.get("segments") or []:
+                        if not isinstance(seg, dict):
+                            continue
+                        sid = _normalize_speaker_id(seg.get("speaker_id"))
+                        dur = max(0, int(seg.get("end_ms", 0) or 0) - int(seg.get("start_ms", 0) or 0))
+                        total_ms += dur
+                        bucket = stats.setdefault(sid, {"speaking_ms": 0, "segment_count": 0})
+                        bucket["speaking_ms"] += dur
+                        bucket["segment_count"] += 1
 
         for sid in overrides:
             stats.setdefault(sid, {"speaking_ms": 0, "segment_count": 0})
@@ -2802,11 +3155,12 @@ class StudioApplication:
         speakers: list[dict[str, Any]] = []
         for idx, sid in enumerate(ordered_ids, start=1):
             ov = overrides.get(sid) or {}
+            hmeta = handoff_speaker_meta.get(sid) or {}
             speaking_ms = int(stats[sid]["speaking_ms"])
             seg_count = int(stats[sid]["segment_count"])
             ratio = round(speaking_ms / total_ms, 4) if total_ms > 0 else 0.0
-            label = ov.get("label") or f"说话人 {idx}"
-            role = ov.get("role") or ("host" if idx == 1 else "guest")
+            label = ov.get("label") or hmeta.get("name") or hmeta.get("label") or f"说话人 {idx}"
+            role = ov.get("role") or hmeta.get("role") or ("host" if idx == 1 else "guest")
             speakers.append(
                 {
                     "speaker_id": sid,
@@ -3384,14 +3738,1054 @@ class StudioApplication:
     def _polish_status_path(self, project: Project, *, cut: str = "default") -> Path:
         return project.cut_dir(cut) / "polish" / "studio_polish_status.json"
 
+    def _polish_style_state_path(self, project: Project, *, cut: str = "default") -> Path:
+        return project.cut_dir(cut) / "polish_style_state.json"
+
+    def _polish_bgm_preview_dir(self, project: Project, *, cut: str = "default") -> Path:
+        return project.cut_dir(cut) / "polish" / "bgm_previews"
+
+    def list_style_packs(self, *, user_packs_dir: Path | None = None) -> dict[str, Any]:
+        """发现全部风格包（调用 style_pack.list_style_packs() 保序，旗舰模板置顶）、场景列表与 5 组微调选项。"""
+        ordered_packs = list_ordered_style_packs(user_packs_dir=user_packs_dir)
+        builtin_ids = {
+            p.stem for p in BUILTIN_STYLE_PACKS_DIR.glob("*.json")
+        } if BUILTIN_STYLE_PACKS_DIR.is_dir() else set()
+
+        packs_list: list[dict[str, Any]] = []
+        for pack in ordered_packs:
+            pid = str(pack["pack_id"])
+            packs_list.append(
+                {
+                    "pack_id": pid,
+                    "name": pack["name"],
+                    "display_name": pack.get("display_name") or pack["name"],
+                    "version": pack.get("version", "1.0.0"),
+                    "description": pack.get("description", ""),
+                    "compatible_scenes": list(pack.get("compatible_scenes") or []),
+                    "source": "builtin" if pid in builtin_ids else "user",
+                    "preview_meta": copy.deepcopy(pack.get("preview_meta") or {}),
+                    "defaults": copy.deepcopy(pack.get("defaults") or {}),
+                }
+            )
+
+        scenes_list: list[dict[str, Any]] = []
+        for scene_id, spec in SCENE_FORMATS.items():
+            scenes_list.append(
+                {
+                    "scene_id": scene_id,
+                    "display_name": spec["display_name"],
+                    "default_pack_id": spec["default_pack_id"],
+                    "description": spec.get("description", ""),
+                    "hard_guardrails": copy.deepcopy(spec.get("hard_guardrails") or {}),
+                }
+            )
+
+        return {
+            "ok": True,
+            "default_pack_id": DEFAULT_STYLE_PACK_ID,
+            "style_packs": packs_list,
+            "scene_formats": scenes_list,
+            "tweak_groups": copy.deepcopy(STYLE_TWEAK_GROUPS),
+        }
+
+    def get_subtitle_polish_diff(
+        self,
+        project: Project | None,
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        """只读读取当前 cut 的 `polish/subtitle_polish_diff.json`（存在则返回 diffs + stats，不存在返回空结构）。"""
+        empty_stats = {
+            "total_in": 0,
+            "total_out": 0,
+            "stutter_fixed": 0,
+            "backchannel_hidden": 0,
+            "splits": 0,
+            "merged_broken": 0,
+            "corrections": 0,
+        }
+        if project is None:
+            return {
+                "ok": True,
+                "exists": False,
+                "project_id": None,
+                "cut": cut,
+                "schema": SUBTITLE_POLISH_SCHEMA,
+                "diffs": [],
+                "stats": dict(empty_stats),
+                "polished_srt_exists": False,
+            }
+
+        ws_root = self.workspace.root.resolve(strict=False)
+        proj_root = project.dir.resolve(strict=False)
+        cut_root = project.cut_dir(cut).resolve(strict=False)
+        polish_root = (project.cut_dir(cut) / "polish").resolve(strict=False)
+        diff_path = (polish_root / "subtitle_polish_diff.json").resolve(strict=False)
+        if (
+            not proj_root.is_relative_to(ws_root)
+            or proj_root == ws_root
+            or not cut_root.is_relative_to(proj_root)
+            or not polish_root.is_relative_to(cut_root)
+            or not diff_path.is_relative_to(polish_root)
+        ):
+            raise ForbiddenError("非法路径访问")
+
+        srt_path = (polish_root / "subtitle_polished.srt").resolve(strict=False)
+        srt_exists = (
+            srt_path.is_relative_to(polish_root)
+            and srt_path.is_relative_to(ws_root)
+            and srt_path.is_file()
+        )
+
+        if not diff_path.is_file():
+            return {
+                "ok": True,
+                "exists": False,
+                "project_id": project.id,
+                "cut": cut,
+                "schema": SUBTITLE_POLISH_SCHEMA,
+                "diffs": [],
+                "stats": dict(empty_stats),
+                "polished_srt_exists": srt_exists,
+            }
+
+        try:
+            payload = read_json(diff_path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+
+        raw_stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
+        merged_stats = {k: int(raw_stats.get(k, 0) or 0) for k in empty_stats}
+        raw_diffs = payload.get("diffs") if isinstance(payload.get("diffs"), list) else []
+        diffs = [dict(item) for item in raw_diffs if isinstance(item, dict)]
+
+        return {
+            "ok": True,
+            "exists": True,
+            "project_id": project.id,
+            "cut": cut,
+            "schema": str(payload.get("schema") or SUBTITLE_POLISH_SCHEMA),
+            "diffs": diffs,
+            "stats": merged_stats,
+            "polished_srt_exists": srt_exists,
+        }
+
+    @staticmethod
+    def _validate_safe_brand_id(brand_id: str) -> str:
+        cleaned = brand_id.strip() or "default"
+        if (
+            cleaned in {".", ".."}
+            or "/" in cleaned
+            or "\\" in cleaned
+            or "\x00" in cleaned
+            or ".." in cleaned
+        ):
+            raise ForbiddenError(f"非法 brand_id: {brand_id!r}")
+        return cleaned
+
+    def _allowed_bgm_roots(self, project: Project) -> list[Path]:
+        roots: list[Path] = [project.dir.resolve()]
+        talkcut_home = (Path.home() / ".talkcut").resolve()
+        for sub in ("bgm", "audio", "assets", "brands", "broll-library"):
+            roots.append((talkcut_home / sub).resolve())
+        roots.extend(self._allowed_bgm_roots_extra)
+        env_dirs = os.environ.get("TALKCUT_ALLOWED_BGM_DIRS", "")
+        for item in env_dirs.split(os.pathsep):
+            cleaned = item.strip()
+            if cleaned:
+                roots.append(Path(cleaned).expanduser().resolve())
+        return roots
+
+    def _validate_bgm_audio_path(
+        self,
+        project: Project,
+        raw_path: Any,
+        *,
+        field_name: str = "bgm_path",
+        require_exists: bool = False,
+    ) -> str | None:
+        if raw_path is None:
+            return None
+        if not isinstance(raw_path, str):
+            raise ValueError(f"{field_name} 必须为字符串路径")
+        cleaned = raw_path.strip()
+        if not cleaned:
+            return None
+        if "\x00" in cleaned:
+            raise ForbiddenError(f"{field_name} 包含非法空字节，已拒绝")
+        cand = Path(cleaned).expanduser()
+        if not cand.is_absolute():
+            cand = project.dir / cand
+        try:
+            resolved = cand.resolve(strict=False)
+        except OSError as exc:
+            raise ForbiddenError(f"{field_name} 路径解析失败，已拒绝") from exc
+        if resolved.suffix.lower() not in _ALLOWED_BGM_EXTENSIONS:
+            raise ForbiddenError(
+                f"{field_name} 后缀 {resolved.suffix!r} 不在安全音频白名单 {sorted(_ALLOWED_BGM_EXTENSIONS)} 中，已拒绝"
+            )
+        allowed_roots = self._allowed_bgm_roots(project)
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            raise ForbiddenError(f"{field_name} 路径越出允许目录边界，已拒绝访问")
+        if require_exists and not resolved.is_file():
+            raise ValueError(f"BGM 音频文件不存在：{resolved.name}")
+        return str(resolved)
+
+    def _validate_bgm_config_paths(
+        self,
+        project: Project,
+        bgm_cfg: dict[str, Any],
+        *,
+        require_exists: bool = False,
+    ) -> dict[str, Any]:
+        validated = copy.deepcopy(bgm_cfg)
+        if validated.get("bgm_path") is not None:
+            validated["bgm_path"] = self._validate_bgm_audio_path(
+                project,
+                validated.get("bgm_path"),
+                field_name="bgm_path",
+                require_exists=require_exists,
+            )
+        raw_segs = validated.get("bgm_segments")
+        if isinstance(raw_segs, list):
+            new_segs: list[dict[str, Any]] = []
+            for idx, seg in enumerate(raw_segs):
+                if not isinstance(seg, dict):
+                    raise ValueError(f"bgm_segments[{idx}] 必须为对象 (dict)")
+                seg_copy = copy.deepcopy(seg)
+                tpath = seg_copy.get("track_path")
+                if tpath is not None:
+                    seg_copy["track_path"] = self._validate_bgm_audio_path(
+                        project,
+                        tpath,
+                        field_name=f"bgm_segments[{idx}].track_path",
+                        require_exists=require_exists,
+                    )
+                new_segs.append(seg_copy)
+            validated["bgm_segments"] = new_segs
+        return validated
+
+    @staticmethod
+    def _compute_bgm_confirm_and_assets(
+        bgm_cfg: dict[str, Any],
+        project_dir: Path | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """委托共享单一真理源 `style_pack.compute_bgm_confirm_sha256`，保证与 orchestrator 100% 同源一致。"""
+        return compute_bgm_confirm_sha256(bgm_cfg, project_dir)
+
+    @staticmethod
+    def _compute_bgm_asset_hashes(
+        bgm_cfg: dict[str, Any],
+        project_dir: Path | None = None,
+    ) -> dict[str, str]:
+        _, hashes = compute_bgm_confirm_sha256(bgm_cfg, project_dir)
+        return hashes
+
+    @classmethod
+    def _compute_bgm_confirm_sha256(
+        cls,
+        bgm_cfg: dict[str, Any],
+        asset_hashes: dict[str, str] | None = None,
+        *,
+        project_dir: Path | None = None,
+    ) -> str:
+        if asset_hashes is None:
+            digest, _ = compute_bgm_confirm_sha256(bgm_cfg, project_dir)
+            return digest
+        return canonical_sha256(
+            {
+                "bgm_config": bgm_cfg,
+                "assets": asset_hashes,
+            },
+            strip_volatile=True,
+        )
+
+    @contextmanager
+    def _cut_state_lock(self, state_path: Path):
+        """跨进程 + 进程内互斥锁，保护同 Cut 状态文件的重读-比对-原子写事务（兼容无 fcntl 平台）。"""
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = state_path.parent / f".{state_path.name}.lock"
+        with self._lock:
+            if fcntl is not None:
+                with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                with open(lock_path, "a+b") as lock_fh:
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        yield
+                    finally:
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                yield
+
+    @staticmethod
+    def _default_bgm_config(effective_audio: dict[str, Any] | None = None) -> dict[str, Any]:
+        audio = effective_audio if isinstance(effective_audio, dict) else {}
+        bgm_mode = str(audio.get("bgm_mode") or "single")
+        if bgm_mode not in _VALID_BGM_MODES:
+            bgm_mode = "single"
+        gain_mode = str(audio.get("gain_mode") or "static")
+        if gain_mode not in _VALID_GAIN_MODES:
+            gain_mode = "static"
+        no_bgm = bgm_mode == "none"
+        return {
+            "bgm_mode": bgm_mode,
+            "gain_mode": gain_mode,
+            "bgm_volume_db": -18.0,
+            "bgm_path": None,
+            "bgm_segments": [],
+            "dry_windows": [],
+            "no_bgm": no_bgm,
+        }
+
+    @staticmethod
+    def _normalize_bgm_config(
+        raw: Any,
+        *,
+        base: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        merged = copy.deepcopy(base) if isinstance(base, dict) else StudioApplication._default_bgm_config()
+        if not isinstance(raw, dict):
+            if merged.get("no_bgm") or merged.get("bgm_mode") == "none":
+                merged["no_bgm"] = True
+                merged["bgm_mode"] = "none"
+                merged["bgm_path"] = None
+                merged["bgm_segments"] = []
+            return merged
+
+        if "no_bgm" in raw:
+            merged["no_bgm"] = bool(raw["no_bgm"])
+        if "bgm_mode" in raw and raw["bgm_mode"] is not None:
+            mode = str(raw["bgm_mode"]).strip().lower()
+            if mode not in _VALID_BGM_MODES:
+                raise ValueError(f"非法 bgm_mode: {mode!r}，允许 {sorted(_VALID_BGM_MODES)}")
+            merged["bgm_mode"] = mode
+            if "no_bgm" not in raw:
+                merged["no_bgm"] = mode == "none"
+        if merged["no_bgm"]:
+            merged["bgm_mode"] = "none"
+        elif merged.get("bgm_mode") == "none":
+            merged["bgm_mode"] = "single"
+
+        if "gain_mode" in raw and raw["gain_mode"] is not None:
+            gm = str(raw["gain_mode"]).strip().lower()
+            if gm not in _VALID_GAIN_MODES:
+                raise ValueError(f"非法 gain_mode: {gm!r}，允许 {sorted(_VALID_GAIN_MODES)}")
+            merged["gain_mode"] = gm
+
+        if "bgm_volume_db" in raw and raw["bgm_volume_db"] is not None:
+            try:
+                vol = float(raw["bgm_volume_db"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("bgm_volume_db 必须为数值") from exc
+            if not math.isfinite(vol) or not (-48.0 <= vol <= 0.0):
+                raise ValueError("bgm_volume_db 必须在 [-48.0, 0.0] dB 范围内")
+            merged["bgm_volume_db"] = round(vol, 2)
+
+        if "bgm_path" in raw:
+            val = raw["bgm_path"]
+            merged["bgm_path"] = str(val).strip() if isinstance(val, str) and val.strip() else None
+
+        if "bgm_segments" in raw:
+            segs = raw["bgm_segments"]
+            if not isinstance(segs, list):
+                raise ValueError("bgm_segments 必须为数组")
+            merged["bgm_segments"] = copy.deepcopy(segs)
+
+        if "dry_windows" in raw:
+            wins = raw["dry_windows"]
+            if not isinstance(wins, list):
+                raise ValueError("dry_windows 必须为数组")
+            merged["dry_windows"] = copy.deepcopy(wins)
+
+        # 关乐状态严格归零曲目，防止旧路径或段位回退复活
+        if merged.get("no_bgm") or merged.get("bgm_mode") == "none":
+            merged["no_bgm"] = True
+            merged["bgm_mode"] = "none"
+            merged["bgm_path"] = None
+            merged["bgm_segments"] = []
+
+        return merged
+
+    @staticmethod
+    def _compute_style_state_sha256(persisted: dict[str, Any]) -> str:
+        core = {
+            "scene": persisted.get("scene"),
+            "pack_id": persisted.get("pack_id"),
+            "brand_id": persisted.get("brand_id"),
+            "tweaks": persisted.get("tweaks") or {},
+            "bgm_overrides": persisted.get("bgm_overrides") or {},
+            "bgm_config": persisted.get("bgm_config") or {},
+            "bgm_asset_hashes": persisted.get("bgm_asset_hashes") or {},
+            "bgm_confirm_sha256": persisted.get("bgm_confirm_sha256"),
+        }
+        return canonical_sha256(core, strip_volatile=True)
+
+    @staticmethod
+    def _read_copy_confirmation(project: Project, *, cut: str = "default") -> dict[str, Any]:
+        polish_dir = project.cut_dir(cut) / "polish"
+        compiled_spec_path = polish_dir / "polish_spec.compiled.json"
+        sheet_path = polish_dir / "画面文字编订.md"
+        check = verify_copy_confirmation(
+            compiled_spec_path,
+            sheet_path if sheet_path.is_file() else None,
+        )
+        return {
+            "status": str(check.get("status") or "pending"),
+            "ok": bool(check.get("ok", False)),
+            "copy_confirm_sha256": check.get("copy_sheet_sha256") if check.get("ok") else None,
+            "confirmed_at": check.get("confirmed_at"),
+            "reason": check.get("reason"),
+            "copy_sheet_exists": sheet_path.is_file(),
+        }
+
+    def _build_style_state_response(
+        self,
+        project: Project,
+        persisted: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        scene = str(persisted.get("scene") or "solo-talking-head")
+        if scene not in SCENE_FORMATS:
+            scene = "solo-talking-head"
+        pack_id = str(persisted.get("pack_id") or SCENE_FORMATS[scene]["default_pack_id"])
+        brand_id = str(persisted.get("brand_id") or "default")
+        tweaks = persisted.get("tweaks") if isinstance(persisted.get("tweaks"), dict) else {}
+
+        brand_profile = None
+        if brand_id and brand_id != "default":
+            try:
+                brand_profile = load_brand_profile(brand_id)
+            except Exception:  # noqa: BLE001
+                brand_profile = None
+
+        picture_locked = False
+        multicam_plan_path = project.cut_dir(cut) / "multicam_plan.json"
+        if multicam_plan_path.is_file():
+            try:
+                mc_data = read_json(multicam_plan_path)
+                if isinstance(mc_data, dict):
+                    picture_locked = bool(mc_data.get("picture_locked", False))
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+
+        try:
+            effective_plan = resolve_effective_plan(
+                scene=scene,
+                pack_id=pack_id,
+                brand_profile=brand_profile,
+                tweaks=tweaks,
+                picture_locked=picture_locked,
+            )
+        except StylePackNotFoundError:
+            pack_id = SCENE_FORMATS[scene]["default_pack_id"]
+            effective_plan = resolve_effective_plan(
+                scene=scene,
+                pack_id=pack_id,
+                brand_profile=brand_profile,
+                tweaks=tweaks,
+                picture_locked=picture_locked,
+            )
+
+        # 优先使用显式 bgm_overrides 合入 effective_plan.audio，避免默认快照覆盖微调
+        raw_overrides = persisted.get("bgm_overrides")
+        if isinstance(raw_overrides, dict):
+            bgm_overrides = copy.deepcopy(raw_overrides)
+            bgm_config = self._normalize_bgm_config(
+                bgm_overrides,
+                base=self._default_bgm_config(effective_plan.get("audio")),
+            )
+        else:
+            bgm_overrides = {}
+            bgm_config = self._normalize_bgm_config(
+                persisted.get("bgm_config"),
+                base=self._default_bgm_config(effective_plan.get("audio")),
+            )
+
+        current_bgm_sha, asset_hashes = self._compute_bgm_confirm_and_assets(bgm_config, project.cut_dir(cut))
+        bgm_confirm_sha256 = persisted.get("bgm_confirm_sha256")
+        bgm_confirmed = bool(bgm_confirm_sha256 and bgm_confirm_sha256 == current_bgm_sha)
+
+        copy_info = self._read_copy_confirmation(project, cut=cut)
+        normalized_persisted = {
+            "schema": _POLISH_STYLE_STATE_SCHEMA,
+            "scene": scene,
+            "pack_id": pack_id,
+            "brand_id": brand_id,
+            "tweaks": copy.deepcopy(tweaks),
+            "bgm_overrides": bgm_overrides,
+            "bgm_config": bgm_config,
+            "bgm_asset_hashes": asset_hashes,
+            "bgm_confirm_sha256": bgm_confirm_sha256,
+            "bgm_confirmed": bgm_confirmed,
+            "no_bgm": bool(bgm_config.get("no_bgm", False)),
+            "bgm_confirmed_at": persisted.get("bgm_confirmed_at"),
+            "updated_at": persisted.get("updated_at"),
+        }
+        state_sha256 = self._compute_style_state_sha256(normalized_persisted)
+
+        return {
+            "ok": True,
+            "schema": _POLISH_STYLE_STATE_SCHEMA,
+            "cut": cut,
+            "scene": scene,
+            "pack_id": pack_id,
+            "brand_id": brand_id,
+            "tweaks": normalized_persisted["tweaks"],
+            "bgm_overrides": bgm_overrides,
+            "bgm_config": bgm_config,
+            "bgm_asset_hashes": asset_hashes,
+            "no_bgm": bool(bgm_config.get("no_bgm", False)),
+            "effective_plan": effective_plan,
+            "copy_confirm_sha256": copy_info["copy_confirm_sha256"],
+            "copy_confirmed": copy_info["ok"],
+            "copy_confirmation": copy_info,
+            "bgm_confirm_sha256": bgm_confirm_sha256,
+            "bgm_confirmed": bgm_confirmed,
+            "bgm_confirmed_at": persisted.get("bgm_confirmed_at"),
+            "bgm_config_sha256": current_bgm_sha,
+            "state_sha256": state_sha256,
+            "updated_at": persisted.get("updated_at"),
+        }
+
+    def _load_raw_polish_style_state(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        state_path = self._polish_style_state_path(project, cut=cut)
+        if state_path.is_file():
+            try:
+                raw = read_json(state_path)
+                if isinstance(raw, dict):
+                    return raw
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+        is_mc = project.has_multicam_artifacts()
+        return {
+            "schema": _POLISH_STYLE_STATE_SCHEMA,
+            "scene": "multi-person-interview" if is_mc else "solo-talking-head",
+            "pack_id": "signature-interview-v1" if is_mc else DEFAULT_STYLE_PACK_ID,
+            "brand_id": "default",
+            "tweaks": {},
+            "bgm_overrides": {},
+            "bgm_config": self._default_bgm_config(),
+            "bgm_asset_hashes": {},
+            "bgm_confirm_sha256": None,
+            "bgm_confirmed": False,
+            "no_bgm": False,
+            "bgm_confirmed_at": None,
+            "updated_at": None,
+        }
+
+    def get_polish_style_state(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
+        with self._lock:
+            raw = self._load_raw_polish_style_state(project, cut=cut)
+        return self._build_style_state_response(project, raw, cut=cut)
+
+    def update_polish_style_state(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+
+        state_path = self._polish_style_state_path(project, cut=cut)
+        with self._cut_state_lock(state_path):
+            current_raw = self._load_raw_polish_style_state(project, cut=cut)
+            current_resp = self._build_style_state_response(project, current_raw, cut=cut)
+
+            base_sha = payload.get("base_sha256")
+            if not isinstance(base_sha, str) or not base_sha.strip():
+                raise PreconditionRequiredError(
+                    "缺少 base_sha256 版本号，请先刷新最新状态后再保存",
+                    payload={
+                        "code": "MISSING_BASE_SHA256",
+                        "current_sha256": current_resp["state_sha256"],
+                        "latest_state": current_resp,
+                    },
+                )
+            if base_sha.strip() != current_resp["state_sha256"]:
+                raise ConflictError(
+                    "风格与音乐配置已被其他操作修改，请刷新最新状态后再保存",
+                    payload={
+                        "code": "STYLE_STATE_CONFLICT",
+                        "current_sha256": current_resp["state_sha256"],
+                        "latest_state": current_resp,
+                    },
+                )
+
+            next_scene = current_resp["scene"]
+            if "scene" in payload and payload["scene"] is not None:
+                cand_scene = str(payload["scene"]).strip()
+                if cand_scene not in SCENE_FORMATS:
+                    raise ValueError(f"未知 scene: {cand_scene!r}，允许 {sorted(SCENE_FORMATS)}")
+                next_scene = cand_scene
+
+            next_pack_id = current_resp["pack_id"]
+            if "pack_id" in payload and payload["pack_id"] is not None:
+                next_pack_id = str(payload["pack_id"]).strip()
+                if not next_pack_id:
+                    raise ValueError("pack_id 不能为空")
+
+            next_brand_id = current_resp["brand_id"]
+            if "brand_id" in payload and payload["brand_id"] is not None:
+                next_brand_id = self._validate_safe_brand_id(str(payload["brand_id"]))
+
+            next_tweaks = copy.deepcopy(current_resp["tweaks"])
+            tweaks_changed = False
+            if "tweaks" in payload:
+                if payload["tweaks"] is None:
+                    next_tweaks = {}
+                elif isinstance(payload["tweaks"], dict):
+                    next_tweaks = copy.deepcopy(payload["tweaks"])
+                else:
+                    raise ValueError("tweaks 必须为对象 (dict)")
+                tweaks_changed = next_tweaks != current_resp["tweaks"]
+
+            # 先校验 pack_id 与 tweaks 合法性（含密钥防火墙）
+            try:
+                effective_plan = resolve_effective_plan(
+                    scene=next_scene,
+                    pack_id=next_pack_id,
+                    tweaks=next_tweaks,
+                )
+            except StylePackError as exc:
+                raise ValueError(str(exc)) from exc
+
+            # 仅持久化显式 bgm_overrides，防止默认快照覆盖 tweaks 音频微调
+            next_overrides = copy.deepcopy(current_resp.get("bgm_overrides") or {})
+            if tweaks_changed and "bgm_config" not in payload:
+                # 音频微调变化时，移除与新微调冲突的旧模式覆盖，让 effective_plan.audio 立即生效
+                prev_audio_tweak = (current_resp.get("tweaks") or {}).get("audio")
+                new_audio_tweak = next_tweaks.get("audio")
+                if prev_audio_tweak != new_audio_tweak:
+                    for key in ("gain_mode", "bgm_mode", "no_bgm"):
+                        next_overrides.pop(key, None)
+                    if str((effective_plan.get("audio") or {}).get("bgm_mode") or "") == "none":
+                        next_overrides.pop("bgm_path", None)
+                        next_overrides.pop("bgm_segments", None)
+            elif (
+                next_pack_id != current_resp["pack_id"]
+                and "bgm_config" not in payload
+                and not current_raw.get("bgm_confirm_sha256")
+            ):
+                for key in ("gain_mode", "bgm_mode", "no_bgm"):
+                    next_overrides.pop(key, None)
+
+            if "bgm_config" in payload and payload["bgm_config"] is not None:
+                if not isinstance(payload["bgm_config"], dict):
+                    raise ValueError("bgm_config 必须为对象 (dict)")
+                validated_patch = self._validate_bgm_config_paths(
+                    project,
+                    payload["bgm_config"],
+                    require_exists=False,
+                )
+                for key, val in validated_patch.items():
+                    next_overrides[key] = copy.deepcopy(val)
+                # 显式关闭无音乐时同步移除旧的曲目；重新启用音乐时清除残留的 bgm_mode=none
+                if validated_patch.get("no_bgm") is True or validated_patch.get("bgm_mode") == "none":
+                    next_overrides["no_bgm"] = True
+                    next_overrides["bgm_mode"] = "none"
+                    next_overrides["bgm_path"] = None
+                    next_overrides["bgm_segments"] = []
+                elif (
+                    validated_patch.get("no_bgm") is False
+                    or (validated_patch.get("bgm_mode") in {"single", "segmented"})
+                ):
+                    next_overrides["no_bgm"] = False
+                    if next_overrides.get("bgm_mode") == "none":
+                        has_segs = isinstance(next_overrides.get("bgm_segments"), list) and bool(next_overrides["bgm_segments"])
+                        next_overrides["bgm_mode"] = "segmented" if has_segs else "single"
+
+            next_bgm_config = self._normalize_bgm_config(
+                next_overrides,
+                base=self._default_bgm_config(effective_plan.get("audio")),
+            )
+            next_bgm_config = self._validate_bgm_config_paths(project, next_bgm_config, require_exists=False)
+            current_bgm_sha, asset_hashes = self._compute_bgm_confirm_and_assets(next_bgm_config, project.cut_dir(cut))
+            prev_confirm_sha = current_raw.get("bgm_confirm_sha256")
+
+            # 严禁清空或触碰 Gate 2 文案确认文件（polish_spec.compiled.json / 画面文字编订.md）
+            persisted: dict[str, Any] = {
+                "schema": _POLISH_STYLE_STATE_SCHEMA,
+                "scene": next_scene,
+                "pack_id": next_pack_id,
+                "brand_id": next_brand_id,
+                "tweaks": next_tweaks,
+                "bgm_overrides": next_overrides,
+                "bgm_config": next_bgm_config,
+                "bgm_asset_hashes": asset_hashes,
+                "bgm_confirm_sha256": prev_confirm_sha,
+                "bgm_confirmed": bool(prev_confirm_sha and prev_confirm_sha == current_bgm_sha),
+                "no_bgm": bool(next_bgm_config.get("no_bgm", False)),
+                "bgm_confirmed_at": current_raw.get("bgm_confirmed_at"),
+                "updated_at": _utc_now_iso(),
+            }
+            atomic_write_json(state_path, persisted)
+            return self._build_style_state_response(project, persisted, cut=cut)
+
+    def confirm_polish_bgm(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        """独立锁定 BGM 确认哈希（含素材内容 SHA-256，支持 no_bgm=True），绝不触碰 Gate 2 文案确认哈希。"""
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+
+        state_path = self._polish_style_state_path(project, cut=cut)
+        with self._cut_state_lock(state_path):
+            current_raw = self._load_raw_polish_style_state(project, cut=cut)
+            current_resp = self._build_style_state_response(project, current_raw, cut=cut)
+
+            base_sha = payload.get("base_sha256")
+            if not isinstance(base_sha, str) or not base_sha.strip():
+                raise PreconditionRequiredError(
+                    "缺少 base_sha256 版本号，请先刷新最新状态后再锁定音乐",
+                    payload={
+                        "code": "MISSING_BASE_SHA256",
+                        "current_sha256": current_resp["state_sha256"],
+                        "latest_state": current_resp,
+                    },
+                )
+            if base_sha.strip() != current_resp["state_sha256"]:
+                raise ConflictError(
+                    "风格与音乐配置已被其他操作修改，请刷新最新状态后再锁定音乐",
+                    payload={
+                        "code": "STYLE_STATE_CONFLICT",
+                        "current_sha256": current_resp["state_sha256"],
+                        "latest_state": current_resp,
+                    },
+                )
+
+            bgm_patch: dict[str, Any] = {}
+            if isinstance(payload.get("bgm_config"), dict):
+                bgm_patch.update(payload["bgm_config"])
+            for direct_key in (
+                "no_bgm",
+                "bgm_mode",
+                "gain_mode",
+                "bgm_volume_db",
+                "bgm_path",
+                "bgm_segments",
+                "dry_windows",
+            ):
+                if direct_key in payload:
+                    bgm_patch[direct_key] = payload[direct_key]
+
+            next_overrides = copy.deepcopy(current_resp.get("bgm_overrides") or {})
+            if bgm_patch:
+                validated_patch = self._validate_bgm_config_paths(project, bgm_patch, require_exists=False)
+                for key, val in validated_patch.items():
+                    next_overrides[key] = copy.deepcopy(val)
+                if validated_patch.get("no_bgm") is True or validated_patch.get("bgm_mode") == "none":
+                    next_overrides["no_bgm"] = True
+                    next_overrides["bgm_mode"] = "none"
+                    next_overrides["bgm_path"] = None
+                    next_overrides["bgm_segments"] = []
+                elif (
+                    validated_patch.get("no_bgm") is False
+                    or (validated_patch.get("bgm_mode") in {"single", "segmented"})
+                ):
+                    next_overrides["no_bgm"] = False
+                    if next_overrides.get("bgm_mode") == "none":
+                        has_segs = isinstance(next_overrides.get("bgm_segments"), list) and bool(next_overrides["bgm_segments"])
+                        next_overrides["bgm_mode"] = "segmented" if has_segs else "single"
+
+            next_bgm_config = self._normalize_bgm_config(
+                next_overrides,
+                base=self._default_bgm_config((current_resp.get("effective_plan") or {}).get("audio")),
+            )
+            next_bgm_config = self._validate_bgm_config_paths(
+                project,
+                next_bgm_config,
+                require_exists=not next_bgm_config.get("no_bgm", False),
+            )
+            bgm_sha, asset_hashes = self._compute_bgm_confirm_and_assets(next_bgm_config, project.cut_dir(cut))
+            now_iso = _utc_now_iso()
+
+            persisted: dict[str, Any] = {
+                "schema": _POLISH_STYLE_STATE_SCHEMA,
+                "scene": current_resp["scene"],
+                "pack_id": current_resp["pack_id"],
+                "brand_id": current_resp["brand_id"],
+                "tweaks": copy.deepcopy(current_resp["tweaks"]),
+                "bgm_overrides": next_overrides,
+                "bgm_config": next_bgm_config,
+                "bgm_asset_hashes": asset_hashes,
+                "bgm_confirm_sha256": bgm_sha,
+                "bgm_confirmed": True,
+                "no_bgm": bool(next_bgm_config.get("no_bgm", False)),
+                "bgm_confirmed_at": now_iso,
+                "updated_at": now_iso,
+            }
+            atomic_write_json(state_path, persisted)
+            return self._build_style_state_response(project, persisted, cut=cut)
+
+    def _resolve_speech_audio_for_preview(self, project: Project, *, cut: str = "default") -> Path:
+        cut_dir = project.cut_dir(cut)
+        handoff_path = cut_dir / "handoff.json"
+        if handoff_path.is_file():
+            try:
+                handoff = read_json(handoff_path)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                raise ValueError(f"handoff.json 无法读取，拒绝回退至原始底片试听: {exc}") from exc
+            if not isinstance(handoff, dict):
+                raise ValueError("handoff.json 格式非法，拒绝回退至原始底片试听")
+
+            edited = handoff.get("edited") if isinstance(handoff.get("edited"), dict) else {}
+            expected_sha = str(
+                edited.get("sha256")
+                or (handoff.get("fingerprints") or {}).get("edited_video_sha256")
+                or ""
+            ).strip()
+            project_root = project.dir.resolve()
+
+            # 1. 严格优先规范 handoff.edited.video_rel_path / audio_rel_path（与 orchestrator 一致）
+            for rel_key in ("video_rel_path", "audio_rel_path"):
+                raw_rel = edited.get(rel_key)
+                if isinstance(raw_rel, str) and raw_rel.strip():
+                    cand_path = Path(raw_rel.strip()).expanduser()
+                    if not cand_path.is_absolute():
+                        cand_path = (cut_dir / cand_path).resolve(strict=False)
+                    else:
+                        cand_path = cand_path.resolve(strict=False)
+                    if not cand_path.is_relative_to(project_root):
+                        raise ForbiddenError("handoff.json 引用的精剪媒体路径越出项目目录，已拒绝")
+                    if cand_path.is_file():
+                        if rel_key == "video_rel_path" and expected_sha:
+                            actual_sha = file_sha256(cand_path)
+                            if actual_sha != expected_sha:
+                                raise ValueError(
+                                    f"handoff 精剪媒体 SHA-256 校验失败（期望 {expected_sha[:12]}，实际 {actual_sha[:12]}），拒绝回退原片"
+                                )
+                        return cand_path
+
+            # 2. 兼容旧版 artifacts 字段（同样限制在项目目录内）
+            artifacts = handoff.get("artifacts") if isinstance(handoff.get("artifacts"), dict) else {}
+            for key in ("edited_audio", "edited_video", "audio_path", "video_path"):
+                cand_val = artifacts.get(key) or handoff.get(key)
+                if isinstance(cand_val, str) and cand_val.strip():
+                    cand_path = Path(cand_val.strip()).expanduser()
+                    if not cand_path.is_absolute():
+                        cand_path = (cut_dir / cand_path).resolve(strict=False)
+                    else:
+                        cand_path = cand_path.resolve(strict=False)
+                    if cand_path.is_relative_to(project_root) and cand_path.is_file():
+                        return cand_path
+
+            # 存在 handoff.json 时严禁回退至未脱敏原片或 analysis_16k.wav
+            raise ValueError("handoff.json 引用的精剪/脱敏媒体缺失，拒绝回退至未脱敏原始底片试听")
+
+        exports_dir = project.cut_exports_dir(cut)
+        if exports_dir.is_dir():
+            for ext in ("*.wav", "*.m4a", "*.mp4", "*.mov"):
+                matches = sorted(exports_dir.glob(ext), key=lambda p: p.stat().st_mtime, reverse=True)
+                if matches:
+                    return matches[0]
+
+        analysis_wav = project.dir / "analysis_16k.wav"
+        if analysis_wav.is_file():
+            return analysis_wav
+
+        if project.source_path and project.source_path.is_file():
+            return project.source_path
+
+        raise ValueError("未找到可用于试听的人声或源媒体文件，请先导入媒体或完成导出")
+
+    def preview_polish_bgm_5s(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> dict[str, Any]:
+        """经由 plugin_runner 调用 sfx_engine --action preview-5s 生成 5 秒带人声混听音频。"""
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+
+        current_state = self.get_polish_style_state(project, cut=cut)
+        bgm_cfg = current_state["bgm_config"]
+        effective_audio = (current_state.get("effective_plan") or {}).get("audio") or {}
+
+        try:
+            start_ms = max(0, int(payload.get("start_ms", 0)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("start_ms 必须为非负整数") from exc
+
+        try:
+            duration_ms = int(payload.get("duration_ms", 5000))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("duration_ms 必须为整数") from exc
+        duration_ms = max(1000, min(15000, duration_ms))
+
+        gain_mode = str(payload.get("gain_mode") or bgm_cfg.get("gain_mode") or "static").strip().lower()
+        if gain_mode not in _VALID_GAIN_MODES:
+            raise ValueError(f"非法 gain_mode: {gain_mode!r}，允许 {sorted(_VALID_GAIN_MODES)}")
+
+        try:
+            bgm_volume_db = float(payload.get("bgm_volume_db", bgm_cfg.get("bgm_volume_db", -18.0)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("bgm_volume_db 必须为数值") from exc
+        if not math.isfinite(bgm_volume_db) or not (-48.0 <= bgm_volume_db <= 0.0):
+            raise ValueError("bgm_volume_db 必须在 [-48.0, 0.0] dB 范围内")
+
+        no_bgm = bool(payload.get("no_bgm", bgm_cfg.get("no_bgm", False)))
+        bgm_mode = str(payload.get("bgm_mode") or bgm_cfg.get("bgm_mode") or ("none" if no_bgm else "single")).strip().lower()
+        if bgm_mode not in _VALID_BGM_MODES:
+            raise ValueError(f"非法 bgm_mode: {bgm_mode!r}，允许 {sorted(_VALID_BGM_MODES)}")
+        if bgm_mode == "none":
+            no_bgm = True
+
+        # 先做 P0-01 路径白名单强校验（在启动任何插件或 ffprobe/FFmpeg 之前拦截 403）
+        raw_segments = payload.get("bgm_segments") if "bgm_segments" in payload else bgm_cfg.get("bgm_segments")
+        validated_segments: list[dict[str, Any]] = []
+        bgm_path_str: str | None = None
+
+        if not no_bgm:
+            if isinstance(raw_segments, list) and raw_segments:
+                for idx, seg in enumerate(raw_segments):
+                    if not isinstance(seg, dict):
+                        raise ValueError(f"bgm_segments[{idx}] 必须为对象 (dict)")
+                    seg_copy = copy.deepcopy(seg)
+                    seg_path = self._validate_bgm_audio_path(
+                        project,
+                        seg_copy.get("track_path"),
+                        field_name=f"bgm_segments[{idx}].track_path",
+                        require_exists=True,
+                    )
+                    if seg_path is None:
+                        raise ValueError(f"bgm_segments[{idx}].track_path 不能为空")
+                    seg_copy["track_path"] = seg_path
+                    validated_segments.append(seg_copy)
+
+                # 按 [start_ms, start_ms + duration_ms) 选取命中的当前段作为向下兼容 bgm_path
+                win_end = start_ms + duration_ms
+                active_seg: dict[str, Any] | None = None
+                for seg in validated_segments:
+                    s0 = max(0, int(seg.get("start_ms", 0)))
+                    s1 = int(seg["end_ms"]) if seg.get("end_ms") is not None else None
+                    if s0 <= start_ms and (s1 is None or start_ms < s1):
+                        active_seg = seg
+                        break
+                if active_seg is None:
+                    for seg in validated_segments:
+                        s0 = max(0, int(seg.get("start_ms", 0)))
+                        s1 = int(seg["end_ms"]) if seg.get("end_ms") is not None else None
+                        if s0 < win_end and (s1 is None or s1 > start_ms):
+                            active_seg = seg
+                            break
+                if active_seg is not None:
+                    bgm_path_str = active_seg["track_path"]
+                    if "bgm_volume_db" not in payload:
+                        for vk in ("volume_db", "base_volume_db", "gain_db"):
+                            if isinstance(active_seg.get(vk), (int, float)) and not isinstance(active_seg.get(vk), bool):
+                                bgm_volume_db = float(active_seg[vk])
+                                break
+            else:
+                raw_bgm = payload.get("bgm_path") if "bgm_path" in payload else bgm_cfg.get("bgm_path")
+                bgm_path_str = self._validate_bgm_audio_path(
+                    project,
+                    raw_bgm,
+                    field_name="bgm_path",
+                    require_exists=True,
+                )
+
+        speech_audio = self._resolve_speech_audio_for_preview(project, cut=cut)
+
+        dry_windows = payload.get("dry_windows")
+        if dry_windows is None:
+            dry_windows = bgm_cfg.get("dry_windows") or []
+
+        preview_dir = self._polish_bgm_preview_dir(project, cut=cut)
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        receipts_dir = project.cut_dir(cut) / "polish" / "_bgm_preview_receipts"
+        receipts_dir.mkdir(parents=True, exist_ok=True)
+        token = uuid.uuid4().hex[:10]
+        filename = f"preview_5s_{token}.m4a"
+        out_audio_path = preview_dir / filename
+        receipt_path = receipts_dir / f"preview_5s_{token}.receipt.json"
+        work_dir = receipts_dir / f"_work_{token}"
+
+        plugin_payload: dict[str, Any] = {
+            "speech_audio": str(speech_audio),
+            "bgm_path": bgm_path_str,
+            "bgm_segments": validated_segments if validated_segments else None,
+            "no_bgm": no_bgm,
+            "bgm_mode": "none" if no_bgm else bgm_mode,
+            "start_ms": start_ms,
+            "duration_ms": duration_ms,
+            "gain_mode": gain_mode,
+            "bgm_volume_db": bgm_volume_db,
+            "dry_windows": dry_windows,
+            "target_lufs": float(effective_audio.get("target_lufs", -16.0)),
+            "true_peak_dbtp": float(effective_audio.get("true_peak_dbtp", -1.0)),
+            "outro_fade_sec": float(effective_audio.get("outro_fade_sec", 1.2)),
+            "output_path": str(out_audio_path),
+            "work_dir": str(work_dir),
+        }
+
+        plugin_res = run_plugin(
+            "sfx_engine",
+            ["--action", "preview-5s"],
+            input_payload=plugin_payload,
+            output_path=receipt_path,
+            repo_root=_REPO_ROOT,
+        )
+        shutil.rmtree(work_dir, ignore_errors=True)
+        if not plugin_res.ok or not out_audio_path.is_file():
+            err_msg = (
+                plugin_res.error.get("message")
+                if isinstance(plugin_res.error, dict) and plugin_res.error.get("message")
+                else "5 秒人声混听生成失败"
+            )
+            raise RuntimeError(f"sfx_engine preview-5s 失败: {err_msg}")
+
+        out_data = plugin_res.output_data or {}
+        audio_url = f"/api/projects/{project.id}/polish/bgm-preview/{filename}?cut={cut}"
+        return {
+            "ok": True,
+            "filename": filename,
+            "audio_url": audio_url,
+            "start_ms": start_ms,
+            "duration_ms": duration_ms,
+            "gain_mode": gain_mode,
+            "bgm_volume_db": bgm_volume_db,
+            "no_bgm": no_bgm,
+            "bgm_filename": Path(bgm_path_str).name if bgm_path_str else None,
+            "measured_lufs": out_data.get("measured_lufs"),
+            "measured_tp_dbtp": out_data.get("measured_tp_dbtp"),
+        }
+
     def get_polish_status(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
         handoff_path = project.cut_dir(cut) / "handoff.json"
         status_path = self._polish_status_path(project, cut=cut)
+        style_state = self.get_polish_style_state(project, cut=cut)
+        style_extras: dict[str, Any] = {
+            "selected_style_pack": style_state["pack_id"],
+            "selected_scene": style_state["scene"],
+            "bgm_confirmed": style_state["bgm_confirmed"],
+            "bgm_confirm_sha256": style_state["bgm_confirm_sha256"],
+            "copy_confirmed": style_state["copy_confirmed"],
+            "copy_confirm_sha256": style_state["copy_confirm_sha256"],
+        }
         if status_path.is_file():
             try:
                 data = read_json(status_path)
                 if isinstance(data, dict):
-                    return {"ok": True, "handoff_ready": handoff_path.is_file(), **data}
+                    return {"ok": True, "handoff_ready": handoff_path.is_file(), **data, **style_extras}
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
 
@@ -3410,6 +4804,7 @@ class StudioApplication:
                 "review_board_path": str(board_path) if board_path.is_file() else None,
                 "review_board_url": f"/media/{project.id}/polish/{cut}/review/index.html" if board_path.is_file() else None,
                 "interview_camera_prompt": None,
+                **style_extras,
             }
         if sheet_path.is_file():
             return {
@@ -3421,6 +4816,7 @@ class StudioApplication:
                 "review_board_path": None,
                 "review_board_url": None,
                 "interview_camera_prompt": None,
+                **style_extras,
             }
         return {
             "ok": True,
@@ -3431,6 +4827,7 @@ class StudioApplication:
             "review_board_path": None,
             "review_board_url": None,
             "interview_camera_prompt": None,
+            **style_extras,
         }
 
     def start_polish_handoff(
@@ -3445,7 +4842,7 @@ class StudioApplication:
             raise ValueError(f"Cut {cut} 尚未产出 handoff.json，请先执行导出")
 
         aspect = str(payload.get("aspect") or "9:16")
-        brand_id = str(payload["brand_id"]).strip() if payload.get("brand_id") else None
+        brand_id = self._validate_safe_brand_id(str(payload["brand_id"])) if payload.get("brand_id") else None
         framing = str(payload.get("framing") or "auto")
         if framing not in {"auto", "center", "light-director", "heavy-director"}:
             raise ValueError(f"未知 framing 模式：{framing!r}")
@@ -3457,14 +4854,16 @@ class StudioApplication:
         if stop_at not in {"copy_gate", "render_board"}:
             raise ValueError("stop_at 只能是 copy_gate 或 render_board")
         allow_unconfirmed = bool(payload.get("allow_unconfirmed_copy", False))
+        allow_unconfirmed_bgm = bool(payload.get("allow_unconfirmed_bgm", False))
         force_init = bool(payload.get("force_init", False))
         sync_mode = bool(payload.get("sync", stop_at == "copy_gate"))
 
         polish_key = f"{project.id}:{cut}"
         with self._lock:
             existing = self._polish_threads.get(polish_key)
-            if existing and existing.is_alive():
+            if polish_key in self._polish_active or (existing and existing.is_alive()):
                 raise ConflictError("该 Cut 的 video-polish 任务已在运行")
+            self._polish_active.add(polish_key)
 
         status_path = self._polish_status_path(project, cut=cut)
 
@@ -3505,11 +4904,15 @@ class StudioApplication:
                             "interview_camera_prompt": None,
                         }
                     )
+                    style_state_init = self.get_polish_style_state(project, cut=cut)
                     init_res = orch.init_project(
                         handoff_path,
                         aspect=aspect,
                         framing=framing,
                         brand=brand_id,
+                        style=style_state_init.get("pack_id"),
+                        scene=style_state_init.get("scene"),
+                        tweaks=style_state_init.get("tweaks") or None,
                     )
                     rec = init_res.get("framing_recommendation") or {}
                     interview_prompt = rec if rec.get("needs_user_prompt") else None
@@ -3552,6 +4955,26 @@ class StudioApplication:
                         }
                     )
 
+                # Gate 2 音乐确认硬门禁（若存在 Studio 风格状态且未锁定或素材已变化，拒绝正式渲染）
+                style_state_now = self.get_polish_style_state(project, cut=cut)
+                if not allow_unconfirmed_bgm and not style_state_now.get("bgm_confirmed"):
+                    return _write_status(
+                        {
+                            "status": "waiting_bgm_gate",
+                            "stage": "bgm_gate",
+                            "resumed": not need_init,
+                            "copy_sheet_path": copy_sheet_path,
+                            "camera_plan_path": camera_plan_path,
+                            "broll_plan_path": broll_plan_path,
+                            "review_board_path": None,
+                            "review_board_url": None,
+                            "interview_camera_prompt": interview_prompt,
+                            "bgm_confirmed": False,
+                            "copy_confirmed": bool(style_state_now.get("copy_confirmed", False)),
+                            "message": "Gate 2 音乐配置尚未锁定或素材内容已变化，请先确认音乐后再正式渲染",
+                        }
+                    )
+
                 _write_status(
                     {
                         "status": "running",
@@ -3573,9 +4996,26 @@ class StudioApplication:
                         brand=brand_id,
                         export_nle_formats=[str(f) for f in export_nle],
                         allow_unconfirmed_copy=allow_unconfirmed,
+                        allow_unconfirmed_bgm=allow_unconfirmed_bgm,
                     )
                 except PolishError as exc:
-                    if "Gate 2" in str(exc):
+                    err_text = str(exc)
+                    if "Gate 2 音乐" in err_text:
+                        return _write_status(
+                            {
+                                "status": "waiting_bgm_gate",
+                                "stage": "bgm_gate",
+                                "resumed": not need_init,
+                                "copy_sheet_path": copy_sheet_path,
+                                "camera_plan_path": camera_plan_path,
+                                "broll_plan_path": broll_plan_path,
+                                "review_board_path": None,
+                                "review_board_url": None,
+                                "interview_camera_prompt": interview_prompt,
+                                "message": err_text,
+                            }
+                        )
+                    if "Gate 2" in err_text:
                         return _write_status(
                             {
                                 "status": "waiting_copy_gate",
@@ -3587,7 +5027,7 @@ class StudioApplication:
                                 "review_board_path": None,
                                 "review_board_url": None,
                                 "interview_camera_prompt": interview_prompt,
-                                "message": str(exc),
+                                "message": err_text,
                             }
                         )
                     raise
@@ -3622,26 +5062,36 @@ class StudioApplication:
                         "interview_camera_prompt": None,
                     }
                 )
+            finally:
+                with self._lock:
+                    self._polish_active.discard(polish_key)
+                    self._polish_threads.pop(polish_key, None)
 
         if sync_mode:
             done_state = _execute()
             return {"ok": done_state.get("status") != "error", **done_state}
 
-        running_state = _write_status(
-            {
-                "status": "running",
-                "stage": "init",
-                "copy_sheet_path": None,
-                "review_board_path": None,
-                "review_board_url": None,
-                "interview_camera_prompt": None,
-            }
-        )
-        thread = threading.Thread(target=_execute, daemon=True, name=f"polish-{project.id}-{cut}")
-        with self._lock:
-            self._polish_threads[polish_key] = thread
-        thread.start()
-        return {"ok": True, **running_state}
+        try:
+            running_state = _write_status(
+                {
+                    "status": "running",
+                    "stage": "init",
+                    "copy_sheet_path": None,
+                    "review_board_path": None,
+                    "review_board_url": None,
+                    "interview_camera_prompt": None,
+                }
+            )
+            thread = threading.Thread(target=_execute, daemon=True, name=f"polish-{project.id}-{cut}")
+            with self._lock:
+                self._polish_threads[polish_key] = thread
+            thread.start()
+            return {"ok": True, **running_state}
+        except Exception:
+            with self._lock:
+                self._polish_active.discard(polish_key)
+                self._polish_threads.pop(polish_key, None)
+            raise
 
     # ---------- AI ----------
     def start_ai(self, project: Project, payload: dict[str, Any], *, cut: str = "default") -> dict[str, Any]:
@@ -4059,8 +5509,13 @@ class StudioApplication:
         source = project.source_path
         return str(source) if source else None
 
-    def _transcript_with_source(self, project: Project):
-        transcript = load_transcript(project.transcript_path)
+    def _transcript_with_source(self, project: Project, *, cut: str = "default"):
+        if project.transcript_path.is_file() and is_within_root(project.transcript_path, self.workspace.root):
+            transcript = load_transcript(project.transcript_path)
+        else:
+            transcript, _ = self._load_transcript_for_project(project, cut=cut)
+            if not transcript.segments:
+                raise ValueError("项目缺少可用转写数据（transcript.json 与 handoff.json 均缺失），无法保存或导出")
         source = self._source_str(project)
         if source:
             transcript = type(transcript)(
@@ -4879,6 +6334,8 @@ ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/api/settings/asr"): "_route_settings_asr",
     ("PUT", "/api/settings/asr"): "_route_save_settings_asr",
     ("GET", "/api/brands"): "_route_brands",
+    ("GET", "/api/style-packs"): "_route_style_packs",
+    ("GET", "/api/subtitle-polish-diff"): "_route_subtitle_polish_diff",
     ("GET", "/api/settings/corrections"): "_route_corrections",
     ("PUT", "/api/settings/corrections"): "_route_save_corrections",
     ("PUT", "/api/settings/apikey"): "_route_save_api_key",
@@ -4924,6 +6381,9 @@ ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/api/projects/{id}/semantic-review"): "_route_semantic_review",
     ("GET", "/api/projects/{id}/qa"): "_route_qa",
     ("GET", "/api/projects/{id}/polish/status"): "_route_polish_status",
+    ("GET", "/api/projects/{id}/polish/style-state"): "_route_polish_style_state",
+    ("GET", "/api/projects/{id}/polish/subtitle-polish-diff"): "_route_project_subtitle_polish_diff",
+    ("GET", "/api/projects/{id}/polish/bgm-preview/{filename...}"): "_route_polish_bgm_preview_file",
     ("GET", "/api/projects/{id}/{rest...}"): "_route_unknown_project_get",
     ("POST", "/api/projects/{id}/ai/suggest"): "_route_ai_suggest",
     ("POST", "/api/projects/{id}/plans/generate"): "_route_plans_generate",
@@ -4940,6 +6400,9 @@ ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/projects/{id}/qa"): "_route_qa_run",
     ("POST", "/api/projects/{id}/qa/run"): "_route_qa_run",
     ("POST", "/api/projects/{id}/polish/handoff"): "_route_polish_handoff",
+    ("POST", "/api/projects/{id}/polish/style-state"): "_route_polish_style_state_update",
+    ("POST", "/api/projects/{id}/polish/bgm-preview-5s"): "_route_polish_bgm_preview_5s",
+    ("POST", "/api/projects/{id}/polish/bgm-confirm"): "_route_polish_bgm_confirm",
     ("POST", "/api/projects/{id}/{action}/suggest"): "_route_ai_suggest",
     ("POST", "/api/projects/{id}/{action}"): "_route_project_action",
     ("GET", "/media/{id}/source"): "_route_media_source",
@@ -5000,19 +6463,85 @@ def _handler_factory(app: StudioApplication):
         def do_DELETE(self) -> None:  # noqa: N802 - http.server 约定。
             self._dispatch("DELETE")
 
+        def _verify_request_boundary(self, parsed) -> None:
+            """P0 服务边界守卫：配置令牌时强校验身份；无令牌时仅允许直接回环访问，阻断反向代理与跨站/DNS重绑定。"""
+            raw_token = getattr(app, "auth_token", None)
+            token_expected = raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else None
+            if token_expected:
+                candidates: list[str] = []
+                auth_header = (self.headers.get("Authorization") or "").strip()
+                if auth_header.lower().startswith("bearer "):
+                    candidates.append(auth_header[7:].strip())
+                custom_hdr = (self.headers.get("X-TalkCut-Token") or "").strip()
+                if custom_hdr:
+                    candidates.append(custom_hdr)
+                query_tokens = parse_qs(parsed.query).get("token") or []
+                for qt in query_tokens:
+                    if isinstance(qt, str) and qt.strip():
+                        candidates.append(qt.strip())
+                cookie_header = self.headers.get("Cookie") or ""
+                if cookie_header:
+                    jar = SimpleCookie()
+                    try:
+                        jar.load(cookie_header)
+                    except Exception:  # noqa: BLE001
+                        jar = SimpleCookie()
+                    morsel = jar.get("talkcut_studio_token")
+                    if morsel and morsel.value:
+                        candidates.append(morsel.value.strip())
+                if not any(hmac.compare_digest(c, token_expected) for c in candidates):
+                    raise UnauthorizedError("未授权访问：缺少或无效的 Studio 访问令牌")
+                return
+
+            client_ip = self.client_address[0] if self.client_address else ""
+            if not _is_loopback_host(client_ip):
+                raise ForbiddenError("未配置访问令牌时拒绝非回环客户端访问 Studio")
+            for hdr_name in _PROXY_FORWARD_HEADERS:
+                if self.headers.get(hdr_name) is not None:
+                    raise ForbiddenError(
+                        "检测到反向代理转发头；未配置访问令牌（--auth-token / TALKCUT_STUDIO_TOKEN）时拒绝通过代理访问"
+                    )
+            host_header = self.headers.get("Host")
+            if host_header is not None and not _is_loopback_host(_extract_host_hostname(host_header)):
+                raise ForbiddenError("非法 Host 头：未配置访问令牌时仅允许回环地址访问 Studio")
+            origin_header = (self.headers.get("Origin") or "").strip()
+            if origin_header:
+                origin_host = urlparse(origin_header).hostname
+                if not _is_loopback_host(origin_host):
+                    raise ForbiddenError("拒绝非回环 Origin 跨站访问本地 Studio")
+
         def _dispatch(self, method: str) -> None:
             parsed = urlparse(self.path)
             try:
+                self._verify_request_boundary(parsed)
                 resolved = _resolve_route(method, parsed.path)
                 if resolved is None:
                     return self._send_error_json(404, "not found")
                 handler_name, params = resolved
                 handler = getattr(self, handler_name)
                 handler(parsed, params)
+            except UnauthorizedError as exc:
+                self._send_error_json(401, str(exc))
+            except ForbiddenError as exc:
+                self._send_error_json(403, str(exc))
             except NotFoundError as exc:
                 self._send_error_json(404, str(exc))
+            except PreconditionRequiredError as exc:
+                if getattr(exc, "payload", None):
+                    self._send_json(
+                        {"ok": False, "error": _redact_known_secrets(str(exc)), **exc.payload},
+                        status=428,
+                    )
+                else:
+                    self._send_error_json(428, str(exc))
             except ConflictError as exc:
-                self._send_error_json(409, str(exc))
+                if getattr(exc, "payload", None):
+                    self._send_json(
+                        {"ok": False, "error": _redact_known_secrets(str(exc)), **exc.payload},
+                        status=409,
+                    )
+                else:
+                    self._send_error_json(409, str(exc))
             except GoneError as exc:
                 self._send_error_json(410, str(exc))
             except ValueError as exc:
@@ -5065,6 +6594,15 @@ def _handler_factory(app: StudioApplication):
         def _route_brands(self, _parsed, _params: dict[str, str]) -> None:
             self._send_json(app.list_brand_presets())
 
+        def _route_style_packs(self, _parsed, _params: dict[str, str]) -> None:
+            self._send_json(app.list_style_packs())
+
+        def _route_subtitle_polish_diff(self, parsed, _params: dict[str, str]) -> None:
+            qs = parse_qs(parsed.query)
+            raw_pid = str((qs.get("project") or qs.get("project_id") or [""])[0]).strip()
+            project = self._project(raw_pid) if raw_pid else None
+            self._send_json(app.get_subtitle_polish_diff(project, cut=self._cut(parsed)))
+
         def _route_corrections(self, _parsed, _params: dict[str, str]) -> None:
             self._send_json(app.corrections())
 
@@ -5094,11 +6632,17 @@ def _handler_factory(app: StudioApplication):
             self._send_json({"ok": True})
 
         def _route_projects(self, _parsed, _params: dict[str, str]) -> None:
-            self._send_json({"projects": app.workspace.list_projects()})
+            self._send_json({"projects": app.workspace.list_projects(include_fallback=True)})
 
         def _route_import_path(self, _parsed, _params: dict[str, str]) -> None:
             body = self._read_json_body()
-            self._send_json(app.import_path(str(body.get("path") or ""), body.get("name")))
+            self._send_json(
+                app.import_path(
+                    str(body.get("path") or ""),
+                    body.get("name"),
+                    enforce_allowed_roots=True,
+                )
+            )
 
         def _route_upload(self, parsed, _params: dict[str, str]) -> None:
             query = parse_qs(parsed.query)
@@ -5396,6 +6940,67 @@ def _handler_factory(app: StudioApplication):
         def _route_polish_status(self, parsed, params: dict[str, str]) -> None:
             self._send_json(app.get_polish_status(self._project(params["id"]), cut=self._cut(parsed)))
 
+        def _route_polish_style_state(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.get_polish_style_state(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_project_subtitle_polish_diff(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(app.get_subtitle_polish_diff(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_polish_style_state_update(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.update_polish_style_state(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_polish_bgm_preview_5s(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.preview_polish_bgm_5s(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
+        def _route_polish_bgm_preview_file(self, parsed, params: dict[str, str]) -> None:
+            project = self._project(params["id"])
+            cut = self._cut(parsed)
+            raw_name = params.get("filename") or ""
+            # 严格拦截目录穿越（含 URL 编码后的 ..、斜杠、反斜杠、空字节等）
+            if (
+                not raw_name
+                or ".." in raw_name
+                or "/" in raw_name
+                or "\\" in raw_name
+                or "\x00" in raw_name
+                or raw_name in {".", ".."}
+            ):
+                return self._send_error_json(403, "非法路径访问")
+            preview_root = app._polish_bgm_preview_dir(project, cut=cut).resolve()
+            target = (preview_root / raw_name).resolve()
+            try:
+                target.relative_to(preview_root)
+            except ValueError:
+                return self._send_error_json(403, "非法路径访问")
+            if target.parent != preview_root:
+                return self._send_error_json(403, "非法路径访问")
+            if target.suffix.lower() not in _PREVIEW_AUDIO_EXTENSIONS:
+                return self._send_error_json(403, "仅允许访问试听音频产物")
+            if not target.is_file():
+                return self._send_error_json(404, "试听音频不存在")
+            _serve_file_with_range(self, target)
+
+        def _route_polish_bgm_confirm(self, parsed, params: dict[str, str]) -> None:
+            self._send_json(
+                app.confirm_polish_bgm(
+                    self._project(params["id"]),
+                    self._read_json_body(),
+                    cut=self._cut(parsed),
+                )
+            )
+
         def _route_project_action(self, parsed, params: dict[str, str]) -> None:
             project = self._project(params["id"])
             action = params["action"]
@@ -5409,10 +7014,21 @@ def _handler_factory(app: StudioApplication):
             self._send_error_json(404, "not found")
 
         def _route_media_source(self, _parsed, params: dict[str, str]) -> None:
-            source = self._project(params["id"]).source_path
-            if not source or not source.exists():
+            project = self._project(params["id"])
+            source = project.source_path
+            if not source:
                 return self._send_error_json(404, "源媒体不存在")
-            _serve_file_with_range(self, source)
+            try:
+                resolved = source.expanduser().resolve(strict=False)
+            except OSError:
+                return self._send_error_json(403, "源媒体路径解析失败，已拒绝访问")
+            if resolved.suffix.lower() not in _ALLOWED_SOURCE_MEDIA_EXTENSIONS:
+                return self._send_error_json(403, "源媒体后缀不在安全音视频白名单内，已拒绝读取")
+            if not app._is_authorized_source_media(project, resolved):
+                return self._send_error_json(403, "源媒体路径越出授权目录边界，已拒绝读取")
+            if not resolved.is_file():
+                return self._send_error_json(404, "源媒体不存在")
+            _serve_file_with_range(self, resolved)
 
         def _route_media_export(self, parsed, params: dict[str, str]) -> None:
             project = self._project(params["id"])
@@ -5442,9 +7058,26 @@ def _handler_factory(app: StudioApplication):
             return
 
         def _project(self, project_id: str) -> Project:
-            project = app.workspace.get(project_id)
+            # P1-01：在查缓存或触碰文件系统前严格校验 project_id 为单个合法路径分量，防越出工作区根
+            if (
+                not isinstance(project_id, str)
+                or not project_id
+                or project_id in {".", ".."}
+                or "/" in project_id
+                or "\\" in project_id
+                or "\x00" in project_id
+                or Path(project_id).name != project_id
+            ):
+                raise ForbiddenError("非法项目 ID")
+            ws_root = app.workspace.root.resolve()
+            cand_dir = (ws_root / project_id).resolve(strict=False)
+            if cand_dir.parent != ws_root or not cand_dir.is_relative_to(ws_root):
+                raise ForbiddenError("非法项目路径访问")
+            project = app.workspace.get(project_id, allow_fallback=True)
             if project is None:
                 raise NotFoundError(f"项目不存在：{project_id}")
+            if project.dir.resolve().parent != ws_root:
+                raise ForbiddenError("非法项目路径访问")
             return project
 
         @staticmethod
@@ -5527,6 +7160,13 @@ def _serve_file_with_range(handler: BaseHTTPRequestHandler, path: Path, *, as_do
 
 
 def bind_server(app: StudioApplication, *, host: str, port: int) -> tuple[ThreadingHTTPServer, int]:
+    raw_token = getattr(app, "auth_token", None)
+    has_auth_token = isinstance(raw_token, str) and bool(raw_token.strip())
+    if not _is_loopback_host(host) and not has_auth_token:
+        raise ValueError(
+            "安全护栏：非回环地址监听（如 0.0.0.0）必须先配置访问令牌（--auth-token 或环境变量 TALKCUT_STUDIO_TOKEN），"
+            "拒绝匿名暴露本机 Studio 服务"
+        )
     handler = _handler_factory(app)
     if port == 0:
         server = ThreadingHTTPServer((host, 0), handler)
@@ -5548,6 +7188,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--asr-binary", default=None, help="覆盖 video2md 的 mp4-md 二进制路径（默认用仓库 bin/ 下的 vendored 版本）")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--auth-token", default=None, help="可选：访问令牌（监听非回环地址时必填，亦可用 TALKCUT_STUDIO_TOKEN）")
     parser.add_argument("--no-auto-ai", action="store_true", help="ASR 后不自动跑口播精剪")
     parser.add_argument("--feedback-url", default=None, help="「反馈问题」入口地址（默认取 STUDIO_FEEDBACK_URL，空字符串隐藏入口）")
     parser.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
@@ -5566,6 +7207,7 @@ def main(argv: list[str] | None = None) -> int:
         asr_runner=asr_runner,
         auto_ai=not args.no_auto_ai,
         feedback_url=args.feedback_url,
+        auth_token=args.auth_token,
     )
     server, actual_port = bind_server(app, host=args.host, port=args.port)
     url = f"http://{args.host}:{actual_port}/"

@@ -1089,6 +1089,9 @@ def plan_broll_slots(
     # 2) 逐槽执行：触发词锚定 -> 硬护栏裁剪 -> 四源分流
     validated_proposals: list[dict[str, Any]] = []
     used_local_shas_in_plan: set[str] = set()
+    warnings: list[str] = []
+    seen_warning_keys: set[tuple[str, str]] = set()
+    offline_degraded: bool = bool(offline)
 
     for prop in raw_proposals:
         seg = seg_by_id.get(str(prop.get("segment_id") or ""))
@@ -1282,10 +1285,23 @@ def plan_broll_slots(
 
                 stock_cands: list[dict[str, Any]] = []
                 if "stock" in enabled_sources and stock_fetcher is not None:
+                    fetched_raw: list[dict[str, Any]] = []
                     try:
-                        fetched_raw = stock_fetcher(en_queries, timeline.orientation, slot_dur)
-                        if vlm_scorer is not None and fetched_raw:
-                            fetched_raw = vlm_scorer(
+                        fetched_raw = list(stock_fetcher(en_queries, timeline.orientation, slot_dur) or [])
+                    except Exception as exc:
+                        offline_degraded = True
+                        err_detail = str(exc).strip() or exc.__class__.__name__
+                        warn_key = ("stock_fetcher", err_detail)
+                        if warn_key not in seen_warning_keys:
+                            seen_warning_keys.add(warn_key)
+                            warnings.append(
+                                f"外网空镜检索失败（触发词「{trigger_word or seg['id']}」），已降级：{err_detail}"
+                            )
+                        fetched_raw = []
+
+                    if vlm_scorer is not None and fetched_raw:
+                        try:
+                            scored = vlm_scorer(
                                 fetched_raw[:6],
                                 {
                                     "spoken_text": seg_text,
@@ -1294,9 +1310,16 @@ def plan_broll_slots(
                                     "color_tone": color_tone,
                                 },
                             )
-                        stock_cands = list(fetched_raw[:3])
-                    except Exception:
-                        stock_cands = []
+                            fetched_raw = list(scored) if scored is not None else fetched_raw[:6]
+                        except Exception as exc:
+                            err_detail = str(exc).strip() or exc.__class__.__name__
+                            warn_key = ("vlm_scorer", err_detail)
+                            if warn_key not in seen_warning_keys:
+                                seen_warning_keys.add(warn_key)
+                                warnings.append(
+                                    f"空镜 VLM 复审失败（触发词「{trigger_word or seg['id']}」），保留原始候选：{err_detail}"
+                                )
+                    stock_cands = list(fetched_raw[:3])
 
                 if stock_cands:
                     source_kind = "stock"
@@ -1551,6 +1574,8 @@ def plan_broll_slots(
         },
         "slots": final_slots,
         "attribution_credits": [],
+        "offline_degraded": offline_degraded,
+        "warnings": warnings,
     }
     plan["plan_hash"] = canonical_sha256(plan["slots"], strip_volatile=True)
 

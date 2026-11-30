@@ -90,9 +90,10 @@ setInterval(refreshProjects, 8000);
 
 const params = new URLSearchParams(window.location.search);
 const initialProjectId = params.get("project")?.trim();
-const initialCut = params.get("cut")?.trim() || "default";
+const rawCutParam = params.get("cut")?.trim() || "";
+const initialCut = rawCutParam || "default";
 if (initialProjectId) {
-  selectProject(initialProjectId, initialCut);
+  selectProject(initialProjectId, initialCut, Boolean(rawCutParam));
 } else {
   refreshProjects();
   showView("empty");

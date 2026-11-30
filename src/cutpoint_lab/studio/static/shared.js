@@ -121,6 +121,10 @@ export const state = {
   qaSummary: null,          // 最近一次导出 QA 摘要
   brands: [],               // 可用品牌配置
   polishStatus: null,       // video-polish 包装进度
+  stylePacksCatalog: null,  // GET /api/style-packs 风格包目录
+  polishStyleState: null,   // 当前 Cut 的 Gate 2 风格包与 BGM 状态
+  subtitlePolishDiff: null, // GET /api/subtitle-polish-diff 展示字幕精校对比
+  bgmPreview: null,         // 最近一次 5 秒人声混听结果
   asrSettings: null,        // {config, capabilities}
   pacingSpeed: 1.0,         // 1.0–1.5x 语速预览与导出
   gapCompact: { enabled: true, max_inter_gap_ms: 280, max_intra_gap_ms: 180 },
@@ -179,6 +183,7 @@ export async function api(path, options = {}) {
   if (!response.ok || payload.ok === false) {
     const err = new Error(payload.error || `请求失败（${response.status}）`);
     err.status = response.status;
+    err.payload = payload;
     throw err;
   }
   return payload;

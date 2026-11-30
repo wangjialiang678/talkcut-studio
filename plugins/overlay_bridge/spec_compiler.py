@@ -35,6 +35,7 @@ CARD_FX_KINDS: frozenset[str] = frozenset(
         "qaCard",
         "lowerThird",
         "chapterCard",
+        "frostedTitleCard",
         "dataCounter",
         "graphicCard",
     }
@@ -246,6 +247,10 @@ def _normalize_event_payload(kind: str, payload: Mapping[str, Any]) -> dict[str,
             p["highlights"] = [{"text": str(w)} for w in p["emphasis_words"]]
         p.setdefault("text", "")
         p.setdefault("highlights", [])
+        if p.get("role") == "opening_hook" or p.get("craft_style") == "editorial_hook":
+            p.setdefault("craft_style", "editorial_hook")
+            p.setdefault("color", "#FFFFFF")
+            p.setdefault("accent_color", "#2EC9F3")
 
     elif kind == "wordKaraoke":
         p.setdefault("style", "glow")
@@ -273,13 +278,22 @@ def _normalize_event_payload(kind: str, payload: Mapping[str, Any]) -> dict[str,
     elif kind == "slam":
         p.setdefault("text", "")
         p.setdefault("subtext", None)
+        p.setdefault("lead_text", None)
+        is_s3 = bool(p.get("double_gold_frame")) or p.get("craft_style") == "s3_gold_stamp"
         p.setdefault("entrance", "sweep" if p.get("gold_sheen", False) else "slam")
         p.setdefault("orientation", "horizontal")
-        p.setdefault("start_scale", 1.35)
+        p.setdefault("start_scale", 1.65 if is_s3 else 1.35)
         p.setdefault("end_scale", 1.0)
-        p.setdefault("stop_ms", 125)
+        p.setdefault("stop_ms", 180 if is_s3 else 125)
         p.setdefault("motion_blur_px", 3.0)
         p.setdefault("gold_sheen", p.get("entrance") == "sweep")
+        if is_s3:
+            p.setdefault("craft_style", "s3_gold_stamp")
+            p.setdefault("double_gold_frame", True)
+            p.setdefault("tilt_deg", -2.0)
+            p.setdefault("overshoot_scale", 0.96)
+            p.setdefault("shockwave", True)
+            p.setdefault("micro_shake", True)
 
     elif kind == "stamp":
         if "text" not in p and isinstance(p.get("label"), str):
@@ -341,6 +355,15 @@ def _normalize_event_payload(kind: str, payload: Mapping[str, Any]) -> dict[str,
         p.setdefault("title", "")
         p.setdefault("org", None)
         p.setdefault("side", "left")
+        if "role_badge" not in p and p.get("badge"):
+            p["role_badge"] = p["badge"]
+        if isinstance(p.get("title_lines"), list):
+            p["title_lines"] = [str(line).strip() for line in p["title_lines"] if str(line).strip()][:2]
+        if p.get("frosted_backdrop") or p.get("craft_style") == "s4_glass":
+            p.setdefault("craft_style", "s4_glass")
+            p.setdefault("radius", 14)
+            p.setdefault("border_color", "rgba(255,255,255,0.24)")
+            p.setdefault("accent_color", "#E7C86F")
 
     elif kind == "chapterCard":
         idx = int(p.get("index", p.get("chapter_index", 1)))
@@ -348,7 +371,35 @@ def _normalize_event_payload(kind: str, payload: Mapping[str, Any]) -> dict[str,
         p.setdefault("number_label", f"{idx:02d}")
         p.setdefault("title", "")
         p.setdefault("subtitle", None)
-        p.setdefault("mode", "overlay")
+        p.setdefault("mode", "frosted_title" if p.get("frosted_backdrop") else "overlay")
+        if p.get("frosted_backdrop"):
+            p.setdefault("card_style", "frostedTitleCard")
+            p.setdefault("border_color", "rgba(255,255,255,0.34)")
+            p.setdefault("divider_color", "#F5C451")
+            p.setdefault("title_color", "#F9F6F0")
+            p.setdefault("radius", 20)
+            p.setdefault("blur_sigma", 18.0)
+            p.setdefault("tint_hex", "#12161E")
+            p.setdefault("tint_alpha", 0.42)
+            p.setdefault("fade_in_ms", 320)
+            p.setdefault("fade_out_ms", 420)
+
+    elif kind == "frostedTitleCard":
+        p.setdefault("title", "")
+        p.setdefault("subtitle", None)
+        p.setdefault("badge", None)
+        p.setdefault("card_style", "frostedTitleCard")
+        p.setdefault("mode", "frosted_title")
+        p.setdefault("frosted_backdrop", True)
+        p.setdefault("border_color", "rgba(255,255,255,0.34)")
+        p.setdefault("divider_color", "#F5C451")
+        p.setdefault("title_color", "#F9F6F0")
+        p.setdefault("radius", 20)
+        p.setdefault("blur_sigma", 18.0)
+        p.setdefault("tint_hex", "#12161E")
+        p.setdefault("tint_alpha", 0.42)
+        p.setdefault("fade_in_ms", 320)
+        p.setdefault("fade_out_ms", 420)
 
     elif kind == "dataCounter":
         mode = str(p.get("mode") or ("delta" if ("from_text" in p or "to_text" in p) else "counter"))
@@ -404,11 +455,13 @@ def _default_position_for_kind(kind: str, canvas: Mapping[str, Any]) -> dict[str
     if kind == "equation":
         return {"x": "center", "y": 330 if is_portrait else 180, "anchor": "center", "safe_zone_clamped": True}
     if kind == "lowerThird":
-        return {"x": 64 if is_portrait else 96, "y": 1120 if is_portrait else 760, "anchor": "topLeft", "safe_zone_clamped": True}
+        return {"x": 64 if is_portrait else 96, "y": 1152 if is_portrait else 700, "anchor": "topLeft", "safe_zone_clamped": True}
     if kind in {"slam", "stamp"}:
-        return {"x": "center", "y": 1080 if is_portrait else 540, "anchor": "center", "safe_zone_clamped": True}
+        return {"x": "center", "y": 1240 if is_portrait else 660, "anchor": "center", "safe_zone_clamped": True}
     if kind == "dataCounter":
         return {"x": "center", "y": 1000 if is_portrait else 520, "anchor": "center", "safe_zone_clamped": True}
+    if kind == "frostedTitleCard":
+        return {"x": 72 if is_portrait else 112, "y": 216 if is_portrait else 108, "anchor": "topLeft", "safe_zone_clamped": True}
     if kind in {"chapterCard", "graphicCard"}:
         return {"x": "center", "y": h // 2, "anchor": "center", "safe_zone_clamped": True}
     return {"x": "center", "y": h // 2, "anchor": "center", "safe_zone_clamped": True}
@@ -721,6 +774,158 @@ def build_overlay_composite_filters(
     }
 
 
+def _even_px(val: float) -> int:
+    return int(round(val / 2.0)) * 2
+
+
+def _resolve_px_coord(val: Any, total: int, fallback: int) -> int:
+    if val is None:
+        return fallback
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return int(round(val))
+    s = str(val).strip().lower()
+    if s == "center":
+        return total // 2
+    if s.endswith("%"):
+        try:
+            return int(round(total * float(s[:-1]) / 100.0))
+        except ValueError:
+            return fallback
+    try:
+        return int(round(float(s)))
+    except ValueError:
+        return fallback
+
+
+def extract_frosted_regions(
+    spec: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """提取并规范化真毛玻璃底层视频模糊区 `frosted_regions[]`。
+
+    每条输出保证包含像素偶数对齐且边界钳制的字段：
+    `{id, event_id, kind, x, y, w, h, radius, blur_sigma, tint_hex, tint_alpha, start_ms, end_ms, fade_in_ms, fade_out_ms}`，
+    供 FFmpeg 单遍合成直接对底层动态视频画面执行 `crop + gblur` 真毛玻璃衬底。
+    """
+
+    canvas = spec.get("canvas") if isinstance(spec.get("canvas"), Mapping) else {}
+    cw = max(16, int(canvas.get("width", 1080)))
+    ch = max(16, int(canvas.get("height", 1920)))
+    is_portrait = ch >= cw
+
+    by_id: dict[str, dict[str, Any]] = {}
+
+    def _clamp_region(raw: Mapping[str, Any], *, fallback_id: str, fallback_ev_id: str, fallback_kind: str) -> dict[str, Any]:
+        rx = max(0, min(cw - 4, _even_px(float(raw.get("x", 0)))))
+        ry = max(0, min(ch - 4, _even_px(float(raw.get("y", 0)))))
+        rw = max(4, min(cw - rx, _even_px(float(raw.get("w", raw.get("width", 640))))))
+        rh = max(4, min(ch - ry, _even_px(float(raw.get("h", raw.get("height", 180))))))
+        s_ms = max(0, int(raw.get("start_ms", 0)))
+        e_ms = max(s_ms + 1, int(raw.get("end_ms", s_ms + 1000)))
+        rid = str(raw.get("id") or fallback_id)
+        return {
+            "id": rid,
+            "event_id": str(raw.get("event_id") or fallback_ev_id),
+            "kind": str(raw.get("kind") or fallback_kind),
+            "x": rx,
+            "y": ry,
+            "w": rw,
+            "h": rh,
+            "radius": max(0, int(raw.get("radius", 18))),
+            "blur_sigma": round(max(1.0, float(raw.get("blur_sigma", 16.0))), 2),
+            "tint_hex": str(raw.get("tint_hex") or "#12161E"),
+            "tint_alpha": round(max(0.0, min(1.0, float(raw.get("tint_alpha", 0.42)))), 4),
+            "start_ms": s_ms,
+            "end_ms": e_ms,
+            "fade_in_ms": max(0, int(raw.get("fade_in_ms", 280))),
+            "fade_out_ms": max(0, int(raw.get("fade_out_ms", 360))),
+        }
+
+    # 1. 先收集顶层已显式声明的 frosted_regions
+    for idx, reg in enumerate(spec.get("frosted_regions") or [], start=1):
+        if not isinstance(reg, Mapping):
+            continue
+        rid = str(reg.get("id") or f"fr_{idx:02d}")
+        ev_id = str(reg.get("event_id") or rid)
+        by_id[ev_id] = _clamp_region(
+            reg,
+            fallback_id=rid,
+            fallback_ev_id=ev_id,
+            fallback_kind=str(reg.get("kind") or "frostedTitleCard"),
+        )
+
+    # 2. 扫描事件，为带有 frosted_region / frosted_backdrop=True / kind==frostedTitleCard 的事件补齐坐标
+    for ev in spec.get("events") or []:
+        if not isinstance(ev, Mapping):
+            continue
+        eid = str(ev.get("event_id") or "")
+        if not eid or eid in by_id:
+            continue
+        kind = str(ev.get("kind") or "")
+        payload = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+        explicit_reg = ev.get("frosted_region")
+        is_frosted = (
+            isinstance(explicit_reg, Mapping)
+            or kind == "frostedTitleCard"
+            or bool(payload.get("frosted_backdrop"))
+        )
+        if not is_frosted:
+            continue
+
+        effective_kind = "frostedTitleCard" if (kind == "frostedTitleCard" or payload.get("card_style") == "frostedTitleCard") else kind
+        if isinstance(explicit_reg, Mapping):
+            by_id[eid] = _clamp_region(
+                explicit_reg,
+                fallback_id=f"fr_{eid}",
+                fallback_ev_id=eid,
+                fallback_kind=effective_kind,
+            )
+            continue
+
+        pos = ev.get("position") if isinstance(ev.get("position"), Mapping) else {}
+        size = ev.get("size") if isinstance(ev.get("size"), Mapping) else {}
+        motion = ev.get("motion") if isinstance(ev.get("motion"), Mapping) else {}
+        default_w = (852 if is_portrait else 760) if kind == "lowerThird" else (820 if is_portrait else 820)
+        default_h = (228 if is_portrait else 180) if kind == "lowerThird" else (228 if is_portrait else 204)
+        bw = _resolve_px_coord(size.get("width"), cw, default_w)
+        bh = _resolve_px_coord(size.get("height"), ch, default_h)
+        px = _resolve_px_coord(pos.get("x"), cw, cw // 2)
+        py = _resolve_px_coord(pos.get("y"), ch, ch // 2)
+        anchor = str(pos.get("anchor") or "center")
+        if anchor == "topLeft":
+            x1, y1 = px, py
+        elif anchor == "bottomCenter":
+            x1, y1 = px - bw // 2, py - bh
+        else:
+            x1, y1 = px - bw // 2, py - bh // 2
+
+        by_id[eid] = _clamp_region(
+            {
+                "id": f"fr_{eid}",
+                "event_id": eid,
+                "kind": effective_kind,
+                "x": x1,
+                "y": y1,
+                "w": bw,
+                "h": bh,
+                "radius": int(payload.get("radius", 14 if kind == "lowerThird" else 20)),
+                "blur_sigma": float(payload.get("blur_sigma", 14.0 if kind == "lowerThird" else 18.0)),
+                "tint_hex": str(payload.get("tint_hex") or "#12161E"),
+                "tint_alpha": float(payload.get("tint_alpha", 0.28 if kind == "lowerThird" else 0.42)),
+                "start_ms": int(ev.get("start_ms", 0)),
+                "end_ms": int(ev.get("end_ms", int(ev.get("start_ms", 0)) + 1000)),
+                "fade_in_ms": int(payload.get("fade_in_ms", motion.get("in_ms", 280))),
+                "fade_out_ms": int(payload.get("fade_out_ms", motion.get("out_ms", 360))),
+            },
+            fallback_id=f"fr_{eid}",
+            fallback_ev_id=eid,
+            fallback_kind=effective_kind,
+        )
+
+    out = list(by_id.values())
+    out.sort(key=lambda r: (int(r["start_ms"]), str(r["id"])))
+    return out
+
+
 def compile_overlay_spec(
     spec: Mapping[str, Any],
     *,
@@ -729,7 +934,7 @@ def compile_overlay_spec(
     backend_name: str | None = None,
     plugin_version: str = "1.0.0",
 ) -> dict[str, Any]:
-    """完整编译 `talkcut.overlay_spec/v1`：校验规范化 + 轨道分流 + 稀疏窗规划 + ASS 挖空区间 + FFmpeg 叠层滤镜。"""
+    """完整编译 `talkcut.overlay_spec/v1`：校验规范化 + 轨道分流 + 稀疏窗规划 + ASS 挖空区间 + 毛玻璃坐标区 + FFmpeg 叠层滤镜。"""
 
     norm = normalize_overlay_spec(spec)
     alpha_events = [e for e in norm["events"] if e["renderer_track"] == "overlay_alpha"]
@@ -744,13 +949,14 @@ def compile_overlay_spec(
         plugin_version=plugin_version,
     )
     suppress_ranges = extract_ass_suppress_ranges(alpha_events)
+    frosted_regions = extract_frosted_regions(norm)
     composite = build_overlay_composite_filters(windows)
 
     total_win_ms = sum(int(w["duration_ms"]) for w in windows)
     canvas_dur_ms = int(norm["canvas"]["duration_ms"])
     savings_ratio = round(1.0 - (total_win_ms / max(1, canvas_dur_ms)), 4) if canvas_dur_ms > 0 else 0.0
 
-    # 将非内部字段版 render_windows 写回规范化 spec
+    # 将非内部字段版 render_windows 与 frosted_regions 写回规范化 spec
     norm["render_windows"] = [
         {
             "window_id": w["window_id"],
@@ -764,6 +970,8 @@ def compile_overlay_spec(
         }
         for w in windows
     ]
+    norm["frosted_regions"] = frosted_regions
+    norm["suppress_ranges"] = suppress_ranges
 
     return {
         "spec": norm,
@@ -772,6 +980,7 @@ def compile_overlay_spec(
         "ass_events": ass_events,
         "render_windows": windows,
         "suppress_ranges": suppress_ranges,
+        "frosted_regions": frosted_regions,
         "composite_filters": composite,
         "stats": {
             "total_events": len(norm["events"]),
@@ -783,6 +992,7 @@ def compile_overlay_spec(
             "canvas_duration_ms": canvas_dur_ms,
             "sparse_savings_ratio": max(0.0, savings_ratio),
             "suppress_range_count": len(suppress_ranges),
+            "frosted_region_count": len(frosted_regions),
         },
     }
 
@@ -804,6 +1014,7 @@ __all__ = [
     "canonical_sha256",
     "compile_overlay_spec",
     "extract_ass_suppress_ranges",
+    "extract_frosted_regions",
     "normalize_overlay_spec",
     "plan_render_windows",
     "quantize_ms_to_frame",

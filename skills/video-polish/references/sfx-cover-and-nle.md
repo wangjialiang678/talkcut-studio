@@ -23,14 +23,19 @@
 
 ## 3. 可编辑 NLE 工程导出（`plugins/nle_export/`，`uv` 隔离）
 
-命令：`$PE polish export-nle <dir> --format otio|fcpxml|edl|jianying|all [--copy-media] [--jianying-drafts-dir <dir>]`
+- 单机位包装导出：`$PE polish export-nle <dir> --format fcpxml,otio,jianying|all [--copy-media] [--jianying-drafts-dir <dir>]`
+- 物理多机位导出：`$PE multicam export-nle <multicam_plan.json> --format otio,xmeml,fcpxml,jianying|all --layout stacked|flat [--include-sync-map] [--drift-mode portable-reanchor|native-retime] [--package-mode trusted-edit|sanitized] [--copy-media]`
 
-- **核心亮点：保留原片时间码余量（Source Handles）**：读取 `handoff.json` 的 `source_video` 与 `source_spans[]`，每个 A-Roll 片段指向原片区间与完整 `available_range`，进 FCP / DaVinci Resolve / Premiere / 剪映后仍可向左右拉长救场。
-- **标准 7 轨映射**：
+- **核心亮点：保留原片时间码余量（Source Handles）**：读取 `handoff.json` 的 `source_video` 与 `source_spans[]`（或多机位 `multicam_sync.json` + `multicam_plan.json`），每个片段指向原片区间与完整 `available_range`，进 FCP / DaVinci Resolve / Premiere Pro / 剪映后仍可向左右拉长救场。
+- **单机位标准 7 轨映射**：
   - `V1` A-Roll（原片时间码 + `speed` + `camera_plan` 裁切变换）
   - `V2` B-Roll（锁定空镜、静音、位置/缩放/淡入淡出）
   - `V3` Motion & Graphic（Track B 透明 MOV + Track A `overlay.png`）
   - `T1` Subtitles（原生可编辑文本字幕，非烧死像素）
   - `A1` Voice / `A2` SFX / `A3` BGM
-  - `Markers`：蓝色=章节起点、金色=金句锚点、红色=导播待复核区间
-- **剪映 6.0+ 兼容护栏**：严禁写入未签名云端加密特效 ID，复杂动效统一走 V3 本地透明叠层；时间单位为整数微秒；同时输出 `nle_export_report.json` 注明各格式降级项与导入步骤。
+- **物理多机位堆叠轨（`--layout stacked`）与 `SYNC_MAP`**：
+  - 按机位输出独立堆叠视频轨（`V1/V2/V3...`，非选中机位保留同步但设为静音/禁用，进 NLE 可单键启禁换机位），外录 ISO 独立麦分轨挂入 `A1/A2...`，相机内录参考音双重静音隔离。
+  - 开启 `--include-sync-map` 额外导出未裁切的完整原始同步序列 `sync_map.{otio,fcpxml,xml,edl}` 与 `sync_map_jianying_draft/`。
+- **Premiere Pro / Resolve 专属 `xmeml v5`（`project.xml`）**：支持 `xmeml`（别名 `premiere_xml` / `fcp7_xml`），原生保留多视频堆叠轨、独立音频轨、`<enabled>FALSE</enabled>` + 0.0 音量双重静音及 RGB 彩色序列 Marker。
+- **四色语义 Markers**：`BLUE`（章节起点）、`YELLOW`（金句锚点）、`RED`（导播待复核/同步风险告警）、`PURPLE`（敏感脱敏红区，在 `sanitized` 模式下存在未确认 `pending` 红区强制阻断退出码 `3`）。
+- **剪映 6.0+ 兼容护栏与能力审计**：严禁写入未签名云端加密特效 ID，复杂动效统一走本地透明叠层；时间单位为整数微秒；每次导出均同步写出 `nle_export_report.json` 与逐格式/逐能力分级的 `compatibility_report.json`（`preserved / approximated / baked / unsupported`）。

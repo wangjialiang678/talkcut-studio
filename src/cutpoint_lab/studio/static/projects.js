@@ -109,12 +109,15 @@ el.importPathBtn?.addEventListener("click", async () => {
   }
 });
 
-export async function selectProject(projectId, initialCut = "default") {
+let pendingExplicitCut = false;
+
+export async function selectProject(projectId, initialCut = "default", explicitCut = false) {
   state.projectId = projectId;
   state.orderedGroups = null;
   state.order = [];
   state.viewOriginal = false;
   state.cutName = initialCut || "default";
+  pendingExplicitCut = Boolean(explicitCut) || (Boolean(initialCut) && initialCut !== "default");
   state.contentMap = null;
   state.contentMapAiRunning = false;
   state.quotes = null;
@@ -130,6 +133,9 @@ export async function selectProject(projectId, initialCut = "default") {
   state.semanticReview = null;
   state.qaSummary = null;
   state.polishStatus = null;
+  state.polishStyleState = null;
+  state.subtitlePolishDiff = null;
+  state.bgmPreview = null;
   clearHistory();
   resetBudget();
   resetPlayback();
@@ -153,6 +159,10 @@ async function pollProjectOnce() {
   try {
     const project = await api(`/api/projects/${encodeURIComponent(state.projectId)}`);
     state.project = project;
+    // 多机位无 state.json 项目未显式指定 ?cut= 时自动采用后端推导的 default_cut（如 multicam）
+    if (!pendingExplicitCut && project.default_cut && state.cutName === "default" && project.default_cut !== "default") {
+      state.cutName = project.default_cut;
+    }
     updateAppbar();
     if (project.stage === "ready" && project.transcript_ready) {
       showEditor();

@@ -243,16 +243,19 @@ def compute_side_crop_rects(
 
 
 def detect_framing_recommendation(
-    source_size: tuple[int, int],
-    speakers: Sequence[Mapping[str, Any]],
-    target_aspect: str = "9:16",
+    source_size: tuple[int, int] | Mapping[str, Any],
+    speakers: Sequence[Mapping[str, Any]] | str | None = None,
+    target_aspect: str | Mapping[str, Any] | None = "9:16",
     brand_profile: Mapping[str, Any] | None = None,
     *,
     requested_framing: str = "auto",
+    handoff: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """根据源画幅、说话人占比与品牌配置决策构图导播档位或生成确认提示。
 
     规则严格对齐 `04-polish-orchestrator-camera-qa-nle.md` §2.1：
+    - 若传入 `handoff`（位置首参或 `handoff=` 关键字参数）且其 `x_multicam.picture_locked` 为真，
+      直接返回 `recommend=False` / `recommended_tier="center"`，绝不对物理多机位锁版成片叠加虚拟裁切；
     - 过滤占比 < 8% 或累计时长 < 3000ms 的偶发杂音说话人；
     - 横屏（`width/height >= 1.2`）转 9:16 且检出 >=2 有效说话人：
       - 若 `brand_profile.camera.interview_auto_camera == True`：自动激活 `interview_default_tier`
@@ -262,15 +265,35 @@ def detect_framing_recommendation(
     - 显式传入 `center`/`light-director`/`heavy-director` 时无条件服从。
     """
 
-    src_w, src_h = int(source_size[0]), int(source_size[1])
+    handoff_obj: Mapping[str, Any] | None = handoff
+    resolved_brand = brand_profile
+    if isinstance(source_size, Mapping):
+        handoff_obj = source_size
+        edited_meta = handoff_obj.get("edited") if isinstance(handoff_obj.get("edited"), Mapping) else {}
+        source_meta = handoff_obj.get("source") if isinstance(handoff_obj.get("source"), Mapping) else {}
+        src_w = int(edited_meta.get("width") or source_meta.get("width") or 1920)
+        src_h = int(edited_meta.get("height") or source_meta.get("height") or 1080)
+        if isinstance(speakers, str):
+            resolved_aspect = speakers
+            if isinstance(target_aspect, Mapping) and resolved_brand is None:
+                resolved_brand = target_aspect
+            resolved_speakers: Sequence[Mapping[str, Any]] = handoff_obj.get("speakers") or ()
+        else:
+            resolved_speakers = speakers if speakers is not None else (handoff_obj.get("speakers") or ())
+            resolved_aspect = str(target_aspect or "9:16") if isinstance(target_aspect, str) else "9:16"
+    else:
+        src_w, src_h = int(source_size[0]), int(source_size[1])
+        resolved_speakers = speakers if isinstance(speakers, Sequence) and not isinstance(speakers, str) else ()
+        resolved_aspect = str(target_aspect or "9:16") if isinstance(target_aspect, str) else "9:16"
+
     src_ar = src_w / max(1, src_h)
-    norm_aspect = normalize_aspect_label(target_aspect)
+    norm_aspect = normalize_aspect_label(resolved_aspect)
 
     # 归一化说话人占比与时长，过滤偶发背景杂音说话人
-    raw_totals = [int(s.get("total_ms", 0) or 0) for s in speakers if isinstance(s, Mapping)]
+    raw_totals = [int(s.get("total_ms", 0) or 0) for s in resolved_speakers if isinstance(s, Mapping)]
     sum_total = sum(v for v in raw_totals if v > 0)
     active_speakers: list[dict[str, Any]] = []
-    for spk in speakers:
+    for spk in resolved_speakers:
         if not isinstance(spk, Mapping):
             continue
         total_ms = int(spk.get("total_ms", 0) or 0)
@@ -299,9 +322,32 @@ def detect_framing_recommendation(
     if framing_req not in {"auto", "center", "light-director", "heavy-director"}:
         raise ValueError(f"非法 framing 参数: {requested_framing!r}")
 
+    # 物理多机位锁版保护：绝不在已锁画的多机位成片上叠加单机位虚拟裁切
+    x_mc = handoff_obj.get("x_multicam") if isinstance(handoff_obj, Mapping) else None
+    is_picture_locked = bool(
+        (isinstance(x_mc, Mapping) and x_mc.get("picture_locked") is True)
+        or (isinstance(handoff_obj, Mapping) and handoff_obj.get("picture_locked") is True)
+    )
+    if is_picture_locked and framing_req == "auto":
+        return {
+            "requested_framing": "auto",
+            "selected_tier": "center",
+            "recommended_tier": "center",
+            "recommend": False,
+            "picture_locked": True,
+            "reason": "已由物理多机位导播锁版 (picture_locked)，跳过单机位虚拟裁切",
+            "auto_activated": False,
+            "needs_confirmation": False,
+            "is_landscape_to_portrait": is_landscape_to_portrait,
+            "is_multi_speaker": is_multi_speaker,
+            "active_speakers": active_speakers,
+            "upgrade_hint": None,
+            "interview_camera_prompt": None,
+        }
+
     camera_cfg = (
-        brand_profile.get("camera", {})
-        if isinstance(brand_profile, Mapping) and isinstance(brand_profile.get("camera"), Mapping)
+        resolved_brand.get("camera", {})
+        if isinstance(resolved_brand, Mapping) and isinstance(resolved_brand.get("camera"), Mapping)
         else {}
     )
     interview_auto = bool(camera_cfg.get("interview_auto_camera", False))

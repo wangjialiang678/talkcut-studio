@@ -4,6 +4,7 @@ import base64
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,10 +14,22 @@ import urllib.request
 
 
 DASHSCOPE_CHAT_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-DEFAULT_CLOUD_VLM_MODEL = "qwen-vl-plus"
+DEFAULT_CLOUD_VLM_MODEL = "qwen3.7-flash"
+CLOUD_VLM_FALLBACK_CHAIN: tuple[str, ...] = ("qwen3.7-flash", "qwen3.5-flash", "qwen3-vl-plus")
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 DEFAULT_OLLAMA_VLM_MODEL = "qwen2.5vl:7b"
 DEFAULT_MLX_VLM_MODEL = "mlx-community/Qwen2.5-VL-7B-Instruct-4bit"
+
+
+def _resolve_dashscope_chat_url() -> str:
+    """解析百炼兼容模式对话接口 URL（优先读取 DASHSCOPE_BASE_URL，回退默认常量）。"""
+
+    base_url = (os.environ.get("DASHSCOPE_BASE_URL") or "").strip().rstrip("/")
+    if not base_url:
+        return DASHSCOPE_CHAT_URL
+    if base_url.endswith("/chat/completions"):
+        return base_url
+    return f"{base_url}/chat/completions"
 
 VALID_SHOT_TYPES: frozenset[str] = frozenset({"closeup", "medium", "wide", "aerial", "screen", "macro"})
 VALID_CAMERA_MOTIONS: frozenset[str] = frozenset({"static", "pan", "tilt", "dolly", "handheld", "drone"})
@@ -58,7 +71,15 @@ def default_http_post_json(
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return int(resp.status), json.loads(raw) if raw.strip() else {}
+            if not raw.strip():
+                return int(resp.status), {}
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"VLM HTTP {int(resp.status)} 响应不是合法 JSON") from exc
+            if not isinstance(parsed, dict):
+                raise RuntimeError(f"VLM HTTP {int(resp.status)} 响应不是 JSON 对象")
+            return int(resp.status), parsed
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
         try:
@@ -66,6 +87,8 @@ def default_http_post_json(
         except json.JSONDecodeError:
             parsed = {"error": raw}
         return int(exc.code), parsed
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"VLM 网络或超时错误: {type(exc).__name__}") from exc
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -175,38 +198,96 @@ class DualModeVlmClient:
         self.ollama_url = (ollama_url or os.environ.get("OLLAMA_VLM_URL") or DEFAULT_OLLAMA_URL).strip()
         self.http_post = http_post or default_http_post_json
         self.mlx_runner = mlx_runner
+        self.last_model_used: str | None = None
+        self.last_fallback_model: str | None = None
 
-    def _call_vlm_text(self, image_path: Path, system_prompt: str, user_prompt: str) -> tuple[str, str]:
+    def _call_vlm_text_with_meta(
+        self,
+        image_path: Path,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[str, str, str | None, str | None]:
         if self.mode == "cloud":
             if not self.api_key:
                 raise RuntimeError("缺少 DASHSCOPE_API_KEY，无法调用云端 Qwen-VL（可切换 --local-vlm mlx|ollama|none）")
             mime, b64 = _encode_image_b64(image_path)
-            payload = {
-                "model": self.model or DEFAULT_CLOUD_VLM_MODEL,
-                "temperature": 0.1,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                            {"type": "text", "text": user_prompt},
-                        ],
-                    },
-                ],
-            }
-            status, resp = self.http_post(
-                DASHSCOPE_CHAT_URL,
-                {"Authorization": f"Bearer {self.api_key}"},
-                payload,
-                45.0,
-            )
-            if status != 200:
-                raise RuntimeError(f"DashScope VLM 返回 HTTP {status}: {resp}")
-            content = resp["choices"][0]["message"]["content"]
-            if isinstance(content, list):
-                content = "".join(str(p.get("text") or "") for p in content if isinstance(p, Mapping))
-            return str(content), "vlm_cloud"
+            explicit_model = (self.model or "").strip()
+            env_model = (os.environ.get("DASHSCOPE_VLM_MODEL") or "").strip()
+            primary_model = explicit_model or env_model or DEFAULT_CLOUD_VLM_MODEL
+            if explicit_model:
+                candidate_models = [explicit_model]
+            else:
+                candidate_models = [primary_model]
+                for fb_model in CLOUD_VLM_FALLBACK_CHAIN:
+                    if fb_model not in candidate_models:
+                        candidate_models.append(fb_model)
+
+            chat_url = _resolve_dashscope_chat_url()
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+            last_status = 0
+            last_resp: dict[str, Any] = {}
+
+            for idx, model_name in enumerate(candidate_models):
+                payload = {
+                    "model": model_name,
+                    "temperature": 0.1,
+                    "enable_thinking": False,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                                {"type": "text", "text": user_prompt},
+                            ],
+                        },
+                    ],
+                }
+                try:
+                    status, resp = self.http_post(chat_url, headers, payload, 45.0)
+                except (TimeoutError, urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+                    raise RuntimeError(f"DashScope VLM 请求异常 ({model_name}): {type(exc).__name__}") from exc
+                if status == 200:
+                    if not isinstance(resp, Mapping):
+                        raise RuntimeError(f"DashScope VLM 返回非对象响应 ({model_name})")
+                    choices = resp.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        raise RuntimeError(f"DashScope VLM 返回空 choices ({model_name})")
+                    first = choices[0]
+                    msg = first.get("message") if isinstance(first, Mapping) else None
+                    if not isinstance(msg, Mapping) or "content" not in msg:
+                        raise RuntimeError(f"DashScope VLM 缺少 message.content ({model_name})")
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        content = "".join(str(p.get("text") or "") for p in content if isinstance(p, Mapping))
+                    if content is None or not str(content).strip():
+                        raise RuntimeError(f"DashScope VLM 返回空内容 ({model_name})")
+                    fallback_used = model_name if idx > 0 else None
+                    self.last_model_used = model_name
+                    self.last_fallback_model = fallback_used
+                    return str(content), "vlm_cloud", model_name, fallback_used
+                last_status, last_resp = status, resp
+                if status == 401:
+                    raise RuntimeError("DashScope VLM 鉴权失败 (HTTP 401)")
+                if status in (403, 404) and idx + 1 < len(candidate_models):
+                    continue
+                err_code = ""
+                if isinstance(resp, Mapping):
+                    err_obj = resp.get("error")
+                    if isinstance(err_obj, Mapping) and err_obj.get("code"):
+                        err_code = f" ({err_obj.get('code')})"
+                raise RuntimeError(f"DashScope VLM 返回 HTTP {status}{err_code}")
+
+            raise RuntimeError(f"DashScope VLM 所有候选模型均失败 (HTTP {last_status})")
+
+        text, tag_status = self._call_local_vlm_text(image_path, system_prompt, user_prompt)
+        return text, tag_status, self.model, None
+
+    def _call_vlm_text(self, image_path: Path, system_prompt: str, user_prompt: str) -> tuple[str, str]:
+        text, tag_status, _, _ = self._call_vlm_text_with_meta(image_path, system_prompt, user_prompt)
+        return text, tag_status
+
+    def _call_local_vlm_text(self, image_path: Path, system_prompt: str, user_prompt: str) -> tuple[str, str]:
 
         if self.mode == "ollama":
             _, b64 = _encode_image_b64(image_path)
@@ -249,13 +330,16 @@ class DualModeVlmClient:
         p = Path(image_path)
         if self.mode == "none" or not p.is_file():
             return _heuristic_tags_from_path(p)
-        raw_text, tag_status = self._call_vlm_text(
+        raw_text, tag_status, _, fallback_model = self._call_vlm_text_with_meta(
             p,
             TAGGING_SYSTEM_PROMPT,
             f"请分析这张 {orientation} 空镜 3 帧拼图并按要求输出严格 JSON。",
         )
         parsed = extract_json_object(raw_text)
-        return normalize_tag_result(parsed, tag_status=tag_status)
+        result = normalize_tag_result(parsed, tag_status=tag_status)
+        if fallback_model is not None:
+            result["fallback_model"] = fallback_model
+        return result
 
     def score_candidate_thumbnail(
         self,
@@ -273,27 +357,49 @@ class DualModeVlmClient:
             f"目标基调：{color_tone}\n"
             "请评估这张候选缩略图的相关度、画面干净度（无水印/无字幕字）、无抢镜正脸、色调协调度，严格输出 JSON。"
         )
-        raw_text, _ = self._call_vlm_text(p, SCORING_SYSTEM_PROMPT, user_prompt)
+        raw_text, _, _, fallback_model = self._call_vlm_text_with_meta(p, SCORING_SYSTEM_PROMPT, user_prompt)
         parsed = extract_json_object(raw_text)
-        return sanitize_quality_score(parsed)
+        scored = sanitize_quality_score(parsed)
+        if fallback_model is not None:
+            scored["fallback_model"] = fallback_model
+        return scored
 
 
 # ============ 四维质量复审硬淘汰门禁 ============
 
 
 def sanitize_quality_score(raw: Mapping[str, Any]) -> dict[str, Any]:
-    def _num(key: str, default: float = 3.5) -> float:
-        try:
-            return round(max(0.0, min(5.0, float(raw.get(key, default)))), 2)
-        except (TypeError, ValueError):
-            return default
+    if not isinstance(raw, Mapping):
+        raise ValueError("VLM 打分响应必须为 JSON 对象")
 
-    relevance = _num("relevance", 3.5)
-    cleanliness = _num("cleanliness", 4.0)
-    face_safety = _num("face_safety", 4.0)
-    tone_harmony = _num("tone_harmony", 4.0)
-    has_wm = bool(raw.get("has_watermark_or_text", False))
-    has_face = bool(raw.get("has_frontal_face", False))
+    def _req_num(key: str) -> float:
+        if key not in raw or raw[key] is None:
+            raise ValueError(f"VLM 打分响应缺少必填字段: {key}")
+        val = raw[key]
+        if isinstance(val, bool):
+            raise ValueError(f"VLM 打分字段 {key} 不能为布尔值")
+        try:
+            fval = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"VLM 打分字段 {key} 不是有效数值: {val!r}") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"VLM 打分字段 {key} 必须为有限数值，不能为 NaN/Inf")
+        return round(max(0.0, min(5.0, fval)), 2)
+
+    def _req_bool(key: str) -> bool:
+        if key not in raw:
+            raise ValueError(f"VLM 打分响应缺少必填布尔字段: {key}")
+        val = raw[key]
+        if not isinstance(val, bool):
+            raise ValueError(f"VLM 打分字段 {key} 必须为严格布尔值，当前为 {type(val).__name__}")
+        return val
+
+    relevance = _req_num("relevance")
+    cleanliness = _req_num("cleanliness")
+    face_safety = _req_num("face_safety")
+    tone_harmony = _req_num("tone_harmony")
+    has_wm = _req_bool("has_watermark_or_text")
+    has_face = _req_bool("has_frontal_face")
     weighted = round(0.45 * relevance + 0.25 * cleanliness + 0.15 * face_safety + 0.15 * tone_harmony, 3)
 
     return {
@@ -327,16 +433,19 @@ def evaluate_candidate_gate(
         return False, "watermark_or_text", 0.0
     if bool(scores.get("has_frontal_face")) and not allow_frontal_face:
         return False, "competing_frontal_face", 0.0
-    rel = float(scores.get("relevance") or 0.0)
+    try:
+        rel = float(scores.get("relevance") or 0.0)
+        clean = float(scores.get("cleanliness") or 0.0)
+        face = float(scores.get("face_safety") or 0.0)
+        tone = float(scores.get("tone_harmony") or 0.0)
+    except (TypeError, ValueError):
+        return False, "invalid_score", 0.0
+    if not all(math.isfinite(v) for v in (rel, clean, face, tone)):
+        return False, "invalid_score", 0.0
     if rel < 3.0:
-        return False, "off_topic", float(scores.get("total") or 0.0)
-    weighted = round(
-        0.45 * rel
-        + 0.25 * float(scores.get("cleanliness") or 0.0)
-        + 0.15 * float(scores.get("face_safety") or 0.0)
-        + 0.15 * float(scores.get("tone_harmony") or 0.0),
-        3,
-    )
+        total_raw = float(scores.get("total") or 0.0)
+        return False, "off_topic", total_raw if math.isfinite(total_raw) else 0.0
+    weighted = round(0.45 * rel + 0.25 * clean + 0.15 * face + 0.15 * tone, 3)
     if weighted < 3.2:
         return False, "low_weighted_score", weighted
     return True, None, weighted
@@ -384,49 +493,81 @@ def review_and_filter_candidates(
             )
         return pool_cands, []
 
-    def _eval_one(cand: dict[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
-        if scorer_fn is not None:
-            raw_s = scorer_fn(cand)
-            scores = sanitize_quality_score(raw_s)
-        else:
-            assert vlm_client is not None
-            thumb = cand.get("preview_thumb_rel_path")
-            if not thumb or not Path(str(thumb)).is_file():
-                cand["vlm_verified"] = False
-                return cand, True, None
-            scores = vlm_client.score_candidate_thumbnail(
-                str(thumb),
-                spoken_text=spoken_text,
-                trigger_word=trigger_word,
-                color_tone=color_tone,
-            )
+    def _mark_unverified(cand: dict[str, Any], err_msg: str) -> tuple[dict[str, Any], bool, str | None]:
+        cand["vlm_verified"] = False
+        cand["vlm_error"] = err_msg[:180]
+        cand["vlm_scores"] = {
+            "relevance": 0.0,
+            "cleanliness": 0.0,
+            "face_safety": 0.0,
+            "tone_harmony": 0.0,
+            "has_watermark_or_text": False,
+            "has_frontal_face": False,
+            "watermark_free": True,
+            "no_competing_face": True,
+            "color_harmony": 0.0,
+            "total": 0.0,
+            "brief_reason_zh": "VLM 复审失败，待人工目检",
+        }
+        return cand, True, None
 
-        passed, reason, weighted = evaluate_candidate_gate(scores, allow_frontal_face=allow_frontal_face)
-        scores["total"] = weighted
-        cand["vlm_scores"] = scores
-        cand["vlm_verified"] = True
-        cand["score"] = round(weighted * 20.0, 2)
-        if not passed:
-            cand["rejected_reason"] = reason
-        return cand, passed, reason
+    def _eval_one(cand: dict[str, Any]) -> tuple[dict[str, Any], bool, str | None]:
+        try:
+            if scorer_fn is not None:
+                raw_s = scorer_fn(cand)
+                scores = sanitize_quality_score(raw_s)
+            else:
+                assert vlm_client is not None
+                thumb = cand.get("preview_thumb_rel_path")
+                if not thumb or not Path(str(thumb)).is_file():
+                    cand["vlm_verified"] = False
+                    return cand, True, None
+                scores = vlm_client.score_candidate_thumbnail(
+                    str(thumb),
+                    spoken_text=spoken_text,
+                    trigger_word=trigger_word,
+                    color_tone=color_tone,
+                )
+
+            passed, reason, weighted = evaluate_candidate_gate(scores, allow_frontal_face=allow_frontal_face)
+            scores["total"] = weighted
+            cand["vlm_scores"] = scores
+            cand["vlm_verified"] = True
+            cand["score"] = round(weighted * 20.0, 2)
+            if not passed:
+                cand["rejected_reason"] = reason
+            return cand, passed, reason
+        except Exception as exc:
+            return _mark_unverified(cand, f"{type(exc).__name__}: {exc}")
 
     kept: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
 
     with ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(pool_cands)))) as pool:
-        futs = [pool.submit(_eval_one, c) for c in pool_cands]
-        for fut in as_completed(futs):
-            cand, passed, _ = fut.result()
+        fut_to_cand = {pool.submit(_eval_one, c): c for c in pool_cands}
+        for fut in as_completed(fut_to_cand):
+            orig_cand = fut_to_cand[fut]
+            try:
+                cand, passed, _ = fut.result()
+            except Exception as exc:
+                cand, passed, _ = _mark_unverified(orig_cand, f"{type(exc).__name__}: {exc}")
             if passed:
                 kept.append(cand)
             else:
                 rejected.append(cand)
 
-    kept.sort(key=lambda c: (-float((c.get("vlm_scores") or {}).get("total") or 0.0), str(c.get("candidate_id") or "")))
+    kept.sort(
+        key=lambda c: (
+            0 if c.get("vlm_verified") else 1,
+            -float((c.get("vlm_scores") or {}).get("total") or 0.0),
+            str(c.get("candidate_id") or ""),
+        )
+    )
     return kept, rejected
 
 
 __all__ = [
+    "CLOUD_VLM_FALLBACK_CHAIN",
     "DASHSCOPE_CHAT_URL",
     "DEFAULT_CLOUD_VLM_MODEL",
     "DEFAULT_MLX_VLM_MODEL",

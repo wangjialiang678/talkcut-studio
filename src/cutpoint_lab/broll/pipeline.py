@@ -84,6 +84,28 @@ def _has_any_secret_key(keys: Sequence[str], *, repo_root: Path | None = None) -
     return False
 
 
+def _run_broll_plugin_action(
+    runner: PluginRunner,
+    action: str,
+    input_payload: Mapping[str, Any],
+    *,
+    secret_keys: Sequence[str] = (),
+    timeout_sec: float = 60,
+) -> Any:
+    """带临时 `--out` 通道调用 `broll_engine` 插件，确保 `output_data` 完整回传。"""
+
+    with tempfile.TemporaryDirectory(prefix=f"talkcut_broll_{action}_") as tmp_dir:
+        out_json = Path(tmp_dir) / "response.json"
+        return runner.run(
+            "broll_engine",
+            ["--action", action],
+            input_payload=dict(input_payload),
+            output_path=out_json,
+            secret_keys=secret_keys,
+            timeout_sec=timeout_sec,
+        )
+
+
 def _default_download_file(url: str, dest: Path, *, timeout_sec: float = 30.0) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "TalkCut-Broll/1.0"})
@@ -123,10 +145,10 @@ def scan_library(
         runner = PluginRunner(repo_root=repo_root)
 
         def _plugin_tagger(strip_path: Path, meta: Any, _src_path: Path) -> Mapping[str, Any]:
-            res = runner.run(
-                "broll_engine",
-                ["--action", "vlm-tag"],
-                input_payload={
+            res = _run_broll_plugin_action(
+                runner,
+                "vlm-tag",
+                {
                     "image_path": str(strip_path),
                     "mode": vlm_mode,
                     "model": vlm_model,
@@ -210,8 +232,24 @@ def plan_broll(
 ) -> dict[str, Any]:
     """统一规划入口：自动兼容 handoff.json / 外部 MP4+SRT，以及无外网 Key 离线闭环降级。"""
 
+    resolved_handoff: Path | None = None
     if handoff_path is not None:
-        timeline = load_handoff_input(handoff_path, brand_profile=brand_profile)
+        cand_h = Path(handoff_path).expanduser().resolve()
+        if cand_h.is_dir():
+            for sub in (cand_h / "handoff.json", cand_h / "cuts" / "default" / "handoff.json"):
+                if sub.is_file():
+                    cand_h = sub
+                    break
+        resolved_handoff = cand_h
+    elif video_path is None and project_dir is not None:
+        pdir = Path(project_dir).expanduser().resolve()
+        for sub in (pdir / "handoff.json", pdir / "cuts" / "default" / "handoff.json"):
+            if sub.is_file():
+                resolved_handoff = sub
+                break
+
+    if resolved_handoff is not None:
+        timeline = load_handoff_input(resolved_handoff, brand_profile=brand_profile)
     elif video_path is not None:
         timeline = load_external_video_srt_input(
             video_path,
@@ -230,6 +268,18 @@ def plan_broll(
     effective_offline = bool(offline)
     effective_stock_fetcher = stock_fetcher
     effective_vlm_scorer = vlm_scorer
+    plugin_warnings: list[str] = []
+
+    def _format_plugin_failure(action: str, res: Any) -> str:
+        err_msg = (
+            str((res.error or {}).get("message") or "").strip()
+            if isinstance(getattr(res, "error", None), Mapping)
+            else ""
+        )
+        if not err_msg:
+            stderr_lines = [line.strip() for line in str(getattr(res, "stderr", "") or "").splitlines() if line.strip()]
+            err_msg = " | ".join(stderr_lines[-4:])[:360] if stderr_lines else f"exit_code={getattr(res, 'exit_code', '?')}"
+        return f"broll_engine ({action}) 插件调用失败 (exit={getattr(res, 'exit_code', '?')}): {err_msg}"
 
     # 无外网 Stock Key 且未注入 mock 时，自动平滑降级为离线「本地库 + Playwright + 图解」闭环
     if not effective_offline and effective_stock_fetcher is None:
@@ -237,10 +287,10 @@ def plan_broll(
             runner = PluginRunner(repo_root=resolved_repo)
 
             def _plugin_stock_fetcher(queries: list[str], orientation: str, min_dur_ms: int) -> list[dict[str, Any]]:
-                res = runner.run(
-                    "broll_engine",
-                    ["--action", "stock-search"],
-                    input_payload={
+                res = _run_broll_plugin_action(
+                    runner,
+                    "stock-search",
+                    {
                         "queries": queries,
                         "orientation": orientation,
                         "min_duration_ms": min_dur_ms,
@@ -251,8 +301,12 @@ def plan_broll(
                     timeout_sec=45,
                 )
                 if res.ok and isinstance(res.output_data, dict):
+                    for w in res.output_data.get("warnings") or []:
+                        ws = str(w).strip()
+                        if ws and ws not in plugin_warnings:
+                            plugin_warnings.append(ws)
                     return list(res.output_data.get("candidates") or [])
-                return []
+                raise RuntimeError(_format_plugin_failure("stock-search", res))
 
             effective_stock_fetcher = _plugin_stock_fetcher
         else:
@@ -262,16 +316,16 @@ def plan_broll(
         runner = PluginRunner(repo_root=resolved_repo)
 
         def _plugin_vlm_scorer(cands: list[dict[str, Any]], ctx: dict[str, Any]) -> list[dict[str, Any]]:
-            res = runner.run(
-                "broll_engine",
-                ["--action", "vlm-score"],
-                input_payload={"candidates": cands, "context": ctx, "mode": "cloud"},
+            res = _run_broll_plugin_action(
+                runner,
+                "vlm-score",
+                {"candidates": cands, "context": ctx, "mode": "cloud"},
                 secret_keys=VLM_SECRET_KEYS,
                 timeout_sec=60,
             )
             if res.ok and isinstance(res.output_data, dict):
                 return list(res.output_data.get("candidates") or cands)
-            return cands
+            raise RuntimeError(_format_plugin_failure("vlm-score", res))
 
         effective_vlm_scorer = _plugin_vlm_scorer
 
@@ -288,6 +342,15 @@ def plan_broll(
         enable_sfx=enable_sfx,
     )
 
+    merged_warnings: list[str] = []
+    for w in [*plugin_warnings, *(plan.get("warnings") or [])]:
+        ws = str(w).strip()
+        if ws and ws not in merged_warnings:
+            merged_warnings.append(ws)
+    plan["warnings"] = merged_warnings
+    final_offline_degraded = bool(effective_offline or plan.get("offline_degraded"))
+    plan["offline_degraded"] = final_offline_degraded
+
     out_dir = Path(project_dir).expanduser().resolve() if project_dir else (timeline.project_dir or Path.cwd())
     out_dir.mkdir(parents=True, exist_ok=True)
     plan_file = Path(output_plan_path).expanduser().resolve() if output_plan_path else (out_dir / "broll_plan.json")
@@ -302,7 +365,8 @@ def plan_broll(
 
     return {
         "ok": True,
-        "offline_degraded": effective_offline,
+        "offline_degraded": final_offline_degraded,
+        "warnings": merged_warnings,
         "plan_path": str(plan_file),
         "graphic_overlays_path": str(graphic_file),
         "slot_count": len(plan["slots"]),
@@ -509,10 +573,10 @@ def fetch_broll(
             mode = str(pt.get("mode") or ("url-scroll" if pt.get("scroll_record") else "url-shot"))
             ext = ".mp4" if mode == "url-scroll" else ".png"
             out_media = dest_dir / f"{slot_obj['slot_id']}_proof{ext}"
-            res = runner.run(
-                "broll_engine",
-                ["--action", "proof-capture"],
-                input_payload={
+            res = _run_broll_plugin_action(
+                runner,
+                "proof-capture",
+                {
                     "mode": mode,
                     "url": pt.get("url"),
                     "source_file": pt.get("source_file"),

@@ -53,6 +53,7 @@ __pycache__/
 .claude/memory-bank/
 .venv/
 plugins/**/.venv/
+plugins/*/uv.lock
 .cache/
 
 # Temporary screenshots and debug dumps

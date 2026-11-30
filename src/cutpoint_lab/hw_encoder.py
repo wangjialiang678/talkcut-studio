@@ -1,9 +1,66 @@
-"""跨平台 ffmpeg H.264 硬件编码器探测。"""
+"""跨平台 ffmpeg H.264 硬件编码器探测与滤镜脚本参数兼容层。"""
 
 from __future__ import annotations
 
+import functools
+import re
 import subprocess
 import sys
+
+_FFMPEG_MAJOR_VERSION_RE = re.compile(r"ffmpeg\s+version\s+n?(\d+)(?:\.\d+)*", re.IGNORECASE)
+
+
+@functools.lru_cache(maxsize=16)
+def filter_complex_script_flag(ffmpeg_bin: str = "ffmpeg") -> str:
+    """探测 FFmpeg 支持的复杂滤镜脚本参数。
+
+    FFmpeg 7.0+ 引入 `-/filter_complex <file>` 并在 FFmpeg 9.x 中移除旧参数
+    `-filter_complex_script`。按 `ffmpeg_bin` 缓存探测结果：
+    - 主版本 >= 7 -> 返回 `"-/filter_complex"`；
+    - 主版本 < 7 -> 返回 `"-filter_complex_script"`；
+    - 非数字版本（如 git nightly 构建）-> 回退探测 `-h long` / `-h`：
+      含 `-/filter_complex` 或含 `-filter_complex` 且不含 `-filter_complex_script` 时
+      返回 `"-/filter_complex"`，否则兼容老版本返回 `"-filter_complex_script"`。
+    """
+    try:
+        ver_proc = subprocess.run(
+            [ffmpeg_bin, "-version"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "-filter_complex_script"
+
+    ver_text = (ver_proc.stdout or "") + "\n" + (ver_proc.stderr or "")
+    match = _FFMPEG_MAJOR_VERSION_RE.search(ver_text)
+    if match is not None:
+        major = int(match.group(1))
+        return "-/filter_complex" if major >= 7 else "-filter_complex_script"
+
+    for help_args in (["-hide_banner", "-h", "long"], ["-hide_banner", "-h"]):
+        try:
+            help_proc = subprocess.run(
+                [ffmpeg_bin, *help_args],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        help_text = (help_proc.stdout or "") + "\n" + (help_proc.stderr or "")
+        if "-/filter_complex" in help_text:
+            return "-/filter_complex"
+        if "-filter_complex_script" in help_text:
+            return "-filter_complex_script"
+        if "-filter_complex" in help_text:
+            return "-/filter_complex"
+
+    return "-filter_complex_script"
 
 
 def list_ffmpeg_encoders(ffmpeg_bin: str) -> set[str]:

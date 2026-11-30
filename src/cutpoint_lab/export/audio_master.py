@@ -1,4 +1,4 @@
-"""广电声学母带管线：48kHz PCM 样本级拼轨 + 6ms 微淡 + -filter_complex_script + 两遍 ebur128 静态线性增益。"""
+"""广电声学母带管线：48kHz PCM 样本级拼轨 + 6ms 微淡 + 滤镜脚本 + 两遍 ebur128 静态线性增益。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..contracts import atomic_write_json, file_sha256, read_json
+from ..hw_encoder import filter_complex_script_flag
 from ..prep.probe import probe_media, resolve_media_tool
 
 _EBUR128_I_RE = re.compile(r"^\s*I:\s*(-?[0-9]+(?:\.[0-9]+)?|-inf|inf|nan)\s*LUFS", re.MULTILINE | re.IGNORECASE)
@@ -245,7 +246,7 @@ def assemble_pcm_segments(
     work_dir: Path,
     timeout_seconds: int = 1200,
 ) -> Path:
-    """通过 -filter_complex_script 执行 48kHz PCM 样本级拼轨，彻底规避 ARG_MAX 命令行超长。"""
+    """通过复杂滤镜脚本（-/filter_complex 或 -filter_complex_script）执行 48kHz PCM 样本级拼轨，彻底规避 ARG_MAX 命令行超长。"""
 
     src_wav = Path(source_pcm_wav)
     out_wav = Path(output_wav)
@@ -273,7 +274,7 @@ def assemble_pcm_segments(
         "-y",
         "-i",
         str(src_wav),
-        "-filter_complex_script",
+        filter_complex_script_flag(ffmpeg),
         str(script_path),
         "-map",
         "[out]",

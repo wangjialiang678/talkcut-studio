@@ -36,3 +36,10 @@
 - 校验规则：`shots[]` 从 `0` 起首尾无空洞无重叠，`crop_rect = [x, y, w, h]` 为非负偶数且不越界（`w >= 64, h >= 64`）；
 - **增量缓存**：改动 `camera_plan.json` 仅失效最终合成节点，绝不重跑上游 ASR、精剪或 CV 分析。
 - 当镜头数 `N > 60` 时，滤镜图自动改用条件表达式或分片无损拼接，并通过 `-filter_complex_script filter_complex.txt` 避免命令行长度溢出。
+
+## 4. 物理多机位锁版保护（`picture_locked`）
+
+当底片由 `$PE multicam render --handoff-out handoff.json` 产出时，`handoff.json` 会携带 `x_multicam.picture_locked: true` 标记：
+
+- `detect_framing_recommendation` 与 `$PE polish camera --framing auto` 检测到 `x_multicam.picture_locked == true` 时，自动返回 `recommend: false`、`recommended_tier: "center"` 与原因说明「已由物理多机位导播锁版 (`picture_locked`)，跳过单机位虚拟裁切」，绝不在真实多机位切换成片上叠加单机位虚拟裁切。
+- 下游 `video-polish` 仍可正常叠加章节进度条、高亮字幕、Track B 透明动效、BGM/SFX 混音与三画幅封面；仅当用户显式指定 `--framing light-director|heavy-director` 时才覆写。

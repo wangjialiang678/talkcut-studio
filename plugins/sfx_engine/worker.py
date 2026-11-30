@@ -1,4 +1,4 @@
-"""sfx_engine 插件子进程入口（支持 --in / --out 与 stdout NDJSON 进度）。"""
+"""sfx_engine 插件子进程入口（支持 --action / --in / --out 与 stdout NDJSON 进度）。"""
 
 from __future__ import annotations
 
@@ -45,13 +45,22 @@ def _load_json_or_path(val: Any) -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="TalkCut SFX Engine Worker")
+    parser.add_argument(
+        "--action",
+        dest="action",
+        default=None,
+        help="执行动作：plan | mix | plan_and_mix | preview-5s | list_assets | search_freesound（默认读取 --in JSON 的 action 字段）",
+    )
     parser.add_argument("--in", dest="in_path", required=True, help="输入任务 JSON 路径")
     parser.add_argument("--out", dest="out_path", required=True, help="输出结果 JSON 路径")
     args = parser.parse_args(argv)
 
     try:
-        task = json.loads(Path(args.in_path).read_text(encoding="utf-8"))
-        action = str(task.get("action") or "plan_and_mix")
+        raw_task = json.loads(Path(args.in_path).read_text(encoding="utf-8"))
+        # 兼容 plugin_req/v1 嵌套 params 或平铺 task 结构
+        task = raw_task.get("params") if isinstance(raw_task.get("params"), dict) else raw_task
+        raw_action = args.action or raw_task.get("action") or task.get("action") or "plan_and_mix"
+        action = str(raw_action).strip().lower()
         _emit_progress(5, "init", f"开始执行 sfx_engine action={action}")
 
         if action == "list_assets":
@@ -69,6 +78,47 @@ def main(argv: list[str] | None = None) -> int:
             _write_out(args.out_path, {"ok": True, "results": items})
             return 0
 
+        if action in ("preview-5s", "preview_5s"):
+            speech_audio = task.get("speech_audio") or task.get("voice_path")
+            output_path = task.get("output_path") or task.get("out_audio_path")
+            if not speech_audio or not output_path:
+                raise ValueError("preview-5s 模式必须提供 speech_audio (或 voice_path) 与 output_path (或 out_audio_path)")
+            _emit_progress(30, "preview", "正在生成 5 秒实时混听试听音频")
+            preview_res = mixer.render_preview_5s(
+                speech_audio,
+                task.get("bgm_path"),
+                output_path,
+                start_ms=int(task.get("start_ms", 0)),
+                duration_ms=int(task.get("duration_ms", 5000)),
+                gain_mode=str(task.get("gain_mode") or "static"),
+                bgm_volume_db=float(task.get("bgm_volume_db", -18.0)) if task.get("bgm_volume_db") is not None else -18.0,
+                target_lufs=float(task.get("target_lufs", -16.0)) if task.get("target_lufs") is not None else -16.0,
+                true_peak_dbtp=float(task.get("true_peak_dbtp", -1.0)) if task.get("true_peak_dbtp") is not None else -1.0,
+                outro_fade_sec=float(task.get("outro_fade_sec", 1.2)) if task.get("outro_fade_sec") is not None else 1.2,
+                dry_windows=task.get("dry_windows"),
+                bgm_segments=task.get("bgm_segments"),
+                no_bgm=bool(task.get("no_bgm", False)),
+                bgm_mode=task.get("bgm_mode"),
+                sidechain=task.get("sidechain"),
+                macro_swell=task.get("macro_swell"),
+                work_dir=task.get("work_dir"),
+            )
+            _emit_progress(100, "done", "5 秒试听音频已生成")
+            _write_out(
+                args.out_path,
+                {
+                    "ok": True,
+                    "action": "preview-5s",
+                    "output_path": preview_res["output_path"],
+                    "measured_lufs": preview_res["measured_lufs"],
+                    "measured_tp_dbtp": preview_res["measured_tp_dbtp"],
+                    "is_silence": preview_res["is_silence"],
+                    "preview": preview_res,
+                    "warnings": [],
+                },
+            )
+            return 0
+
         result: dict[str, Any] = {"ok": True, "warnings": []}
         sfx_plan = _load_json_or_path(task.get("sfx_plan"))
 
@@ -79,6 +129,9 @@ def main(argv: list[str] | None = None) -> int:
             overlay_spec = _load_json_or_path(task.get("overlay_spec"))
             broll_plan = _load_json_or_path(task.get("broll_plan"))
             existing_plan = _load_json_or_path(task.get("existing_plan"))
+            effective_plan = _load_json_or_path(task.get("effective_plan"))
+            style_audio = _load_json_or_path(task.get("style_audio"))
+            sections = _load_json_or_path(task.get("sections"))
             managed_origins = set(task["managed_origins"]) if task.get("managed_origins") else None
             _emit_progress(25, "plan", "正在编排反吵闹音效时间轴")
             sfx_plan = planner.build_sfx_plan(
@@ -89,6 +142,14 @@ def main(argv: list[str] | None = None) -> int:
                 managed_origins=managed_origins,
                 density=str(task.get("density") or "standard"),
                 bgm=task.get("bgm"),
+                effective_plan=effective_plan if isinstance(effective_plan, dict) else None,
+                style_audio=style_audio if isinstance(style_audio, dict) else None,
+                sections=sections if isinstance(sections, dict) else None,
+                bgm_segments=task.get("bgm_segments"),
+                dry_windows=task.get("dry_windows"),
+                gain_mode=task.get("gain_mode"),
+                opening_end_ms=task.get("opening_end_ms"),
+                schema_version=task.get("schema_version"),
             )
             if task.get("sfx_plan_out"):
                 plan_out = Path(str(task["sfx_plan_out"]))
@@ -100,16 +161,19 @@ def main(argv: list[str] | None = None) -> int:
         if action in ("mix", "plan_and_mix"):
             if not isinstance(sfx_plan, dict):
                 raise ValueError("mix 模式需要有效的 sfx_plan")
-            voice_path = task.get("voice_path")
-            out_audio_path = task.get("out_audio_path")
+            voice_path = task.get("speech_audio") or task.get("voice_path")
+            out_audio_path = task.get("output_path") or task.get("out_audio_path")
             if not voice_path or not out_audio_path:
-                raise ValueError("mix 模式必须提供 voice_path 与 out_audio_path")
-            _emit_progress(65, "mix", "正在预混音效总线并执行 BGM 侧链混音与 ebur128 复测")
+                raise ValueError("mix 模式必须提供 speech_audio (或 voice_path) 与 output_path (或 out_audio_path)")
+            raw_target_dur = task.get("target_duration_ms", task.get("duration_ms"))
+            target_duration_ms = int(raw_target_dur) if raw_target_dur is not None else None
+            _emit_progress(65, "mix", "正在预混音效总线并执行多段 BGM 终混与 ebur128 复测")
             mix_res = mixer.mix_audio_master(
                 voice_path,
                 sfx_plan,
                 out_audio_path,
                 work_dir=task.get("work_dir"),
+                target_duration_ms=target_duration_ms,
             )
             sfx_plan["post_mix_verification"] = mix_res["post_mix_verification"]
             if task.get("sfx_plan_out"):
@@ -117,6 +181,9 @@ def main(argv: list[str] | None = None) -> int:
                 plan_out.parent.mkdir(parents=True, exist_ok=True)
                 plan_out.write_text(json.dumps(sfx_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             result["mix"] = mix_res
+            result["output_path"] = mix_res["output_path"]
+            result["measured_lufs"] = mix_res["measured_lufs"]
+            result["measured_tp_dbtp"] = mix_res["measured_tp_dbtp"]
             result["sfx_plan"] = sfx_plan
 
         _emit_progress(100, "done", "sfx_engine 执行完成")

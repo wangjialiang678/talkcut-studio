@@ -1,0 +1,185 @@
+{
+  "schema": "talkcut.style_pack/v1",
+  "pack_id": "signature-interview-v1",
+  "name": "访谈旗舰 · 朝白章节 × 中欧导播 × 毛玻璃盖章",
+  "display_name": "访谈旗舰 · 朝白章节 × 中欧导播 × 毛玻璃盖章",
+  "version": "1.0.0",
+  "description": "主推旗舰访谈模板：冷开场金句前置 + 正片朝白金色章节进度条 + 中欧刘擎×Joan 锁画幅三镜循环导播与人物抬头 + 模板1&3大号清晰字幕（硬禁止逐词弹跳） + 毛玻璃开场卡/盖章冲击动效与分幕宏推干声窗配乐。",
+  "compatible_scenes": [
+    "multi-person-interview",
+    "solo-talking-head",
+    "keynote-clip",
+    "story-vlog"
+  ],
+  "preview_meta": {
+    "badge": "主推旗舰",
+    "tagline": "朝白金色章节条 + 刘擎×Joan 导播与人物抬头 + 模板1&3大字字幕 + 毛玻璃开场卡与盖章冲击",
+    "accent_hex": "#24CDFB",
+    "chapter_hex": "#F5C451",
+    "summary_chips": [
+      "朝白金色章节条",
+      "刘擎×Joan 锁画幅导播",
+      "毛玻璃开场卡 & 人物抬头",
+      "大字描边字幕 · 禁弹跳",
+      "分幕宏推 & 盖章拟音"
+    ]
+  },
+  "defaults": {
+    "visual": {
+      "scrim_enabled": false,
+      "progress_bar_enabled": true,
+      "progress_bar_style": "chaobai_gold",
+      "progress_bar_appear_section": "body",
+      "title_appear_section": "body",
+      "title_delay_s": 0.6,
+      "title_hold_s": null,
+      "title_style": "editorial_frameless",
+      "subtitle_backdrop": "none",
+      "safe_area_9_16": {
+        "x_min": 0.05,
+        "x_max": 0.85,
+        "y_min": 0.08,
+        "y_max": 0.78
+      }
+    },
+    "typography": {
+      "font_family_title": "Songti SC",
+      "font_family_subtitle": "Songti SC",
+      "font_family_subhead": "PingFang SC",
+      "font_weight": "bold",
+      "title_size_16_9": 62,
+      "title_size_9_16": 74,
+      "subhead_size_16_9": 30,
+      "subhead_size_9_16": 36,
+      "subtitle_size_16_9": 70,
+      "subtitle_size_9_16": 88,
+      "subtitle_color": "#FFFFFF",
+      "keyword_highlight_enabled": true,
+      "keyword_highlight_color": "#F5C451",
+      "secondary_accent_color": "#2EC9F3",
+      "subtitle_fade_ms": 120,
+      "subtitle_polish_enabled": true,
+      "word_karaoke_enabled": false
+    },
+    "camera": {
+      "jump_cut_zoom": false,
+      "jump_cut_zoom_mode": "off",
+      "zoom_scale": 1.0,
+      "respect_picture_locked": true,
+      "tripod_lock": true,
+      "precut_lead_ms": [40, 220],
+      "three_shot_cycle": true
+    },
+    "broll": {
+      "density": "sparse",
+      "placement": "letterbox_blur",
+      "vertical_framing": "letterbox_blur",
+      "vertical_bottom_y": 0.6,
+      "broll_letterbox_y_bottom": 0.6
+    },
+    "pacing": {
+      "pause_retention": "reflective",
+      "cold_open_enabled": true,
+      "hook_first_enabled": true,
+      "cold_open_max_s": 20.0,
+      "tail_pad_s": 1.0,
+      "tail_fade_out_s": 0.6,
+      "body_transition": "hard_cut"
+    },
+    "overlay": {
+      "backend": "hyperframes",
+      "auto_overlay_enabled": true,
+      "forbidden_overlay_types": ["wordKaraoke"],
+      "auto_overlay_rules": {
+        "opening_frosted_title": {
+          "enabled": false,
+          "frosted_backdrop": true,
+          "appear_section": "body",
+          "delay_s": 0.6,
+          "duration_s": 4.8,
+          "blur_sigma": 18,
+          "tint_rgba": "rgba(18,22,30,0.42)"
+        },
+        "lower_third": {
+          "enabled": true,
+          "frosted_backdrop": true,
+          "y_ratio": 0.57,
+          "duration_s": 5.5,
+          "max_per_speaker": 1
+        },
+        "opening_hook_pop": {
+          "enabled": true,
+          "event_type": "popIn",
+          "accent_color": "#2EC9F3",
+          "max_count": 2
+        },
+        "body_keypoint_slam": {
+          "enabled": true,
+          "event_type": "slam",
+          "accent_color": "#F5C451",
+          "min_gap_s": 45,
+          "max_count": 3
+        }
+      }
+    },
+    "motion": {
+      "auto_overlay_enabled": true,
+      "forbidden_overlay_types": ["wordKaraoke"],
+      "frosted_backdrop_mode": "ffmpeg_local_blur",
+      "opening_transition": "short_blur",
+      "body_transition": "hard_cut"
+    },
+    "audio": {
+      "gain_mode": "macro_swell",
+      "ducking_mode": "macro_swell",
+      "bgm_mode": "segmented",
+      "dry_windows_enabled": true,
+      "overlay_sfx_enabled": true,
+      "transition_whoosh_scope": "opening_only",
+      "target_lufs": -14.0,
+      "true_peak_dbtp": -1.0,
+      "outro_fade_sec": 1.2,
+      "outro_fade_s": 1.2,
+      "sfx_event_map": {
+        "opening_hook": "whoosh_soft",
+        "editorialHook": "whoosh_soft",
+        "editorial_hook": "whoosh_soft",
+        "chapter_start": "chapter_chime",
+        "slam": "stamp_thud",
+        "stamp": "impact_sub",
+        "popIn": "pop_soft",
+        "lowerThird": "pop_soft"
+      }
+    }
+  },
+  "section_overrides": {
+    "opening": {
+      "visual": {
+        "title_visible": false,
+        "progress_bar_visible": false,
+        "short_blur_transition": true
+      },
+      "audio": {
+        "transition_whoosh_enabled": true,
+        "overlay_sfx_enabled": true
+      },
+      "pacing": {
+        "transition": "short_blur"
+      }
+    },
+    "body": {
+      "visual": {
+        "title_visible": true,
+        "progress_bar_visible": true,
+        "short_blur_transition": false
+      },
+      "audio": {
+        "transition_whoosh_enabled": false,
+        "overlay_sfx_enabled": true
+      },
+      "pacing": {
+        "transition": "hard_cut"
+      }
+    }
+  }
+}

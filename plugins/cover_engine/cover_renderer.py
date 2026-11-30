@@ -441,6 +441,49 @@ def _compose_cutout_poster(
     return canvas, actual_scale
 
 
+_PLACEHOLDER_SERIES_NAMES: frozenset[str] = frozenset(
+    {
+        "",
+        "[留空]",
+        "留空",
+        "none",
+        "null",
+        "default",
+        "default brand",
+        "默认品牌",
+        "默认品牌配置",
+    }
+)
+
+
+def _is_placeholder_cover_label(value: Any) -> bool:
+    if value is None:
+        return True
+    cleaned = str(value).strip()
+    return cleaned.lower() in _PLACEHOLDER_SERIES_NAMES
+
+
+def _resolve_series_name(cover_spec: Mapping[str, Any], brand_profile: Mapping[str, Any]) -> str:
+    """解析封面底栏文案：若 footer/series_name 显式为空或 [留空]，或品牌名为「默认品牌配置」，直接隐藏底栏。"""
+
+    if "footer" in cover_spec:
+        raw_footer = cover_spec.get("footer")
+        if _is_placeholder_cover_label(raw_footer):
+            return ""
+        return str(raw_footer).strip()
+
+    if "series_name" in cover_spec:
+        raw_series = cover_spec.get("series_name")
+        if _is_placeholder_cover_label(raw_series):
+            return ""
+        return str(raw_series).strip()
+
+    raw_brand = brand_profile.get("display_name")
+    if _is_placeholder_cover_label(raw_brand):
+        return ""
+    return str(raw_brand).strip()
+
+
 def _draw_typography_and_strip(
     canvas: Any,
     layout: Mapping[str, Any],
@@ -468,7 +511,8 @@ def _draw_typography_and_strip(
     if not small_lines and not accent_lines:
         fallback_title = str(cover_spec.get("title") or "AI 视频精剪实战").strip()
         accent_lines = [fallback_title]
-    tag_pill = str(cover_spec.get("tag_pill") or "").strip()
+    raw_tag_pill = cover_spec.get("tag_pill")
+    tag_pill = "" if _is_placeholder_cover_label(raw_tag_pill) else str(raw_tag_pill).strip()
 
     # 2x 超采样图层绘制艺术字
     ss = 2
@@ -556,13 +600,9 @@ def _draw_typography_and_strip(
     downsampled = layer.resize((w, h), Image.Resampling.LANCZOS)
     canvas.alpha_composite(downsampled)
 
-    # 绘制系列锚点条 SeriesStrip（严格停靠在 safe_bottom 之上）
+    # 绘制系列锚点条 SeriesStrip（严格停靠在 safe_bottom 之上；留空/占位默认品牌名直接隐藏底栏）
     sx0, sy0, sx1, sy1 = layout["series_strip_box"]
-    series_name = str(
-        cover_spec.get("series_name")
-        or brand_profile.get("display_name")
-        or ""
-    ).strip()
+    series_name = _resolve_series_name(cover_spec, brand_profile)
     logo_path = watermark.get("logo_path") or brand_profile.get("logo_path")
     if series_name or (logo_path and Path(str(logo_path)).is_file()):
         strip_draw = ImageDraw.Draw(canvas)

@@ -19,8 +19,11 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import html
+import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from typing import Any
 
 from ..contracts import atomic_write_json, canonical_sha256, file_sha256, read_json
@@ -29,10 +32,15 @@ from ..contracts import atomic_write_json, canonical_sha256, file_sha256, read_j
 COPY_STATUS_PENDING = "needs-user-review"
 COPY_STATUS_CONFIRMED = "user-confirmed"
 EXPLICIT_EMPTY_MARKER = "[留空]"
+_SUBTITLE_DIFF_START_MARKER = "<!-- subtitle-polish-diff:start -->"
+_SUBTITLE_DIFF_END_MARKER = "<!-- subtitle-polish-diff:end -->"
+_SUBTITLE_DIFF_HEADING_PREFIX = "展示字幕自动精校对比"
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _BASE_SHA_RE = re.compile(r"<!--\s*base-sha256:\s*([0-9a-fA-F]{16,64})\s*-->")
 _STATUS_RE = re.compile(r"<!--\s*copy-status:\s*([a-zA-Z0-9_-]+)\s*-->")
+_SUBTITLE_POLISHED_SHA_RE = re.compile(r"<!--\s*subtitle-polished-sha256:\s*([0-9a-fA-F]{16,64})\s*-->")
+_OVERLAY_COPY_SHA_RE = re.compile(r"<!--\s*overlay-copy-sha256:\s*([0-9a-fA-F]{16,64})\s*-->")
 _TIME_WINDOW_RE = re.compile(
     r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*[-–—~]\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*$"
 )
@@ -42,11 +50,12 @@ _FONT_SIZE_KEY_RE = re.compile(r"^font_sizes\.([a-zA-Z0-9_]+)$")
 
 # 不同动效 kind 抽取进编订表的文案字段及可选字数上限
 _OVERLAY_TEXT_FIELDS: dict[str, tuple[tuple[str, str, int | None], ...]] = {
+    "frostedTitleCard": (("title", "开场毛玻璃主标题", 36), ("subtitle", "开场毛玻璃副标题", 48), ("badge", "开场毛玻璃标签", 16)),
     "slam": (("text", "冲击大字", 8), ("subtext", "冲击副文", 24)),
     "stamp": (("label", "盖章印文", 10), ("text", "盖章印文", 10)),
     "qaCard": (("question", "提问卡问题", 42), ("badge", "提问卡角标", 12)),
     "lowerThird": (("name", "人名条姓名", 16), ("title", "人名条职务", 28), ("org", "人名条机构", 24)),
-    "chapterCard": (("title", "章节卡主标题", 24), ("subtitle", "章节卡副标题", 36)),
+    "chapterCard": (("title", "章节卡主标题", 24), ("subtitle", "章节卡副标题", 36), ("badge", "章节卡标签", 16)),
     "dataCounter": (("label", "数据卡说明", 24), ("prefix", "数据前缀", 8), ("suffix", "数据后缀", 8)),
     "graphicCard": (("title", "图解卡标题", 28), ("footnote", "图解卡脚注", 40)),
     "popIn": (("text", "弹出字幕", 36),),
@@ -111,6 +120,57 @@ def parse_time_window_ms(window_text: str) -> tuple[int, int]:
     if end_s <= start_s:
         raise ValueError(f"时间窗起止倒挂: {window_text!r}")
     return start_s * 1000, end_s * 1000
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dst.parent,
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            with src.open("rb") as rfp:
+                shutil.copyfileobj(rfp, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dst)
+        tmp_path = None
+        return dst
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def compute_overlay_copy_sha256(overlay_spec: Mapping[str, Any] | None) -> str | None:
+    """计算 Track B 动效可见文案的内容哈希（与画幅坐标解耦，专用于 Gate 2 防文案漂移校验）。"""
+
+    if not isinstance(overlay_spec, Mapping):
+        return None
+    rows: list[dict[str, Any]] = []
+    for ev in overlay_spec.get("events") or []:
+        if not isinstance(ev, Mapping):
+            continue
+        eid = str(ev.get("event_id") or "").strip()
+        kind = str(ev.get("kind") or "").strip()
+        payload = ev.get("payload")
+        if not eid or not isinstance(payload, Mapping):
+            continue
+        fields: dict[str, str] = {}
+        for field_name, _label, _max_chars in _OVERLAY_TEXT_FIELDS.get(kind, ()):
+            raw_v = payload.get(field_name)
+            if raw_v is not None and str(raw_v).strip():
+                fields[field_name] = str(raw_v).strip()
+        if fields:
+            rows.append({"event_id": eid, "kind": kind, "fields": fields})
+    if not rows:
+        return None
+    rows.sort(key=lambda r: (r["event_id"], r["kind"]))
+    return canonical_sha256({"overlay_copy": rows})
 
 
 def compute_base_spec_sha256(
@@ -210,7 +270,7 @@ def _extract_rows_for_clip(
                 continue
             field_specs = _OVERLAY_TEXT_FIELDS.get(kind, ())
             for field_name, zh_label, max_chars in field_specs:
-                if field_name in payload and payload[field_name] is not None:
+                if field_name in payload and payload[field_name] is not None and str(payload[field_name]).strip():
                     limit_note = f"（≤{max_chars}字）" if max_chars else ""
                     rows.append(
                         (
@@ -251,10 +311,13 @@ def generate_copy_sheet_markdown(
     overlay_spec: Mapping[str, Any] | None = None,
     srt_rel_path: str | None = None,
     status: str = COPY_STATUS_PENDING,
+    subtitle_polish_diff_md: str | None = None,
+    subtitle_polished_sha256: str | None = None,
 ) -> str:
-    """生成 Gate 2 `画面文字编订.md`（纯文本 Markdown，支持单切片或批量多切片）。"""
+    """生成 Gate 2 `画面文字编订.md`（纯文本 Markdown，支持单切片或批量多切片，并附带字幕精校与动效文案校验头）。"""
 
     base_sha = compute_base_spec_sha256(polish_spec, overlay_spec=overlay_spec)
+    ov_copy_sha = compute_overlay_copy_sha256(overlay_spec)
     _, clips = _normalize_clips_bundle(polish_spec)
 
     lines: list[str] = [
@@ -266,8 +329,12 @@ def generate_copy_sheet_markdown(
         "",
         f"<!-- base-sha256: {base_sha} -->",
         f"<!-- copy-status: {status} -->",
-        "",
     ]
+    if isinstance(subtitle_polished_sha256, str) and subtitle_polished_sha256.strip():
+        lines.append(f"<!-- subtitle-polished-sha256: {subtitle_polished_sha256.strip()} -->")
+    if isinstance(ov_copy_sha, str) and ov_copy_sha.strip():
+        lines.append(f"<!-- overlay-copy-sha256: {ov_copy_sha.strip()} -->")
+    lines.append("")
 
     for idx, clip in enumerate(clips, start=1):
         clip_id = str(clip.get("clip_id") or clip.get("cut_name") or f"clip_{idx:02d}")
@@ -285,6 +352,12 @@ def generate_copy_sheet_markdown(
             lines.append(f"| `{key}` | {escape_md_cell(label)} | {escape_md_cell(val)} |")
         lines.append("")
 
+    if isinstance(subtitle_polish_diff_md, str) and subtitle_polish_diff_md.strip():
+        lines.append(_SUBTITLE_DIFF_START_MARKER)
+        lines.append(subtitle_polish_diff_md.strip())
+        lines.append(_SUBTITLE_DIFF_END_MARKER)
+        lines.append("")
+
     return "\n".join(lines)
 
 
@@ -294,14 +367,29 @@ def export_copy_sheet(
     *,
     overlay_spec: Mapping[str, Any] | None = None,
     srt_rel_path: str | None = None,
+    subtitle_polish_diff_md: str | None = None,
+    subtitle_polished_srt_path: str | Path | None = None,
+    subtitle_polished_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """生成并落盘 `画面文字编订.md`，返回路径、基准哈希与内容哈希。"""
+    """生成并落盘 `画面文字编订.md`，返回路径、基准哈希与精校字幕/动效文案哈希。"""
+
+    resolved_psrt_sha = subtitle_polished_sha256
+    if not resolved_psrt_sha and subtitle_polished_srt_path is not None:
+        p_srt = Path(subtitle_polished_srt_path)
+        if p_srt.is_file():
+            resolved_psrt_sha = file_sha256(p_srt)
+    if not resolved_psrt_sha and isinstance(subtitle_polish_diff_md, str) and subtitle_polish_diff_md.strip():
+        sibling_psrt = Path(out_path).with_name("subtitle_polished.srt")
+        if sibling_psrt.is_file():
+            resolved_psrt_sha = file_sha256(sibling_psrt)
 
     md_text = generate_copy_sheet_markdown(
         polish_spec,
         overlay_spec=overlay_spec,
         srt_rel_path=srt_rel_path,
         status=COPY_STATUS_PENDING,
+        subtitle_polish_diff_md=subtitle_polish_diff_md,
+        subtitle_polished_sha256=resolved_psrt_sha,
     )
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -310,6 +398,8 @@ def export_copy_sheet(
         "path": str(target),
         "base_sha256": compute_base_spec_sha256(polish_spec, overlay_spec=overlay_spec),
         "copy_sheet_sha256": file_sha256(target),
+        "subtitle_polished_sha256": resolved_psrt_sha,
+        "overlay_copy_sha256": compute_overlay_copy_sha256(overlay_spec),
         "status": COPY_STATUS_PENDING,
     }
 
@@ -350,20 +440,41 @@ def parse_copy_sheet(markdown_text: str) -> dict[str, Any]:
 
     sha_match = _BASE_SHA_RE.search(markdown_text)
     status_match = _STATUS_RE.search(markdown_text)
+    psrt_sha_match = _SUBTITLE_POLISHED_SHA_RE.search(markdown_text)
+    ov_copy_sha_match = _OVERLAY_COPY_SHA_RE.search(markdown_text)
     base_sha = sha_match.group(1).lower() if sha_match else None
     copy_status = status_match.group(1).strip() if status_match else None
+    subtitle_polished_sha = psrt_sha_match.group(1).lower() if psrt_sha_match else None
+    overlay_copy_sha = ov_copy_sha_match.group(1).lower() if ov_copy_sha_match else None
 
     clips: dict[str, dict[str, str]] = {}
     current_clip: str | None = None
     in_table = False
+    in_ignored_section = False
 
     for raw_line in markdown_text.splitlines():
         line = raw_line.strip()
+        if line == _SUBTITLE_DIFF_START_MARKER:
+            in_ignored_section = True
+            in_table = False
+            continue
+        if line == _SUBTITLE_DIFF_END_MARKER:
+            in_ignored_section = False
+            in_table = False
+            continue
         if line.startswith("## "):
-            current_clip = line[3:].strip()
+            heading = line[3:].strip()
+            if heading.startswith(_SUBTITLE_DIFF_HEADING_PREFIX):
+                in_ignored_section = True
+                in_table = False
+                continue
+            in_ignored_section = False
+            current_clip = heading
             if current_clip not in clips:
                 clips[current_clip] = {}
             in_table = False
+            continue
+        if in_ignored_section:
             continue
 
         if not line.startswith("|"):
@@ -395,6 +506,8 @@ def parse_copy_sheet(markdown_text: str) -> dict[str, Any]:
     return {
         "base_sha256": base_sha,
         "copy_status": copy_status,
+        "subtitle_polished_sha256": subtitle_polished_sha,
+        "overlay_copy_sha256": overlay_copy_sha,
         "clips": clips,
         "sheet_sha256": hashlib.sha256(markdown_text.encode("utf-8")).hexdigest(),
     }
@@ -600,10 +713,12 @@ def apply_copy_sheet(
     accept_default: bool = False,
     overlay_spec_path: str | Path | None = None,
     srt_path: str | Path | None = None,
+    polished_srt_path: str | Path | None = None,
+    polish_diff_path: str | Path | None = None,
     brand_profile: Mapping[str, Any] | None = None,
     compiled_out_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """执行 Gate 2 锁版回写：校验哈希与确认门禁、绝不覆写草稿、写出 `polish_spec.compiled.json`。"""
+    """执行 Gate 2 锁版回写：校验哈希与确认门禁、冻结精校字幕与动效文案快照、绝不覆写草稿。"""
 
     approval_clean = (approval or "").strip()
     if not approval_clean:
@@ -620,15 +735,36 @@ def apply_copy_sheet(
     if not isinstance(raw_spec, Mapping):
         raise CopySheetError("polish_spec.json 根节点必须为 JSON 对象")
 
+    sheet_text = sheet_file.read_text(encoding="utf-8")
+    parsed = parse_copy_sheet(sheet_text)
+
     overlay_file = Path(overlay_spec_path) if overlay_spec_path is not None else None
     raw_overlay: dict[str, Any] | None = None
     if overlay_file is not None and overlay_file.is_file():
         loaded_ov = read_json(overlay_file)
         if isinstance(loaded_ov, dict):
             raw_overlay = loaded_ov
-
-    sheet_text = sheet_file.read_text(encoding="utf-8")
-    parsed = parse_copy_sheet(sheet_text)
+    elif overlay_file is None:
+        # 自动探测同目录 overlay_spec.json（当编订表含 overlay.* 行或 base-sha256 与其匹配时一并纳入锁版）
+        sibling_ov = spec_file.with_name("overlay_spec.json")
+        if sibling_ov.is_file():
+            try:
+                cand_ov = read_json(sibling_ov)
+            except (OSError, ValueError):
+                cand_ov = None
+            if isinstance(cand_ov, dict):
+                sheet_has_overlay_rows = any(
+                    k.startswith("overlay.")
+                    for fields in parsed["clips"].values()
+                    for k in fields
+                )
+                matches_with_ov = (
+                    parsed["base_sha256"] is not None
+                    and compute_base_spec_sha256(raw_spec, overlay_spec=cand_ov) == parsed["base_sha256"]
+                )
+                if sheet_has_overlay_rows or matches_with_ov:
+                    overlay_file = sibling_ov
+                    raw_overlay = cand_ov
 
     # 1. 校验 base-sha256 防止上游变更后错套旧表
     expected_base_sha = compute_base_spec_sha256(raw_spec, overlay_spec=raw_overlay)
@@ -638,6 +774,34 @@ def apply_copy_sheet(
         raise CopySheetError(
             f"base-sha256 漂移拦截：编订表基于 {parsed['base_sha256'][:12]}，当前 polish_spec 为 {expected_base_sha[:12]}，请重新导出编订表"
         )
+
+    # 1b. 校验精校字幕哈希（若编订表记录了 subtitle-polished-sha256 则拦截导出后的漂移）
+    cand_psrt = (
+        Path(polished_srt_path)
+        if polished_srt_path is not None
+        else spec_file.with_name("subtitle_polished.srt")
+    )
+    if not cand_psrt.is_file():
+        cand_psrt = None
+    cand_pdiff = (
+        Path(polish_diff_path)
+        if polish_diff_path is not None
+        else spec_file.with_name("subtitle_polish_diff.json")
+    )
+    if not cand_pdiff.is_file():
+        cand_pdiff = None
+
+    if parsed.get("subtitle_polished_sha256"):
+        if cand_psrt is None:
+            raise CopySheetError(
+                "精校字幕漂移拦截：编订表包含 subtitle-polished-sha256 但同目录缺少 subtitle_polished.srt，请重新导出编订表"
+            )
+        actual_psrt_sha = file_sha256(cand_psrt)
+        if actual_psrt_sha != parsed["subtitle_polished_sha256"]:
+            raise CopySheetError(
+                f"精校字幕漂移拦截：编订表基于 {parsed['subtitle_polished_sha256'][:12]}，"
+                f"当前 subtitle_polished.srt 为 {actual_psrt_sha[:12]}，请重新导出编订表"
+            )
 
     # 2. 校验 copy-status 门禁（沉默不是同意）
     status = parsed["copy_status"]
@@ -696,6 +860,68 @@ def apply_copy_sheet(
     else:
         compiled_payload = compiled_clips[0]
 
+    # 严禁覆盖原始 polish_spec.json：输出到 polish_spec.compiled.json
+    dest_compiled = (
+        Path(compiled_out_path)
+        if compiled_out_path is not None
+        else spec_file.with_name("polish_spec.compiled.json")
+    )
+    if dest_compiled.resolve() == spec_file.resolve():
+        raise CopySheetError("禁止覆盖原始草稿 polish_spec.json，请输出至独立编译文件 polish_spec.compiled.json")
+
+    # 冻结 Gate 2 锁版快照：精校字幕 + 自动/手工动效规格副本（防止渲染阶段文案漂移）
+    locked_srt_dst = dest_compiled.with_name("subtitle_polished.locked.srt")
+    locked_diff_dst = dest_compiled.with_name("subtitle_polish_diff.locked.json")
+    locked_ov_dst = dest_compiled.with_name("overlay_spec.locked.json")
+
+    locked_psrt_sha: str | None = None
+    locked_psrt_rel: str | None = None
+    if cand_psrt is not None and cand_psrt.is_file():
+        _atomic_copy_file(cand_psrt, locked_srt_dst)
+        locked_psrt_sha = file_sha256(locked_srt_dst)
+        locked_psrt_rel = locked_srt_dst.name
+    elif locked_srt_dst.exists():
+        locked_srt_dst.unlink(missing_ok=True)
+
+    locked_pdiff_rel: str | None = None
+    if cand_pdiff is not None and cand_pdiff.is_file():
+        _atomic_copy_file(cand_pdiff, locked_diff_dst)
+        locked_pdiff_rel = locked_diff_dst.name
+    elif locked_diff_dst.exists():
+        locked_diff_dst.unlink(missing_ok=True)
+
+    locked_ov_rel: str | None = None
+    locked_ov_sha: str | None = None
+    locked_ov_copy_sha: str | None = None
+    if final_overlay is not None:
+        atomic_write_json(locked_ov_dst, final_overlay)
+        locked_ov_rel = locked_ov_dst.name
+        locked_ov_sha = file_sha256(locked_ov_dst)
+        locked_ov_copy_sha = compute_overlay_copy_sha256(final_overlay)
+    elif locked_ov_dst.exists():
+        locked_ov_dst.unlink(missing_ok=True)
+
+    raw_sp_flag = compiled_payload.get("subtitle_polish_enabled")
+    if locked_psrt_sha is not None:
+        sp_explicit_state = "enabled"
+    elif raw_sp_flag is False:
+        sp_explicit_state = "disabled"
+    else:
+        sp_explicit_state = "unspecified"
+
+    gate2_snapshot: dict[str, Any] = {
+        "subtitle_polish_enabled": bool(locked_psrt_sha is not None),
+        "subtitle_polish_explicit_state": sp_explicit_state,
+        "subtitle_polished_srt_rel_path": locked_psrt_rel,
+        "subtitle_polished_sha256": locked_psrt_sha,
+        "subtitle_polish_diff_rel_path": locked_pdiff_rel,
+        "overlay_spec_locked_rel_path": locked_ov_rel,
+        "overlay_spec_sha256": locked_ov_sha,
+        "overlay_copy_sha256": locked_ov_copy_sha,
+        "style_pack": compiled_payload.get("style_pack"),
+        "effective_plan_sha256": compiled_payload.get("effective_plan_sha256"),
+    }
+
     compiled_payload["base_spec_sha256"] = expected_base_sha
     compiled_payload["copy_sheet_sha256"] = sheet_sha
     compiled_payload["srt_sha256"] = srt_sha
@@ -706,15 +932,7 @@ def apply_copy_sheet(
         "confirmed_at": confirmed_at,
     }
     compiled_payload["copy_audit"] = audit
-
-    # 严禁覆盖原始 polish_spec.json：输出到 polish_spec.compiled.json
-    dest_compiled = (
-        Path(compiled_out_path)
-        if compiled_out_path is not None
-        else spec_file.with_name("polish_spec.compiled.json")
-    )
-    if dest_compiled.resolve() == spec_file.resolve():
-        raise CopySheetError("禁止覆盖原始草稿 polish_spec.json，请输出至独立编译文件 polish_spec.compiled.json")
+    compiled_payload["gate2_snapshot"] = gate2_snapshot
 
     atomic_write_json(dest_compiled, compiled_payload)
 
@@ -728,6 +946,9 @@ def apply_copy_sheet(
         "copy_sheet_sha256": sheet_sha,
         "base_spec_sha256": expected_base_sha,
         "srt_sha256": srt_sha,
+        "subtitle_polished_sha256": locked_psrt_sha,
+        "overlay_copy_sha256": locked_ov_copy_sha,
+        "gate2_snapshot": gate2_snapshot,
         "copy_confirmation": "confirmed",
         "copy_approval": compiled_payload["copy_approval"],
         "copy_audit": audit,
@@ -737,8 +958,12 @@ def apply_copy_sheet(
 def verify_copy_confirmation(
     compiled_spec_path: str | Path,
     sheet_path: str | Path | None = None,
+    *,
+    expected_subtitle_polished_sha256: str | None = None,
+    expected_overlay_copy_sha256: str | None = None,
+    check_snapshot_files: bool = True,
 ) -> dict[str, Any]:
-    """供 `pe polish render` 渲染前核验 Gate 2 锁版是否有效（未锁版或被篡改则阻断）。"""
+    """供 `pe polish render` 渲染前核验 Gate 2 锁版及冻结快照是否有效（未锁版或被篡改/漂移则阻断）。"""
 
     cpath = Path(compiled_spec_path)
     if not cpath.is_file():
@@ -770,6 +995,70 @@ def verify_copy_confirmation(
                 "copy_sheet_sha256": actual_sha,
             }
 
+    snapshot = data.get("gate2_snapshot") if isinstance(data.get("gate2_snapshot"), Mapping) else None
+    if snapshot is not None and check_snapshot_files:
+        locked_srt_rel = snapshot.get("subtitle_polished_srt_rel_path")
+        locked_srt_sha = snapshot.get("subtitle_polished_sha256")
+        if isinstance(locked_srt_rel, str) and locked_srt_rel.strip() and isinstance(locked_srt_sha, str) and locked_srt_sha.strip():
+            locked_srt_file = cpath.parent / locked_srt_rel
+            if not locked_srt_file.is_file():
+                return {
+                    "status": "stale",
+                    "ok": False,
+                    "reason": f"Gate 2 锁定精校字幕快照缺失 ({locked_srt_rel})，请重新执行 pe polish copy apply",
+                    "copy_sheet_sha256": recorded_sha or None,
+                }
+            if file_sha256(locked_srt_file) != locked_srt_sha:
+                return {
+                    "status": "stale",
+                    "ok": False,
+                    "reason": "Gate 2 锁定精校字幕快照在锁版后被篡改，请重新执行 pe polish copy apply",
+                    "copy_sheet_sha256": recorded_sha or None,
+                }
+
+        locked_ov_rel = snapshot.get("overlay_spec_locked_rel_path")
+        locked_ov_copy_sha = snapshot.get("overlay_copy_sha256")
+        if isinstance(locked_ov_rel, str) and locked_ov_rel.strip() and isinstance(locked_ov_copy_sha, str) and locked_ov_copy_sha.strip():
+            locked_ov_file = cpath.parent / locked_ov_rel
+            if not locked_ov_file.is_file():
+                return {
+                    "status": "stale",
+                    "ok": False,
+                    "reason": f"Gate 2 锁定动效文案快照缺失 ({locked_ov_rel})，请重新执行 pe polish copy apply",
+                    "copy_sheet_sha256": recorded_sha or None,
+                }
+            try:
+                loaded_locked_ov = read_json(locked_ov_file)
+            except (OSError, ValueError):
+                loaded_locked_ov = None
+            if compute_overlay_copy_sha256(loaded_locked_ov if isinstance(loaded_locked_ov, Mapping) else None) != locked_ov_copy_sha:
+                return {
+                    "status": "stale",
+                    "ok": False,
+                    "reason": "Gate 2 锁定动效文案快照在锁版后被篡改，请重新执行 pe polish copy apply",
+                    "copy_sheet_sha256": recorded_sha or None,
+                }
+
+    if expected_subtitle_polished_sha256 is not None and snapshot is not None:
+        locked_srt_sha = snapshot.get("subtitle_polished_sha256")
+        if locked_srt_sha != expected_subtitle_polished_sha256:
+            return {
+                "status": "stale",
+                "ok": False,
+                "reason": "渲染期精校字幕内容与 Gate 2 锁版快照不一致，请重新导出并确认 画面文字编订.md",
+                "copy_sheet_sha256": recorded_sha or None,
+            }
+
+    if expected_overlay_copy_sha256 is not None and snapshot is not None:
+        locked_ov_copy_sha = snapshot.get("overlay_copy_sha256")
+        if locked_ov_copy_sha != expected_overlay_copy_sha256:
+            return {
+                "status": "stale",
+                "ok": False,
+                "reason": "渲染期 Track B 动效文案与 Gate 2 锁版快照不一致，请重新导出并确认 画面文字编订.md",
+                "copy_sheet_sha256": recorded_sha or None,
+            }
+
     audit = data.get("copy_audit") if isinstance(data.get("copy_audit"), Mapping) else {}
     return {
         "status": "confirmed",
@@ -779,6 +1068,7 @@ def verify_copy_confirmation(
         "evidence": approval.get("evidence"),
         "visibility_firewall_pass": bool(audit.get("visibility_firewall_pass", True)),
         "cold_reader_pass": bool(audit.get("cold_reader_pass", True)),
+        "gate2_snapshot": dict(snapshot) if snapshot is not None else None,
     }
 
 
@@ -790,6 +1080,7 @@ __all__ = [
     "apply_copy_sheet",
     "audit_copy_against_brand_policy",
     "compute_base_spec_sha256",
+    "compute_overlay_copy_sha256",
     "escape_md_cell",
     "export_copy_sheet",
     "format_ms_mmss",

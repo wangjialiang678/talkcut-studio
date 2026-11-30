@@ -1,6 +1,7 @@
 # AGENTS.md — AI 编码代理架构与协作指南
 
-> 本文件供 Codex / Claude Code / Antigravity 等 AI 编程代理自动加载与执行任务。人类开发者请直接参阅 [README.md](README.md) 与 [docs/design/INDEX.md](docs/design/INDEX.md)。
+> 本文件供 Codex / Claude Code / Antigravity 等 AI 编程代理自动加载与执行任务。人类开发者请直接参阅 [README.md](README.md) 与 [docs/design/INDEX.md](docs/design/INDEX.md)。  
+> **新会话开工必读四层交棒入口**：[当前进展与起手单](docs/roadmap/current-status.md) ｜ [架构决策与防复辟日志](docs/decisions/LOG.md) ｜ [实证踩坑手册](docs/pitfalls.md) ｜ [测试素材规范](docs/test-corpus.md)
 
 ---
 
@@ -75,6 +76,8 @@ Layer 1 · 纯净零重依赖内核 (src/cutpoint_lab/)  Layer 2 · uv 隔离按
 6. `talkcut.camera_plan/v1` (`camera_plan.json`)：智能导播镜头切换时间轴。
 7. `talkcut.polish_manifest/v1` (`polish_manifest.json`)：最终渲染产物、封面、NLE 工程与验收总账。
 8. `talkcut.review_decisions/v1` (`review_decisions.json`)：Gate 3 离线看板终审人类裁决回写契约。
+9. `talkcut.multicam_sync/v1` (`multicam_sync.json`)：物理多机位扩展契约，记录音频漂移同步、分卷拼接与拓扑信息（`MULTICAM_SCHEMAS`）。
+10. `talkcut.multicam_plan/v1` (`multicam_plan.json`)：物理多机位扩展契约，记录三坐标系导播切镜决策、隐私红区与 `picture_locked` 防二次裁切守卫（`MULTICAM_SCHEMAS`）。
 
 ---
 
@@ -87,12 +90,15 @@ Layer 1 · 纯净零重依赖内核 (src/cutpoint_lab/)  Layer 2 · uv 隔离按
 # 1. 环境体检与初始化
 pe doctor --init --json
 
-# 2. talkcut 核心精剪
+# 2. talkcut 核心精剪与物理多机位导播
 pe transcribe <video.mp4> --asr-mode auto --json
 pe select <project_id> --brief "保留干货，去口癖重复" --redline --json
 pe semantic-review <project_id> --json
 pe review <project_id> --serve --open
 pe export <project_id> --json
+pe multicam sync <project_id> --angles ... --topology auto --json
+pe multicam plan <project_id> --json
+pe multicam render <project_id> --export-nle fcpxml,jianying --json
 
 # 3. video-broll 空镜编排
 pe broll plan <project_id> --density balanced --json

@@ -166,6 +166,113 @@ _HYPERFRAMES_RUNTIME_JS = r"""
   function lerp(a, b, t) { return a + (b - a) * t; }
   function easeOutCubic(t) { const u = 1 - clamp(t, 0, 1); return 1 - u * u * u; }
   function easeOutQuint(t) { const u = 1 - clamp(t, 0, 1); return 1 - Math.pow(u, 5); }
+  function easeOutExpo(t) { const c = clamp(t, 0, 1); return c >= 1 ? 1 : 1 - Math.pow(2, -10 * c); }
+  function easeInPower3(t) { const c = clamp(t, 0, 1); return c * c * c; }
+  function easeOutBack(t, s) {
+    const c = clamp(t, 0, 1);
+    const k = (s == null) ? 1.5 : s;
+    const u = c - 1;
+    return 1 + (k + 1) * u * u * u + k * u * u;
+  }
+
+  function visualUnits(str) {
+    let u = 0;
+    const arr = Array.from(String(str || ""));
+    for (let i = 0; i < arr.length; i++) {
+      const ch = arr[i];
+      if (/[A-Za-z0-9]/.test(ch)) u += 0.56;
+      else if (/[，,。！？!?;；：:、\s·•-]/.test(ch)) u += 0.45;
+      else u += 1.0;
+    }
+    return u;
+  }
+
+  function extractHookKeywordJs(text) {
+    const s = String(text || "").trim();
+    if (s.length < 4) return "";
+    const pats = [
+      /不(?:用|要|能|再|必|需要)[\u4e00-\u9fff]{1,4}/,
+      /\d{2,4}年(?:初|底|中|前|后)?/,
+      /\d+(?:\.\d+)?[%％倍万亿条个次年天小时月]/,
+      /[一两二三四五六七八九十百千万][条个项次种件步大][\u4e00-\u9fff]{1,3}/,
+      /[A-Za-z]{2,8}[\u4e00-\u9fff]{1,3}/,
+      /护城河|底层逻辑|分水岭|时代课题|认知升级|破局|真相|颠覆|重构|跃迁|红利|淘汰|孤独|觉醒|破茧/
+    ];
+    for (let i = 0; i < pats.length; i++) {
+      const m = s.match(pats[i]);
+      if (m && m[0]) {
+        let cand = m[0];
+        while (cand.length > 3 && "的了呢吗啊吧呀".indexOf(cand[cand.length - 1]) >= 0) {
+          cand = cand.slice(0, -1);
+        }
+        if (cand.length >= 2 && cand.length <= 5 && cand.length < s.length) return cand;
+      }
+    }
+    const subj = s.match(/^([\u4e00-\u9fffA-Za-z0-9]{2,4})(?:也是|就是|不是|才是|已经|正在|真的|其实|的|是|也|都|不)/);
+    if (subj && subj[1] && subj[1].length < s.length) return subj[1];
+    return s.length >= 5 ? s.slice(0, 2) : "";
+  }
+
+  function splitBalancedTwoLines(text, maxSingleUnits) {
+    const raw = String(text || "").trim();
+    if (!raw || visualUnits(raw) <= maxSingleUnits) return [raw];
+    // 优先在标点处切分为均衡两行（每行 >= 3 字，杜绝孤字）
+    const puncIdx = [];
+    for (let i = 2; i < raw.length - 2; i++) {
+      if ("，,、：:；;！？!? ".indexOf(raw[i]) >= 0) puncIdx.push(i);
+    }
+    if (puncIdx.length > 0) {
+      let best = puncIdx[0];
+      let bestDiff = 1e9;
+      for (let i = 0; i < puncIdx.length; i++) {
+        const idx = puncIdx[i];
+        const l1 = raw.slice(0, idx + 1).trim();
+        const l2 = raw.slice(idx + 1).trim();
+        if (l1.length < 3 || l2.length < 3) continue;
+        const diff = Math.abs(visualUnits(l1) - visualUnits(l2));
+        if (diff < bestDiff) { bestDiff = diff; best = idx; }
+      }
+      const a = raw.slice(0, best + 1).trim();
+      const b = raw.slice(best + 1).trim();
+      if (a.length >= 3 && b.length >= 3) return [a, b];
+    }
+    // 无标点时按视觉宽度中点切分，严禁劈开连续 ASCII/数字且严禁孤字
+    const chars = Array.from(raw);
+    const half = visualUnits(raw) / 2;
+    let bestPos = Math.floor(chars.length / 2);
+    let bestCost = 1e9;
+    let acc = 0;
+    for (let i = 0; i < chars.length; i++) {
+      acc += visualUnits(chars[i]);
+      const cut = i + 1;
+      if (cut < 3 || chars.length - cut < 3) continue;
+      // 严禁劈开连续数字或英文字母
+      if (/[A-Za-z0-9]/.test(chars[cut - 1]) && /[A-Za-z0-9]/.test(chars[cut])) continue;
+      // 尽量不把虚词「的/了/在/是」留在行尾或孤立行首
+      const penalty = ("的了在是和与".indexOf(chars[cut - 1]) >= 0 ? 0.35 : 0);
+      const cost = Math.abs(acc - half) + penalty;
+      if (cost < bestCost) { bestCost = cost; bestPos = cut; }
+    }
+    return [chars.slice(0, bestPos).join(""), chars.slice(bestPos).join("")];
+  }
+
+  function renderHighlightedLineHtml(lineText, hlTerms, defaultColor, isEditorial) {
+    let html = escapeHtml(lineText);
+    for (let i = 0; i < hlTerms.length; i++) {
+      const h = hlTerms[i];
+      if (!h.text) continue;
+      const esc = escapeHtml(h.text);
+      if (html.indexOf(esc) < 0) continue;
+      const spanCss = isEditorial
+        ? ("color:" + escapeHtml(h.color) + ";text-shadow:0 4px 16px rgba(0,0,0,0.86),0 0 18px rgba(46,201,243,0.22);display:inline;")
+        : ("color:" + escapeHtml(h.color) + ";display:inline-block;");
+      html = html.replace(
+        esc,
+        '<span class="hf-pop-hl" style="' + spanCss + '">' + esc + "</span>"
+      );
+    }
+    return html;
+  }
 
   // 解析二阶阻尼弹簧（与 Remotion spring() 一致，误差 < 0.002）
   function solveSpring(tSec, cfg) {
@@ -264,27 +371,96 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     const el = makeLayerWrapper(ev);
     const p = ev.payload || {};
     const st = ev.style || {};
-    const fs = Number(st.font_size || p.font_size || (CANVAS.height >= CANVAS.width ? 66 : 56));
+    const isPortrait = CANVAS.height >= CANVAS.width;
+    const isEditorial = (
+      p.role === "opening_hook" ||
+      p.craft_style === "editorial_hook" ||
+      Number(st.stroke_width) === 0
+    );
+    const text = String(p.text || "");
+    const highlights = Array.isArray(p.highlights) ? p.highlights : [];
+    const s0 = ev.start_ms / 1000;
+    const e0 = ev.end_ms / 1000;
+    const dur = Math.max(0.05, e0 - s0);
+    const baseT = el.dataset.baseTransform;
+
+    if (isEditorial) {
+      // 1:1 复刻 ref_liuqin 格 1：粗展示衬线纯白主句 + 2–5 字克制清透青蓝 #2EC9F3 关键词 + 电影级柔暗影（零死黑粗描边、零孤字折行）
+      el.style.maxWidth = "none";
+      const accent = (p.accent_color || st.accent_color || "#2EC9F3");
+      const mainCol = (p.color || st.color || "#FFFFFF");
+      const serifFont = st.font_family || THEME.title_font_family || "Songti SC";
+      const totalUnits = visualUnits(text);
+      const maxSingle = isPortrait ? 9.4 : 13.5;
+      const lines = splitBalancedTwoLines(text, maxSingle);
+      const maxLineUnits = Math.max.apply(null, lines.map(visualUnits).concat([1]));
+
+      let fs = Number(st.font_size || p.font_size || (isPortrait ? 96 : 92));
+      if (isPortrait) {
+        if (lines.length === 1) {
+          if (maxLineUnits <= 6.5) fs = Math.max(fs, 100);
+          else if (maxLineUnits <= 8.2) fs = Math.min(100, Math.max(92, fs));
+          else fs = Math.min(92, Math.max(82, Math.floor(840 / Math.max(1, maxLineUnits))));
+        } else {
+          fs = Math.min(94, Math.max(80, Math.floor(820 / Math.max(1, maxLineUnits))));
+        }
+      } else {
+        fs = Math.min(100, Math.max(76, Math.floor(1320 / Math.max(1, maxLineUnits))));
+      }
+
+      let hlTerms = highlights.map(function (h) {
+        return typeof h === "string" ? { text: h, color: accent } : { text: String(h.text || ""), color: h.color || accent };
+      }).filter(function (h) { return h.text.length > 0 && h.text.length < text.length; });
+      if (hlTerms.length === 0) {
+        const autoKw = extractHookKeywordJs(text);
+        if (autoKw) hlTerms = [{ text: autoKw, color: accent }];
+      }
+
+      const linesHtml = lines.map(function (ln) {
+        return '<div class="hf-hook-line" style="white-space:nowrap;">' +
+          renderHighlightedLineHtml(ln, hlTerms, mainCol, true) +
+          "</div>";
+      }).join("");
+
+      el.innerHTML =
+        '<div class="hf-editorial-hook" style="' +
+        "display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;" +
+        "font-family:'" + escapeHtml(serifFont) + "','Songti SC','STSong','Hiragino Mincho ProN','Noto Serif CJK SC',serif;" +
+        "font-size:" + fs + "px;font-weight:900;line-height:1.18;letter-spacing:-0.02em;text-align:center;" +
+        "color:" + escapeHtml(mainCol) + ";" +
+        'text-shadow:0 4px 16px rgba(0,0,0,0.85),0 2px 6px rgba(0,0,0,0.92),0 8px 28px rgba(0,0,0,0.52);">' +
+        linesHtml + "</div>";
+
+      const inS = Math.max(0.06, Number(p.in_ms || (ev.motion && ev.motion.in_ms) || 120) / 1000);
+      const startSc = Number(p.start_scale != null ? p.start_scale : 0.92);
+
+      return function (t) {
+        if (t < s0 || t >= e0) { el.style.display = "none"; return; }
+        const local = t - s0;
+        el.style.display = "block";
+        // 干脆利落的 3 帧弹性微放大入场（scale 0.92 -> 1.00, 120ms）
+        let scale = 1.0;
+        if (local < inS) {
+          const pIn = easeOutBack(local / inS, 1.35);
+          scale = lerp(startSc, 1.0, pIn);
+        }
+        const fadeIn = clamp(local / Math.min(0.06, inS * 0.55), 0, 1);
+        const fadeOut = calcFadeOut(local, dur, 100);
+        el.style.opacity = String(fadeIn * fadeOut);
+        el.style.transform = baseT + " scale(" + scale.toFixed(4) + ")";
+      };
+    }
+
+    const fs = Number(st.font_size || p.font_size || (isPortrait ? 66 : 56));
     const accent = st.accent_color || p.accent_color || THEME.accent || "#F5C542";
     const color = st.color || p.color || "#FFFFFF";
     const strokeW = Number(st.stroke_width != null ? st.stroke_width : 10);
     const strokeCol = st.stroke_color || "#0A0D24";
-    const text = String(p.text || "");
-    const highlights = Array.isArray(p.highlights) ? p.highlights : [];
 
-    // 切分文本为普通/高亮 span 以便高亮词独立弹跳
-    let html = escapeHtml(text);
     const hlTerms = highlights.map(function (h) {
       return typeof h === "string" ? { text: h, color: accent } : { text: String(h.text || ""), color: h.color || accent };
     }).filter(function (h) { return h.text.length > 0; });
-
-    hlTerms.forEach(function (h) {
-      const esc = escapeHtml(h.text);
-      html = html.replace(
-        esc,
-        '<span class="hf-pop-hl" style="color:' + escapeHtml(h.color) + ';display:inline-block;">' + esc + "</span>"
-      );
-    });
+    const html = renderHighlightedLineHtml(text, hlTerms, color, false);
 
     el.innerHTML =
       '<div class="hf-popin-box" style="' +
@@ -293,10 +469,6 @@ _HYPERFRAMES_RUNTIME_JS = r"""
       'text-shadow:0 6px 14px rgba(0,0,0,0.45);max-width:780px;word-break:keep-all;">' + html + "</div>";
 
     const hlSpans = el.querySelectorAll(".hf-pop-hl");
-    const s0 = ev.start_ms / 1000;
-    const e0 = ev.end_ms / 1000;
-    const dur = Math.max(0.05, e0 - s0);
-    const baseT = el.dataset.baseTransform;
 
     return function (t) {
       if (t < s0 || t >= e0) { el.style.display = "none"; return; }
@@ -308,7 +480,6 @@ _HYPERFRAMES_RUNTIME_JS = r"""
       const fadeOut = calcFadeOut(local, dur, 80);
       el.style.opacity = String(fadeIn * fadeOut);
       el.style.transform = baseT + " scale(" + scale.toFixed(4) + ")";
-      // 关键词内联弹出 1.0 -> 1.12 -> 1.06
       let hlScale = 1.06;
       if (local < 0.167) hlScale = lerp(1.0, 1.12, easeOutCubic(local / 0.167));
       else if (local < 0.300) hlScale = lerp(1.12, 1.06, easeOutCubic((local - 0.167) / 0.133));
@@ -527,14 +698,198 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     };
   }
 
-  // ===== ⑤ SLAM 冲击大字（1.35->1.0 / 0.125s 线性急停 + blur(3px) 残影 + 0.55s SVG 金色扫光） =====
+  // ===== ⑤ SLAM S3「咚一下双层倾斜金框盖章」（1:1 复刻 ref_fx_benchmark_1x2 左图） =====
   function buildSlam(ev) {
     const el = makeLayerWrapper(ev);
     const p = ev.payload || {};
     const st = ev.style || {};
     const text = String(p.text || "");
+    const leadText = p.lead_text ? String(p.lead_text) : "";
     const subtext = p.subtext ? String(p.subtext) : "";
     const chars = Array.from(text);
+    const isPortrait = CANVAS.height >= CANVAS.width;
+    const useGoldStamp = (p.double_gold_frame !== false) && (p.orientation !== "vertical");
+
+    const s0 = ev.start_ms / 1000;
+    const e0 = ev.end_ms / 1000;
+    const dur = Math.max(0.05, e0 - s0);
+    const baseT = el.dataset.baseTransform;
+
+    if (useGoldStamp) {
+      el.style.maxWidth = "none";
+      const serifFont = st.font_family || THEME.title_font_family || "Songti SC";
+      const borderGold = p.border_color || st.accent_color || "#E7C86F";
+      const tiltDeg = Number(p.tilt_deg != null ? p.tilt_deg : -2.0);
+      const startScale = Number(p.start_scale != null ? p.start_scale : 1.65);
+      const overshootScale = Number(p.overshoot_scale != null ? p.overshoot_scale : 0.96);
+      const endScale = Number(p.end_scale != null ? p.end_scale : 1.0);
+      const stopS = Math.max(0.08, Number(p.stop_ms || 180) / 1000);
+      const dropS = stopS * 0.78;
+
+      // 按字数精准定字号 + white-space:nowrap 严格单行居中（绝不折孤字！）
+      const uLen = Math.max(1, visualUnits(text));
+      let autoFs;
+      if (isPortrait) {
+        if (chars.length <= 4) autoFs = 92;
+        else if (chars.length <= 6) autoFs = 84;
+        else if (chars.length <= 8) autoFs = 70;
+        else autoFs = 58;
+      } else {
+        if (chars.length <= 4) autoFs = 88;
+        else if (chars.length <= 6) autoFs = 80;
+        else if (chars.length <= 8) autoFs = 68;
+        else autoFs = 56;
+      }
+      const maxFitFs = Math.floor(((isPortrait ? 700 : 880) - 104) / (uLen * 1.12));
+      const reqFs = Number(st.font_size || p.font_size || autoFs);
+      const fs = Math.max(46, Math.min(autoFs, reqFs, Math.max(46, maxFitFs)));
+      const padV = isPortrait ? 24 : 22;
+      const padH = isPortrait ? 48 : 54;
+
+      el.innerHTML =
+        '<div class="hf-s3-root" style="position:relative;display:flex;flex-direction:column;align-items:center;">' +
+        '<div class="hf-s3-quote" style="position:absolute;left:-28px;top:' + (leadText ? "-64px" : "-52px") + ";" +
+        "font-family:'" + escapeHtml(serifFont) + "','Songti SC',serif;font-size:" + (isPortrait ? 112 : 98) + 'px;line-height:1;' +
+        'color:rgba(231,200,111,0.28);pointer-events:none;user-select:none;">“</div>' +
+        (leadText
+          ? '<div class="hf-s3-lead" style="margin-bottom:22px;font-family:\'' + escapeHtml(serifFont) + "','Songti SC',serif;" +
+            "font-size:" + (isPortrait ? 40 : 36) + 'px;font-weight:700;letter-spacing:0.08em;color:rgba(250,246,238,0.94);' +
+            'text-shadow:0 4px 18px rgba(0,0,0,0.88);white-space:nowrap;">' + escapeHtml(leadText) + "</div>"
+          : "") +
+        '<div class="hf-s3-stage" style="position:relative;display:inline-flex;align-items:center;justify-content:center;">' +
+        '<div class="hf-s3-aura" style="position:absolute;inset:-42px -56px;border-radius:50%;' +
+        'background:radial-gradient(ellipse at center, rgba(245,202,84,0.44) 0%, rgba(231,200,111,0) 70%);' +
+        'filter:blur(18px);pointer-events:none;opacity:0;"></div>' +
+        '<div class="hf-s3-ring" style="position:absolute;inset:-8px -12px;border-radius:24px;' +
+        'border:2.5px solid rgba(255,234,152,0.88);' +
+        'box-shadow:0 0 38px rgba(231,200,111,0.68), inset 0 0 24px rgba(255,242,178,0.32);' +
+        'pointer-events:none;opacity:0;"></div>' +
+        '<div class="hf-s3-ghost" style="position:absolute;font-family:\'' + escapeHtml(serifFont) + "','Songti SC',serif;" +
+        "font-size:" + fs + 'px;font-weight:900;letter-spacing:0.08em;color:#FFE694;filter:blur(7px);white-space:nowrap;pointer-events:none;opacity:0;">' +
+        escapeHtml(text) + "</div>" +
+        '<div class="hf-s3-outer" style="position:relative;padding:12px 16px;border-radius:20px;' +
+        'border:1.5px solid rgba(231,200,111,0.35);background:rgba(10,12,18,0.18);' +
+        'box-shadow:0 0 26px rgba(231,200,111,0.14);">' +
+        '<div class="hf-s3-inner" style="position:relative;padding:' + padV + "px " + padH + "px;border-radius:14px;" +
+        "border:2px solid " + escapeHtml(borderGold) + ";" +
+        "background:linear-gradient(145deg, rgba(14,16,22,0.86) 0%, rgba(22,19,14,0.82) 100%);" +
+        "box-shadow:0 16px 46px rgba(0,0,0,0.68), 0 0 28px rgba(231,200,111,0.30), inset 0 0 0 1px rgba(255,242,178,0.18);" +
+        'overflow:hidden;">' +
+        '<div class="hf-s3-sheen" style="position:absolute;top:-35%;left:-55%;width:42%;height:170%;' +
+        'background:linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,246,206,0.24) 50%, rgba(255,255,255,0) 100%);' +
+        'transform:skewX(-22deg);pointer-events:none;opacity:0;"></div>' +
+        '<div style="filter:drop-shadow(0 4px 10px rgba(0,0,0,0.90)) drop-shadow(0 0 18px rgba(245,214,123,0.34));">' +
+        '<div class="hf-s3-text" style="font-family:\'' + escapeHtml(serifFont) + "','Songti SC','STSong','Noto Serif CJK SC',serif;" +
+        "font-size:" + fs + "px;font-weight:900;letter-spacing:0.08em;line-height:1.15;white-space:nowrap;" +
+        "background:linear-gradient(180deg, #FFF5C8 0%, #F5D67B 48%, #D9A438 100%);" +
+        '-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;">' +
+        escapeHtml(text) + "</div></div>" +
+        "</div></div></div>" +
+        (subtext
+          ? '<div class="hf-s3-sub" style="margin-top:16px;font-family:\'PingFang SC\',sans-serif;font-size:24px;' +
+            'letter-spacing:0.10em;color:rgba(236,228,214,0.88);text-shadow:0 3px 14px rgba(0,0,0,0.90);white-space:nowrap;opacity:0;">' +
+            escapeHtml(subtext) + "</div>"
+          : "") +
+        "</div>";
+
+      const quoteEl = el.querySelector(".hf-s3-quote");
+      const leadEl = el.querySelector(".hf-s3-lead");
+      const auraEl = el.querySelector(".hf-s3-aura");
+      const ringEl = el.querySelector(".hf-s3-ring");
+      const ghostEl = el.querySelector(".hf-s3-ghost");
+      const outerEl = el.querySelector(".hf-s3-outer");
+      const sheenEl = el.querySelector(".hf-s3-sheen");
+      const subEl = el.querySelector(".hf-s3-sub");
+
+      return function (t) {
+        if (t < s0 || t >= e0) { el.style.display = "none"; return; }
+        const local = t - s0;
+        el.style.display = "block";
+        const fadeOut = calcFadeOut(local, dur, 260);
+
+        // 急坠砸落：scale 1.65 -> 0.96 -> 1.00 over 180ms
+        let sc = endScale;
+        let rot = tiltDeg;
+        let stampOp = 1.0;
+        if (local < dropS) {
+          const pDrop = easeInPower3(local / dropS);
+          sc = lerp(startScale, overshootScale, pDrop);
+          rot = lerp(tiltDeg - 2.4, tiltDeg, pDrop);
+          stampOp = lerp(0.15, 1.0, clamp(local / (dropS * 0.65), 0, 1));
+        } else if (local < stopS) {
+          const pSettle = easeOutCubic((local - dropS) / Math.max(0.01, stopS - dropS));
+          sc = lerp(overshootScale, endScale, pSettle);
+          rot = tiltDeg;
+          stampOp = 1.0;
+        }
+
+        // 3 帧微小震动（紧接砸落瞬间）
+        let shakeX = 0;
+        let shakeY = 0;
+        if (local >= dropS && local < dropS + 0.14) {
+          const dt = local - dropS;
+          if (dt < 0.035) { shakeX = -5; shakeY = 3; }
+          else if (dt < 0.070) { shakeX = 4; shakeY = -2.5; }
+          else if (dt < 0.105) { shakeX = -2.5; shakeY = 1.5; }
+          else { shakeX = 0; shakeY = 0; }
+        }
+
+        // 残影在急坠阶段短暂掠过
+        if (local < dropS + 0.06) {
+          const gp = clamp(local / dropS, 0, 1);
+          ghostEl.style.opacity = String((local < dropS ? lerp(0.2, 0.72, gp) : lerp(0.72, 0, (local - dropS) / 0.06)) * fadeOut);
+          ghostEl.style.transform = "translate(" + lerp(-12, -2, gp).toFixed(1) + "px, 0) rotate(" + rot.toFixed(2) + "deg) scale(" + lerp(startScale * 1.08, 1.04, gp).toFixed(4) + ")";
+        } else {
+          ghostEl.style.opacity = "0";
+        }
+
+        // 金色微光外扩波纹（冲击波）
+        if (local >= dropS && local <= dropS + 0.62) {
+          const rp = (local - dropS) / 0.62;
+          const rSc = lerp(0.94, 1.32, easeOutExpo(rp));
+          const rOp = rp < 0.10 ? lerp(0, 0.92, rp / 0.10) : lerp(0.92, 0, easeOutCubic((rp - 0.10) / 0.90));
+          ringEl.style.opacity = String(rOp * fadeOut);
+          ringEl.style.transform = "rotate(" + tiltDeg + "deg) scale(" + rSc.toFixed(4) + ")";
+        } else {
+          ringEl.style.opacity = "0";
+        }
+
+        // 背景柔和金晕呼吸
+        if (local >= dropS) {
+          const ap = clamp((local - dropS) / 0.65, 0, 1);
+          const aOp = local < dropS + 0.12 ? lerp(0, 0.85, (local - dropS) / 0.12) : lerp(0.85, 0.34, ap);
+          auraEl.style.opacity = String(aOp * fadeOut);
+        } else {
+          auraEl.style.opacity = "0";
+        }
+
+        // 砸落后一道克制金属扫光掠过印章盒
+        if (local >= stopS + 0.06 && local <= stopS + 0.72) {
+          const sp = (local - (stopS + 0.06)) / 0.66;
+          sheenEl.style.opacity = String(Math.sin(sp * Math.PI) * fadeOut);
+          sheenEl.style.left = lerp(-55, 130, sp).toFixed(1) + "%";
+        } else {
+          sheenEl.style.opacity = "0";
+        }
+
+        const qOp = easeOutCubic(clamp(local / 0.24, 0, 1));
+        quoteEl.style.opacity = String(qOp * fadeOut);
+        if (leadEl) {
+          leadEl.style.opacity = String(easeOutCubic(clamp(local / 0.20, 0, 1)) * fadeOut);
+          leadEl.style.transform = "translateY(" + lerp(10, 0, qOp).toFixed(2) + "px)";
+        }
+        if (subEl) {
+          subEl.style.opacity = String(clamp((local - stopS) / 0.20, 0, 1) * fadeOut);
+        }
+
+        outerEl.style.opacity = String(stampOp);
+        outerEl.style.transform =
+          "translate(" + shakeX.toFixed(1) + "px," + shakeY.toFixed(1) + "px) rotate(" + rot.toFixed(2) + "deg) scale(" + sc.toFixed(4) + ")";
+        el.style.opacity = String(fadeOut);
+        el.style.transform = baseT + (fadeOut < 1 ? " scale(" + lerp(0.98, 1.0, fadeOut).toFixed(4) + ")" : "");
+      };
+    }
+
     const baseFs = Number(st.font_size || p.font_size || 118);
     const fs = chars.length > 5 ? Math.max(58, Math.floor(820 / chars.length)) : baseFs;
     const color = st.color || p.color || "#F8BC14";
@@ -585,11 +940,6 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     const stop2 = el.querySelector(".s2");
     const subEl = el.querySelector(".hf-slam-sub");
 
-    const s0 = ev.start_ms / 1000;
-    const e0 = ev.end_ms / 1000;
-    const dur = Math.max(0.05, e0 - s0);
-    const baseT = el.dataset.baseTransform;
-
     return function (t) {
       if (t < s0 || t >= e0) { el.style.display = "none"; return; }
       const local = t - s0;
@@ -606,7 +956,6 @@ _HYPERFRAMES_RUNTIME_JS = r"""
         op = lerp(0.5, 1.0, pSide);
         ghostG.setAttribute("opacity", "0");
       } else {
-        // 0.125s 线性急停无回弹
         const pSlam = clamp(local / stopS, 0, 1);
         sc = lerp(startScale, endScale, pSlam);
         op = lerp(0.35, 1.0, pSlam);
@@ -768,9 +1117,171 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     const el = makeLayerWrapper(ev);
     const p = ev.payload || {};
     const st = ev.style || {};
-    const accent = p.accent_color || st.accent_color || THEME.accent || "#D4AF37";
+    const accent = p.accent_color || st.accent_color || "#E7C86F";
     const side = String(p.side || "left");
     const isRight = side === "right";
+    const isPortrait = CANVAS.height >= CANVAS.width;
+    const isFrosted = !!p.frosted_backdrop || p.craft_style === "s4_glass";
+
+    const s0 = ev.start_ms / 1000;
+    const e0 = ev.end_ms / 1000;
+    const dur = Math.max(0.05, e0 - s0);
+    const baseT = el.dataset.baseTransform;
+    const sign = isRight ? 1 : -1;
+
+    if (isFrosted) {
+      // 1:1 复刻 ref_fx_benchmark_1x2 右图：S4 胸口真毛玻璃嘉宾名牌
+      const boxW = (ev.size && ev.size.width) ? Number(ev.size.width) : (isPortrait ? 852 : 760);
+      const boxH = (ev.size && ev.size.height) ? Number(ev.size.height) : (isPortrait ? 228 : 180);
+      const radius = Number(p.radius != null ? p.radius : 14);
+      const borderCol = p.border_color || "rgba(255,255,255,0.24)";
+      const nameStr = String(p.name || "");
+      const baseNameFs = Number(st.font_size || (isPortrait ? 66 : 54));
+      const nameFs = nameStr.length >= 5 ? Math.max(46, Math.round(baseNameFs * 0.82)) : baseNameFs;
+      const enStr = p.en_name ? String(p.en_name).toUpperCase() : "";
+      const roleBadge = String(p.role_badge || p.badge || "").trim();
+      const titleFont = st.font_family || THEME.title_font_family || "Songti SC";
+      const fadeOutS = Math.max(0.18, Number(p.fade_out_ms || 420) / 1000);
+
+      // 拆分为至多 2 行清晰无衬线头衔（绝不挤成一长串）
+      let roleLines = [];
+      if (Array.isArray(p.title_lines) && p.title_lines.length > 0) {
+        roleLines = p.title_lines.map(function (x) { return String(x || "").trim(); }).filter(Boolean).slice(0, 2);
+      } else {
+        const rawParts = [];
+        if (p.title) {
+          String(p.title).split(/\s*[·•|/｜；;]\s*/).forEach(function (seg) {
+            const trimmed = seg.trim();
+            if (trimmed) rawParts.push(trimmed);
+          });
+        }
+        if (p.org) {
+          String(p.org).split(/\s*[·•|/｜；;]\s*/).forEach(function (seg) {
+            const trimmed = seg.trim();
+            if (trimmed && rawParts.indexOf(trimmed) < 0) rawParts.push(trimmed);
+          });
+        }
+        if (rawParts.length <= 2) roleLines = rawParts;
+        else roleLines = [rawParts[0], rawParts.slice(1).join(" · ")];
+      }
+      const role1 = roleLines[0] || "";
+      const role2 = roleLines[1] || "";
+
+      const gapPx = isPortrait ? 15 : 13;
+      const padV = isPortrait ? 22 : 16;
+      const padH = isPortrait ? 30 : 24;
+      const divMargin = isPortrait ? "14px 0 14px" : "10px 0 10px";
+      const r1Fs = isPortrait ? 28 : 23;
+      const r2Fs = isPortrait ? 22 : 18;
+      const enFs = isPortrait ? 18 : 15;
+      const badgeFs = isPortrait ? 19 : 16;
+
+      el.style.width = boxW + "px";
+      el.style.height = boxH + "px";
+      el.innerHTML =
+        '<div class="hf-s4-wrap" style="width:100%;height:100%;display:flex;flex-direction:' + (isRight ? "row-reverse" : "row") +
+        ";align-items:stretch;gap:" + gapPx + 'px;">' +
+        '<div class="hf-s4-bar" style="width:3px;border-radius:3px;flex-shrink:0;' +
+        "background:linear-gradient(180deg, #FFF2B2 0%, " + escapeHtml(accent) + ' 55%, #B88A2E 100%);' +
+        'box-shadow:0 0 16px rgba(231,200,111,0.78), 0 0 6px rgba(255,242,178,0.52);transform-origin:center center;"></div>' +
+        '<div class="hf-s4-card" style="position:relative;flex:1;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:center;' +
+        "padding:" + padV + "px " + padH + "px;border-radius:" + radius + "px;" +
+        "border:1px solid " + escapeHtml(borderCol) + ";" +
+        "background:linear-gradient(135deg, rgba(16,22,36,0.44) 0%, rgba(28,34,48,0.28) 68%, rgba(255,250,238,0.08) 100%);" +
+        'box-shadow:inset 0 1px 0 rgba(255,255,255,0.32), inset 1px 0 0 rgba(255,255,255,0.14), 0 18px 44px rgba(0,0,0,0.40);overflow:hidden;">' +
+        '<div class="hf-s4-sheen" style="position:absolute;top:-40%;left:-55%;width:44%;height:180%;' +
+        'background:linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,248,225,0.18) 50%, rgba(255,255,255,0) 100%);' +
+        'transform:skewX(-24deg);pointer-events:none;opacity:0;"></div>' +
+        '<div class="hf-s4-item hf-s4-top" style="display:flex;align-items:center;justify-content:space-between;gap:14px;">' +
+        '<div style="display:flex;align-items:baseline;gap:14px;min-width:0;flex-wrap:nowrap;">' +
+        '<span style="font-family:\'' + escapeHtml(titleFont) + "','Songti SC','STSong','Noto Serif CJK SC',serif;font-size:" + nameFs +
+        'px;font-weight:700;color:#FAF6EE;letter-spacing:0.08em;line-height:1.10;text-shadow:0 2px 12px rgba(0,0,0,0.48);white-space:nowrap;">' +
+        escapeHtml(nameStr) + "</span>" +
+        (enStr
+          ? '<span style="font-family:\'SF Mono\',\'Menlo\',\'Helvetica Neue\',monospace;font-size:' + enFs +
+            "px;font-weight:500;color:" + escapeHtml(accent) + ';letter-spacing:0.18em;white-space:nowrap;">' + escapeHtml(enStr) + "</span>"
+          : "") +
+        "</div>" +
+        (roleBadge
+          ? '<div style="padding:6px 16px;border-radius:999px;flex-shrink:0;background:rgba(231,200,111,0.18);' +
+            'border:1px solid rgba(231,200,111,0.45);font-family:\'PingFang SC\',\'Hiragino Sans GB\',sans-serif;font-size:' + badgeFs +
+            'px;font-weight:500;letter-spacing:0.06em;color:#FFF2B2;white-space:nowrap;">' + escapeHtml(roleBadge) + "</div>"
+          : "") +
+        "</div>" +
+        '<div class="hf-s4-divider" style="height:1px;margin:' + divMargin + ';' +
+        'background:linear-gradient(90deg, rgba(231,200,111,0.58) 0%, rgba(255,255,255,0.18) 62%, rgba(255,255,255,0.04) 100%);transform-origin:left center;"></div>' +
+        (role1
+          ? '<div class="hf-s4-item" style="font-family:\'PingFang SC\',\'Hiragino Sans GB\',sans-serif;font-size:' + r1Fs +
+            'px;font-weight:600;letter-spacing:0.03em;color:#F6F0E4;line-height:1.30;text-shadow:0 2px 8px rgba(0,0,0,0.45);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
+            escapeHtml(role1) + "</div>"
+          : "") +
+        (role2
+          ? '<div class="hf-s4-item" style="margin-top:5px;font-family:\'PingFang SC\',\'Hiragino Sans GB\',sans-serif;font-size:' + r2Fs +
+            'px;font-weight:400;letter-spacing:0.02em;color:rgba(226,220,208,0.88);line-height:1.30;text-shadow:0 1px 6px rgba(0,0,0,0.42);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
+            escapeHtml(role2) + "</div>"
+          : "") +
+        "</div></div>";
+
+      const barEl = el.querySelector(".hf-s4-bar");
+      const cardEl = el.querySelector(".hf-s4-card");
+      const divEl = el.querySelector(".hf-s4-divider");
+      const sheenEl = el.querySelector(".hf-s4-sheen");
+      const itemEls = el.querySelectorAll(".hf-s4-item");
+
+      return function (t) {
+        if (t < s0 || t >= e0) { el.style.display = "none"; return; }
+        const local = t - s0;
+        el.style.display = "block";
+        el.style.transform = baseT;
+
+        // 退出阶段（与 hf-proj Scene 4 一致的丝滑收合曲线）
+        const exitStart = Math.max(0.75, dur - fadeOutS);
+        let exitCardP = 0;
+        let exitBarP = 0;
+        if (local > exitStart) {
+          exitCardP = easeInPower3(clamp((local - exitStart) / Math.max(0.08, fadeOutS * 0.85), 0, 1));
+          exitBarP = easeInPower3(clamp((local - (exitStart + fadeOutS * 0.35)) / Math.max(0.06, fadeOutS * 0.65), 0, 1));
+        }
+
+        // 1. 左侧 3px 暖金竖杠自中轴优雅伸展
+        const barIn = easeOutExpo(clamp(local / 0.34, 0, 1));
+        const barScaleY = barIn * (1 - exitBarP);
+        barEl.style.transform = "scaleY(" + barScaleY.toFixed(4) + ")";
+        barEl.style.opacity = String(clamp(barIn * 1.4, 0, 1) * (1 - exitBarP));
+
+        // 2. 毛玻璃卡片左至右丝滑展开（clip-path inset）
+        const cardIn = easeOutCubic(clamp((local - 0.14) / 0.52, 0, 1));
+        const reveal = clamp(cardIn * (1 - exitCardP), 0, 1);
+        const hiddenPct = ((1 - reveal) * 100).toFixed(2);
+        cardEl.style.clipPath = isRight
+          ? ("inset(0% 0% 0% " + hiddenPct + "% round " + radius + "px)")
+          : ("inset(0% " + hiddenPct + "% 0% 0% round " + radius + "px)");
+        cardEl.style.opacity = String(lerp(0.35, 1.0, cardIn) * (1 - exitCardP));
+
+        // 3. 极细分割线与文本行错落淡入
+        const divP = easeOutExpo(clamp((local - 0.36) / 0.40, 0, 1));
+        divEl.style.transform = "scaleX(" + divP.toFixed(4) + ")";
+        divEl.style.opacity = String(divP);
+
+        for (let i = 0; i < itemEls.length; i++) {
+          const ip = easeOutCubic(clamp((local - (0.28 + i * 0.09)) / 0.36, 0, 1));
+          itemEls[i].style.opacity = String(ip);
+          itemEls[i].style.transform = "translateX(" + lerp(sign * 16, 0, ip).toFixed(2) + "px)";
+        }
+
+        // 4. 玻璃镜面高光扫过（1.05s -> 2.10s）
+        if (local >= 1.05 && local <= 2.15 && local < exitStart) {
+          const sp = (local - 1.05) / 1.10;
+          sheenEl.style.opacity = String(Math.sin(sp * Math.PI));
+          sheenEl.style.left = lerp(-55, 128, sp).toFixed(1) + "%";
+        } else {
+          sheenEl.style.opacity = "0";
+        }
+
+        el.style.opacity = "1";
+      };
+    }
+
     const titleStr = [p.title, p.org].filter(Boolean).join(" · ");
 
     el.innerHTML =
@@ -786,11 +1297,6 @@ _HYPERFRAMES_RUNTIME_JS = r"""
 
     const barEl = el.querySelector(".hf-lt-bar");
     const bodyEl = el.querySelector(".hf-lt-body");
-    const s0 = ev.start_ms / 1000;
-    const e0 = ev.end_ms / 1000;
-    const dur = Math.max(0.05, e0 - s0);
-    const baseT = el.dataset.baseTransform;
-    const sign = isRight ? 1 : -1;
 
     return function (t) {
       if (t < s0 || t >= e0) { el.style.display = "none"; return; }
@@ -814,9 +1320,66 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     };
   }
 
-  function buildChapterCard(ev) {
+  function buildFrostedTitleCard(ev) {
     const el = makeLayerWrapper(ev);
     const p = ev.payload || {};
+    const st = ev.style || {};
+    const dividerCol = p.divider_color || p.accent_color || st.accent_color || THEME.primary || "#F5C451";
+    const titleCol = p.title_color || st.color || "#F9F6F0";
+    const borderCol = p.border_color || "rgba(255,255,255,0.34)";
+    const radius = Number(p.radius != null ? p.radius : 20);
+    const titleFont = st.font_family || THEME.title_font_family || "Songti SC";
+    const boxW = (ev.size && ev.size.width) ? Number(ev.size.width) : 820;
+    const boxH = (ev.size && ev.size.height) ? Number(ev.size.height) : (CANVAS.height >= CANVAS.width ? 228 : 204);
+    const titleFs = Number(st.font_size || (CANVAS.height >= CANVAS.width ? 50 : 46));
+    const badgeTxt = p.badge ? String(p.badge) : "";
+    const subTxt = p.subtitle ? String(p.subtitle) : "";
+    const fadeInS = Math.max(0.08, Number(p.fade_in_ms || 320) / 1000);
+    const fadeOutMs = Number(p.fade_out_ms || 420);
+
+    el.style.width = boxW + "px";
+    el.style.height = boxH + "px";
+    el.innerHTML =
+      '<div class="hf-ftc-card" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:24px 36px;' +
+      "border-radius:" + radius + "px;border:1px solid " + escapeHtml(borderCol) + ";" +
+      "background:linear-gradient(135deg, rgba(255,255,255,0.13) 0%, rgba(255,255,255,0.03) 55%, rgba(255,255,255,0.08) 100%);" +
+      'box-shadow:inset 0 1px 0 rgba(255,255,255,0.44), 0 14px 36px rgba(0,0,0,0.24);">' +
+      (badgeTxt ? '<div style="font-size:22px;font-weight:700;letter-spacing:4px;color:' + escapeHtml(dividerCol) + ';margin-bottom:10px;text-shadow:0 1px 6px rgba(0,0,0,0.42);">' + escapeHtml(badgeTxt) + "</div>" : "") +
+      '<div class="hf-ftc-title" style="font-family:\'' + escapeHtml(titleFont) + '\',\'Songti SC\',\'STSong\',\'Noto Serif CJK SC\',\'PingFang SC\',serif;' +
+      "font-size:" + titleFs + "px;font-weight:800;line-height:1.22;color:" + escapeHtml(titleCol) + ';letter-spacing:1px;text-shadow:0 2px 12px rgba(0,0,0,0.45);">' + escapeHtml(p.title || "") + "</div>" +
+      '<div class="hf-ftc-line" style="height:2px;width:0px;border-radius:1px;background:linear-gradient(90deg,' + escapeHtml(dividerCol) + ', rgba(245,196,81,0.18));margin:14px 0 12px 0;"></div>' +
+      (subTxt ? '<div class="hf-ftc-sub" style="font-size:26px;font-weight:500;color:rgba(245,242,235,0.90);letter-spacing:0.6px;text-shadow:0 1px 6px rgba(0,0,0,0.42);">' + escapeHtml(subTxt) + "</div>" : "") +
+      "</div>";
+
+    const lineEl = el.querySelector(".hf-ftc-line");
+    const titleEl = el.querySelector(".hf-ftc-title");
+    const s0 = ev.start_ms / 1000;
+    const e0 = ev.end_ms / 1000;
+    const dur = Math.max(0.05, e0 - s0);
+    const baseT = el.dataset.baseTransform;
+    const targetLineW = Math.min(280, Math.round(boxW * 0.34));
+
+    return function (t) {
+      if (t < s0 || t >= e0) { el.style.display = "none"; return; }
+      const local = t - s0;
+      el.style.display = "block";
+      const fadeIn = easeOutCubic(clamp(local / fadeInS, 0, 1));
+      const fadeOut = calcFadeOut(local, dur, fadeOutMs);
+      const lineP = easeOutCubic(clamp((local - 0.08) / 0.38, 0, 1));
+      const riseY = lerp(10, 0, fadeIn);
+      lineEl.style.width = Math.round(targetLineW * lineP) + "px";
+      titleEl.style.transform = "translateY(" + riseY.toFixed(2) + "px)";
+      el.style.opacity = String(fadeIn * fadeOut);
+      el.style.transform = baseT;
+    };
+  }
+
+  function buildChapterCard(ev) {
+    const p = ev.payload || {};
+    if (p.frosted_backdrop || p.mode === "frosted_title" || p.card_style === "frostedTitleCard") {
+      return buildFrostedTitleCard(ev);
+    }
+    const el = makeLayerWrapper(ev);
     const st = ev.style || {};
     const accent = p.accent_color || st.accent_color || THEME.accent || "#D4AF37";
     const mode = String(p.mode || "overlay");
@@ -1035,6 +1598,7 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     qaCard: buildQaCard,
     lowerThird: buildLowerThird,
     chapterCard: buildChapterCard,
+    frostedTitleCard: buildFrostedTitleCard,
     dataCounter: buildDataCounter,
     graphicCard: buildGraphicCard
   };
@@ -1461,8 +2025,769 @@ def _probe_valid_media(path: Path) -> bool:
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
+def _pillow_available() -> bool:
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _parse_rgba_tuple(color_str: Any, default: tuple[int, int, int, int] = (255, 255, 255, 255)) -> tuple[int, int, int, int]:
+    if not isinstance(color_str, str) or not color_str.strip():
+        return default
+    s = color_str.strip()
+    if s.startswith("#") and len(s) in (7, 9):
+        try:
+            r = int(s[1:3], 16)
+            g = int(s[3:5], 16)
+            b = int(s[5:7], 16)
+            a = int(s[7:9], 16) if len(s) == 9 else default[3]
+            return (r, g, b, a)
+        except ValueError:
+            return default
+    if s.lower().startswith("rgb"):
+        inner = s[s.find("(") + 1 : s.rfind(")")] if "(" in s and ")" in s else ""
+        parts = [p.strip() for p in inner.split(",") if p.strip()]
+        if len(parts) >= 3:
+            try:
+                r = max(0, min(255, int(float(parts[0]))))
+                g = max(0, min(255, int(float(parts[1]))))
+                b = max(0, min(255, int(float(parts[2]))))
+                a = max(0, min(255, int(round(float(parts[3]) * 255)))) if len(parts) >= 4 else default[3]
+                return (r, g, b, a)
+            except ValueError:
+                return default
+    return default
+
+
+def _scale_alpha(rgba: tuple[int, int, int, int], factor: float) -> tuple[int, int, int, int]:
+    f = max(0.0, min(1.0, float(factor)))
+    return (rgba[0], rgba[1], rgba[2], max(0, min(255, int(round(rgba[3] * f)))))
+
+
+def _has_cjk_chars(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _font_supports_cjk(font: Any, sample_text: str = "中") -> bool:
+    """校验 FreeType 字体是否真实包含中文字符字形，避免缺字渲染成豆腐块并靠非零 Alpha 蒙混过关。"""
+
+    probe_chars = [ch for ch in sample_text if "\u4e00" <= ch <= "\u9fff"][:3] or ["中"]
+    try:
+        missing_mask = bytes(font.getmask("\u0378"))
+        for ch in probe_chars:
+            ch_mask = bytes(font.getmask(ch))
+            if not ch_mask or not any(ch_mask):
+                return False
+            if missing_mask and ch_mask == missing_mask:
+                return False
+        return True
+    except Exception:
+        return True
+
+
+def _load_pillow_font(size_px: int, *, serif: bool = False, sample_text: str = "") -> Any:
+    from PIL import ImageFont
+
+    px = max(12, int(round(size_px)))
+    need_cjk = _has_cjk_chars(sample_text)
+    serif_cands = [
+        ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
+        ("/System/Library/Fonts/Songti.ttc", 0),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+        ("/System/Library/Fonts/PingFang.ttc", 2),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 1),
+        ("/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc", 0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
+    ]
+    sans_cands = [
+        ("/System/Library/Fonts/PingFang.ttc", 2),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 1),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+        ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+    ]
+    for path_str, index in (serif_cands if serif else sans_cands):
+        if Path(path_str).is_file():
+            font_obj = None
+            try:
+                font_obj = ImageFont.truetype(path_str, size=px, index=index)
+            except OSError:
+                try:
+                    font_obj = ImageFont.truetype(path_str, size=px)
+                except OSError:
+                    continue
+            if need_cjk and not _font_supports_cjk(font_obj, sample_text):
+                continue
+            return font_obj
+    if need_cjk:
+        raise HyperFramesUnavailableError("本机未找到支持中文字形的系统字体，拒绝渲染缺字豆腐块透明卡片")
+    return ImageFont.load_default()
+
+
+def _resolve_py_coord(val: Any, total: int, fallback: int) -> int:
+    if val is None:
+        return fallback
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return int(round(val))
+    s = str(val).strip().lower()
+    if s == "center":
+        return total // 2
+    if s.endswith("%"):
+        try:
+            return int(round(total * float(s[:-1]) / 100.0))
+        except ValueError:
+            return fallback
+    try:
+        return int(round(float(s)))
+    except ValueError:
+        return fallback
+
+
+def _ease_out_cubic(t: float) -> float:
+    u = 1.0 - max(0.0, min(1.0, t))
+    return 1.0 - u * u * u
+
+
+def _render_pillow_frame(
+    window: Mapping[str, Any],
+    t_sec: float,
+    canvas: Mapping[str, Any],
+    theme_tokens: Mapping[str, Any],
+) -> Any:
+    """用 Pillow 绘制单帧透明 RGBA 动效画面（支持 frostedTitleCard / chapterCard / lowerThird / popIn / slam 及通用卡片）。"""
+
+    from PIL import Image, ImageDraw
+
+    w = int(canvas["width"])
+    h = int(canvas["height"])
+    is_portrait = h >= w
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    primary_hex = str(theme_tokens.get("primary") or "#F5C451")
+    accent_hex = str(theme_tokens.get("accent") or "#24CDFB")
+
+    for ev in window.get("local_events") or []:
+        if not isinstance(ev, Mapping):
+            continue
+        s0 = float(ev.get("start_ms", 0)) / 1000.0
+        e0 = float(ev.get("end_ms", 0)) / 1000.0
+        if t_sec < s0 or t_sec >= e0:
+            continue
+        local = t_sec - s0
+        dur = max(0.05, e0 - s0)
+
+        kind = str(ev.get("kind") or "")
+        p = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+        st = ev.get("style") if isinstance(ev.get("style"), Mapping) else {}
+        pos = ev.get("position") if isinstance(ev.get("position"), Mapping) else {}
+        size = ev.get("size") if isinstance(ev.get("size"), Mapping) else {}
+
+        cx = _resolve_py_coord(pos.get("x"), w, w // 2)
+        cy = _resolve_py_coord(pos.get("y"), h, h // 2)
+        anchor = str(pos.get("anchor") or "center")
+
+        is_frosted_title = kind == "frostedTitleCard" or (
+            kind == "chapterCard"
+            and (bool(p.get("frosted_backdrop")) or p.get("mode") == "frosted_title" or p.get("card_style") == "frostedTitleCard")
+        )
+
+        if is_frosted_title or kind == "chapterCard":
+            fade_in_s = max(0.06, float(p.get("fade_in_ms", 320)) / 1000.0)
+            fade_out_s = max(0.06, float(p.get("fade_out_ms", 420)) / 1000.0)
+            fade_in = _ease_out_cubic(local / fade_in_s)
+            fade_out = max(0.0, min(1.0, (dur - local) / fade_out_s)) if local > dur - fade_out_s else 1.0
+            op = fade_in * fade_out
+
+            bw = _resolve_py_coord(size.get("width"), w, 820)
+            bh = _resolve_py_coord(size.get("height"), h, 228 if is_portrait else 204)
+            x1 = cx if anchor == "topLeft" else cx - bw // 2
+            y1 = cy if anchor == "topLeft" else cy - bh // 2
+            x2, y2 = x1 + bw, y1 + bh
+            radius = int(p.get("radius", 20))
+            divider_col = _scale_alpha(_parse_rgba_tuple(p.get("divider_color") or st.get("accent_color") or primary_hex), op)
+            title_col = _scale_alpha(_parse_rgba_tuple(p.get("title_color") or st.get("color") or "#F9F6F0"), op)
+            border_col = _scale_alpha(_parse_rgba_tuple(p.get("border_color") or "rgba(255,255,255,0.34)"), op)
+            fill_col = _scale_alpha((255, 255, 255, 28) if is_frosted_title else (11, 15, 26, 224), op)
+
+            draw.rounded_rectangle([x1, y1, x2, y2], radius=radius, fill=fill_col, outline=border_col, width=2)
+            pad_x, cur_y = x1 + 36, y1 + 26
+            badge = str(p.get("badge") or "")
+            if badge:
+                f_badge = _load_pillow_font(22, serif=False, sample_text=badge)
+                draw.text((pad_x, cur_y), badge, font=f_badge, fill=divider_col)
+                cur_y += 34
+            title_fs = int(st.get("font_size") or (50 if is_portrait else 46))
+            title_txt = str(p.get("title") or "")
+            f_title = _load_pillow_font(title_fs, serif=True, sample_text=title_txt)
+            draw.text((pad_x + 2, cur_y + 2), title_txt, font=f_title, fill=_scale_alpha((0, 0, 0, 130), op))
+            draw.text((pad_x, cur_y), title_txt, font=f_title, fill=title_col)
+            cur_y += int(title_fs * 1.28)
+            line_p = _ease_out_cubic(max(0.0, (local - 0.08) / 0.36))
+            line_w = max(8, int(round(min(280, bw * 0.34) * line_p)))
+            draw.rectangle([pad_x, cur_y, pad_x + line_w, cur_y + 3], fill=divider_col)
+            cur_y += 14
+            sub_txt = str(p.get("subtitle") or "")
+            if sub_txt:
+                f_sub = _load_pillow_font(26, serif=False, sample_text=sub_txt)
+                draw.text((pad_x, cur_y), sub_txt, font=f_sub, fill=_scale_alpha((245, 242, 235, 232), op))
+
+        elif kind == "lowerThird":
+            fade_in_s = max(0.06, float(p.get("fade_in_ms", 280)) / 1000.0)
+            fade_out_s = max(0.06, float(p.get("fade_out_ms", 360)) / 1000.0)
+            fade_in = _ease_out_cubic(local / fade_in_s)
+            fade_out = max(0.0, min(1.0, (dur - local) / fade_out_s)) if local > dur - fade_out_s else 1.0
+            op = fade_in * fade_out
+
+            bw = _resolve_py_coord(size.get("width"), w, 852 if is_portrait else 760)
+            bh = _resolve_py_coord(size.get("height"), h, 228 if is_portrait else 180)
+            x1 = cx if anchor == "topLeft" else cx - bw // 2
+            y1 = cy if anchor == "topLeft" else cy - bh // 2
+            x2, y2 = x1 + bw, y1 + bh
+            radius = int(p.get("radius", 14))
+            gold_hex = str(p.get("accent_color") or st.get("accent_color") or "#E7C86F")
+            accent_col = _scale_alpha(_parse_rgba_tuple(gold_hex, (231, 200, 111, 255)), op)
+            border_col = _scale_alpha(_parse_rgba_tuple(p.get("border_color") or "rgba(255,255,255,0.24)"), op)
+            frosted_on = bool(p.get("frosted_backdrop", True))
+            fill_col = _scale_alpha((16, 20, 30, 82) if frosted_on else (12, 16, 26, 214), op)
+
+            # S4 左侧 3px 暖金竖杠独立置于玻璃卡外侧
+            bar_x = x1 + 2
+            bar_h = int(round(max(12.0, (bh - 16) * _ease_out_cubic(local / 0.28))))
+            draw.rounded_rectangle([bar_x, y1 + 8, bar_x + 4, y1 + 8 + bar_h], radius=2, fill=accent_col)
+
+            card_x1 = x1 + (18 if is_portrait else 16)
+            draw.rounded_rectangle([card_x1, y1, x2, y2], radius=radius, fill=fill_col, outline=border_col, width=1)
+
+            pad_x = card_x1 + (28 if is_portrait else 24)
+            pad_y = y1 + (24 if is_portrait else 18)
+            name_fs = int(st.get("font_size") or (64 if is_portrait else 52))
+            name_txt = str(p.get("name") or "")
+            f_name = _load_pillow_font(name_fs, serif=True, sample_text=name_txt)
+            draw.text((pad_x + 2, pad_y + 2), name_txt, font=f_name, fill=_scale_alpha((0, 0, 0, 150), op))
+            draw.text((pad_x, pad_y), name_txt, font=f_name, fill=_scale_alpha((250, 248, 243, 255), op))
+
+            nb = draw.textbbox((pad_x, pad_y), name_txt, font=f_name)
+            en_name = str(p.get("en_name") or "").strip().upper()
+            if en_name:
+                f_en = _load_pillow_font(18 if is_portrait else 15, serif=False, sample_text=en_name)
+                draw.text(
+                    (nb[2] + 16, pad_y + int(name_fs * 0.45)),
+                    en_name,
+                    font=f_en,
+                    fill=_scale_alpha((231, 200, 111, 185), op),
+                )
+
+            role_badge = str(p.get("role_badge") or p.get("badge") or "").strip()
+            if role_badge:
+                f_badge = _load_pillow_font(22 if is_portrait else 18, serif=False, sample_text=role_badge)
+                bb = draw.textbbox((0, 0), role_badge, font=f_badge)
+                badge_w = (bb[2] - bb[0]) + 28
+                badge_h = (bb[3] - bb[1]) + 14
+                bx2 = x2 - (26 if is_portrait else 22)
+                bx1 = bx2 - badge_w
+                by1 = pad_y + 6
+                draw.rounded_rectangle(
+                    [bx1, by1, bx2, by1 + badge_h],
+                    radius=badge_h // 2,
+                    fill=_scale_alpha((231, 200, 111, 46), op),
+                    outline=_scale_alpha((231, 200, 111, 118), op),
+                    width=1,
+                )
+                draw.text(
+                    (bx1 + 14, by1 + 5),
+                    role_badge,
+                    font=f_badge,
+                    fill=_scale_alpha((245, 224, 154, 245), op),
+                )
+
+            # 1px 暖白透明分割线
+            div_y = pad_y + int(name_fs * 1.18) + (12 if is_portrait else 8)
+            draw.line(
+                [(pad_x, div_y), (x2 - (26 if is_portrait else 22), div_y)],
+                fill=_scale_alpha((255, 250, 240, 62), op),
+                width=1,
+            )
+
+            # 2 行清晰无衬线头衔
+            raw_lines = p.get("title_lines") if isinstance(p.get("title_lines"), (list, tuple)) else []
+            title_lines = [str(x).strip() for x in raw_lines if str(x).strip()][:2]
+            if not title_lines:
+                title_lines = [str(v).strip() for v in (p.get("title"), p.get("org")) if str(v or "").strip()][:2]
+            sub_fs = 28 if is_portrait else 23
+            cur_ty = div_y + (12 if is_portrait else 9)
+            for idx_l, line_txt in enumerate(title_lines):
+                f_sub = _load_pillow_font(sub_fs if idx_l == 0 else max(18, sub_fs - 2), serif=False, sample_text=line_txt)
+                line_col = (242, 244, 248, 242) if idx_l == 0 else (218, 224, 232, 214)
+                draw.text((pad_x, cur_ty), line_txt, font=f_sub, fill=_scale_alpha(line_col, op))
+                cur_ty += int(sub_fs * 1.32)
+
+        elif kind == "popIn":
+            in_s = 0.12
+            p_in = max(0.0, min(1.0, local / in_s))
+            scale = 0.92 + 0.08 * _ease_out_cubic(p_in)
+            fade_in = max(0.0, min(1.0, local / 0.08))
+            fade_out = max(0.0, min(1.0, (dur - local) / 0.14)) if local > dur - 0.14 else 1.0
+            op = fade_in * fade_out
+            is_editorial = str(p.get("craft_style") or p.get("variant") or "") == "editorial_hook" or float(st.get("stroke_width", 0) or 0) == 0.0
+            base_fs = int(st.get("font_size") or p.get("font_size") or (96 if is_portrait else 88))
+            fs = max(18, int(round(base_fs * scale)))
+            txt = str(p.get("text") or "")
+            f_pop = _load_pillow_font(fs, serif=is_editorial, sample_text=txt)
+            main_col = _scale_alpha(_parse_rgba_tuple(st.get("color") or p.get("color") or ("#FFFFFF" if is_editorial else accent_hex)), op)
+            hl_col = _scale_alpha(_parse_rgba_tuple(st.get("accent_color") or p.get("highlight_color") or "#2EC9F3"), op)
+            stroke_w = 0 if is_editorial else max(2, int(round(float(st.get("stroke_width", 6)) * 0.55)))
+            stroke_col = _scale_alpha(_parse_rgba_tuple(st.get("stroke_color") or "#0A0D24"), op)
+            highlights: list[str] = []
+            for item in p.get("highlights") or []:
+                if isinstance(item, Mapping):
+                    s = str(item.get("text") or "").strip()
+                else:
+                    s = str(item or "").strip()
+                if s:
+                    highlights.append(s)
+            hl_term = next((t for t in highlights if t in txt), "")
+
+            tb = draw.textbbox((0, 0), txt, font=f_pop, stroke_width=stroke_w)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            tx = cx - tw // 2
+            ty = (cy - th) if anchor == "bottomCenter" else (cy - th // 2)
+            # 电影级柔影（零黑粗描边）
+            draw.text((tx, ty + 4), txt, font=f_pop, fill=_scale_alpha((0, 0, 0, 185), op))
+            if is_editorial and hl_term:
+                idx_hl = txt.find(hl_term)
+                segs = [
+                    (txt[:idx_hl], main_col),
+                    (hl_term, hl_col),
+                    (txt[idx_hl + len(hl_term) :], main_col),
+                ]
+                cur_x = tx
+                for seg_t, seg_c in segs:
+                    if not seg_t:
+                        continue
+                    draw.text((cur_x, ty), seg_t, font=f_pop, fill=seg_c)
+                    sb = draw.textbbox((0, 0), seg_t, font=f_pop)
+                    cur_x += sb[2] - sb[0]
+            else:
+                draw.text((tx, ty), txt, font=f_pop, fill=main_col, stroke_width=stroke_w, stroke_fill=stroke_col)
+
+        elif kind == "slam":
+            stop_s = max(0.05, float(p.get("stop_ms", 180)) / 1000.0)
+            p_slam = max(0.0, min(1.0, local / stop_s))
+            start_sc = float(p.get("start_scale", 1.65))
+            end_sc = float(p.get("end_scale", 1.0))
+            scale = start_sc + (end_sc - start_sc) * (p_slam ** 3)
+            fade_out = max(0.0, min(1.0, (dur - local) / 0.24)) if local > dur - 0.24 else 1.0
+            op = (0.35 + 0.65 * min(1.0, p_slam * 1.4)) * fade_out
+            txt = str(p.get("text") or "")
+            base_fs = int(st.get("font_size") or p.get("font_size") or (84 if is_portrait else 82))
+            if len(txt) >= 9:
+                base_fs = min(base_fs, 60)
+            elif len(txt) >= 7:
+                base_fs = min(base_fs, 70)
+            fs = max(22, int(round(base_fs * scale)))
+            is_gold_stamp = bool(p.get("double_gold_frame", True)) or str(p.get("craft_style") or p.get("variant") or "") == "s3_gold_stamp"
+            f_slam = _load_pillow_font(fs, serif=is_gold_stamp, sample_text=txt)
+            gold_col = _scale_alpha(_parse_rgba_tuple(st.get("color") or p.get("color") or "#F5D67B"), op)
+            tb = draw.textbbox((0, 0), txt, font=f_slam)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            if is_gold_stamp:
+                pad_x = max(36, int(fs * 0.50))
+                pad_y = max(20, int(fs * 0.28))
+                bx1, by1 = cx - tw // 2 - pad_x, cy - th // 2 - pad_y
+                bx2, by2 = cx + tw // 2 + pad_x, cy + th // 2 + pad_y
+                # 外层淡金细框 + 内层 2px 暖金实框 + 深暗质感底
+                draw.rounded_rectangle(
+                    [bx1 - 7, by1 - 7, bx2 + 7, by2 + 7],
+                    radius=12,
+                    outline=_scale_alpha((231, 200, 111, 95), op),
+                    width=2,
+                )
+                draw.rounded_rectangle(
+                    [bx1, by1, bx2, by2],
+                    radius=8,
+                    fill=_scale_alpha((14, 16, 22, 218), op),
+                    outline=_scale_alpha((231, 200, 111, 240), op),
+                    width=2,
+                )
+                tx, ty = cx - tw // 2, cy - th // 2 - 2
+                draw.text((tx, ty + 3), txt, font=f_slam, fill=_scale_alpha((0, 0, 0, 165), op))
+                draw.text((tx, ty), txt, font=f_slam, fill=gold_col)
+                lead_txt = str(p.get("lead_text") or "").strip()
+                if lead_txt:
+                    f_lead = _load_pillow_font(34 if is_portrait else 32, serif=True, sample_text=lead_txt)
+                    lb = draw.textbbox((0, 0), lead_txt, font=f_lead)
+                    lw, lh = lb[2] - lb[0], lb[3] - lb[1]
+                    draw.text((cx - lw // 2, by1 - lh - 22), lead_txt, font=f_lead, fill=_scale_alpha((235, 238, 244, 240), op))
+            else:
+                stroke_col = _scale_alpha(_parse_rgba_tuple(st.get("stroke_color") or "#0A0D24"), op)
+                stroke_w = max(3, int(round(float(st.get("stroke_width", 6.0)))))
+                tx, ty = cx - tw // 2, cy - th // 2
+                draw.text((tx, ty + 5), txt, font=f_slam, fill=_scale_alpha((0, 0, 0, 175), op))
+                draw.text((tx, ty), txt, font=f_slam, fill=gold_col, stroke_width=stroke_w, stroke_fill=stroke_col)
+            sub_txt = str(p.get("subtext") or "")
+            if sub_txt and local >= stop_s:
+                sub_op = max(0.0, min(1.0, (local - stop_s) / 0.15)) * fade_out
+                f_sub = _load_pillow_font(30, serif=False, sample_text=sub_txt)
+                sb = draw.textbbox((0, 0), sub_txt, font=f_sub)
+                sw, sh = sb[2] - sb[0], sb[3] - sb[1]
+                sx1, sy1 = cx - sw // 2 - 18, cy + th // 2 + 34
+                draw.rounded_rectangle([sx1, sy1, sx1 + sw + 36, sy1 + sh + 14], radius=10, fill=_scale_alpha((10, 13, 36, 210), sub_op))
+                draw.text((sx1 + 18, sy1 + 6), sub_txt, font=f_sub, fill=_scale_alpha((255, 255, 255, 255), sub_op))
+
+        else:
+            # 通用透明卡片兜底（绝不出空帧）
+            op = _ease_out_cubic(local / 0.18) * (max(0.0, min(1.0, (dur - local) / 0.15)) if local > dur - 0.15 else 1.0)
+            txt = str(p.get("text") or p.get("title") or p.get("question") or kind)
+            f_gen = _load_pillow_font(48, serif=False, sample_text=txt)
+            tb = draw.textbbox((0, 0), txt, font=f_gen)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            x1, y1 = cx - tw // 2 - 28, cy - th // 2 - 18
+            draw.rounded_rectangle(
+                [x1, y1, x1 + tw + 56, y1 + th + 36],
+                radius=16,
+                fill=_scale_alpha((11, 15, 26, 215), op),
+                outline=_scale_alpha(_parse_rgba_tuple(accent_hex), op),
+                width=2,
+            )
+            draw.text((x1 + 28, y1 + 18), txt, font=f_gen, fill=_scale_alpha((255, 255, 255, 255), op))
+
+    return img
+
+
+def render_still_via_pillow(
+    window: Mapping[str, Any],
+    local_t_s: float,
+    canvas: Mapping[str, Any],
+    theme_tokens: Mapping[str, Any],
+    out_png: str | Path,
+) -> Path:
+    """用内置 Pillow 渲染单帧透明 RGBA PNG（作为无 Chrome / CDP 失败时的零中断兜底）。"""
+
+    if not _pillow_available():
+        raise HyperFramesUnavailableError("Pillow 不可用，无法执行 Pillow 透明静帧兜底渲染")
+    out = Path(out_png)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    img = _render_pillow_frame(window, max(0.0, float(local_t_s)), canvas, theme_tokens)
+    tmp = out.with_suffix(".tmp.png")
+    img.save(tmp, format="PNG")
+    os.replace(tmp, out)
+    return out
+
+
+def render_window_via_pillow(
+    window: Mapping[str, Any],
+    canvas: Mapping[str, Any],
+    theme_tokens: Mapping[str, Any],
+    out_path: str | Path,
+    *,
+    codec: str = "prores_4444",
+) -> Path:
+    """用内置 Pillow 高帧率 PNG 序列管道直连 FFmpeg，封装真透明 ProRes 4444 / VP9 Alpha 视频。"""
+
+    import io
+
+    if not _pillow_available():
+        raise HyperFramesUnavailableError("Pillow 不可用，无法执行 Pillow 透明视频兜底渲染")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HyperFramesUnavailableError("缺少 ffmpeg，无法封装透明视频流")
+
+    fps = float(canvas["fps"])
+    frame_count = int(window.get("frame_count") or max(1, round(int(window["duration_ms"]) * fps / 1000.0)))
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = target.with_name(f".{target.name}.tmp{target.suffix}")
+
+    if codec == "vp9_alpha":
+        enc_args = ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-crf", "24", "-b:v", "0"]
+    else:
+        enc_args = ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]
+
+    ff_cmd = [
+        ffmpeg, "-y", "-v", "error",
+        "-f", "image2pipe", "-vcodec", "png", "-r", f"{fps:.6f}", "-i", "pipe:0",
+        *enc_args, str(tmp_out),
+    ]
+    ff_proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        assert ff_proc.stdin is not None
+        for f_idx in range(frame_count):
+            t_sec = f_idx / fps
+            img = _render_pillow_frame(window, t_sec, canvas, theme_tokens)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            ff_proc.stdin.write(buf.getvalue())
+        ff_proc.stdin.close()
+        stderr_bytes = ff_proc.stderr.read() if ff_proc.stderr else b""
+        rc = ff_proc.wait(timeout=120)
+        if rc != 0 or not tmp_out.is_file():
+            raise RuntimeError(
+                f"Pillow->FFmpeg 透明封装失败 (exit={rc}): {stderr_bytes.decode('utf-8', errors='replace')[-400:]}"
+            )
+        os.replace(tmp_out, target)
+    finally:
+        for pipe in (ff_proc.stdin, ff_proc.stderr):
+            if pipe is not None and not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if ff_proc.poll() is None:
+            ff_proc.kill()
+            try:
+                ff_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+    return target
+
+
+def compute_window_sample_secs(
+    window: Mapping[str, Any] | None,
+    *,
+    duration_s: float,
+) -> list[float]:
+    """按窗口内各事件的峰值时刻生成抽帧时间点列表，避免单中点恰好落入双事件空隙而误杀正常窗口。"""
+
+    dur = max(0.05, float(duration_s))
+    max_t = max(0.0, dur - 0.02)
+    raw_times: list[float] = []
+
+    if isinstance(window, Mapping):
+        for ev in window.get("local_events") or []:
+            if not isinstance(ev, Mapping):
+                continue
+            s_ms = max(0, int(ev.get("start_ms", 0) or 0))
+            e_ms = int(ev.get("end_ms", s_ms + 100) or (s_ms + 100))
+            if e_ms <= s_ms:
+                continue
+            ev_dur = e_ms - s_ms
+            kind = str(ev.get("kind") or "")
+            if kind in ("slam", "stamp"):
+                peak_ms = min(e_ms - 1, s_ms + min(300, max(1, ev_dur // 2)))
+            elif kind in ("typewriter", "dataCounter"):
+                peak_ms = min(e_ms - 1, s_ms + int(round(ev_dur * 0.80)))
+            else:
+                peak_ms = s_ms + ev_dur // 2
+            raw_times.append(min(max_t, max(0.0, peak_ms / 1000.0)))
+        if not raw_times and isinstance(window.get("event_spans_ms"), Sequence):
+            win_start_ms = int(window.get("start_ms", 0) or 0)
+            for span in window.get("event_spans_ms") or []:
+                if isinstance(span, Sequence) and not isinstance(span, (str, bytes)) and len(span) >= 2:
+                    try:
+                        s_ms = max(0, int(span[0]) - win_start_ms)
+                        e_ms = max(0, int(span[1]) - win_start_ms)
+                    except (TypeError, ValueError):
+                        continue
+                    if e_ms > s_ms:
+                        peak_ms = s_ms + (e_ms - s_ms) // 2
+                        raw_times.append(min(max_t, max(0.0, peak_ms / 1000.0)))
+
+    if not raw_times:
+        # 未提供 local_events 时在窗口内按 5 个分位点多帧抽样，覆盖双事件稀疏窗
+        fractions = (0.15, 0.35, 0.50, 0.65, 0.85) if dur >= 0.4 else (0.50,)
+        raw_times = [min(max_t, max(0.0, dur * frac)) for frac in fractions]
+
+    # 去重（间距 < 40ms 合并）并保序，最多抽 8 帧兼顾速度与精度
+    dedup: list[float] = []
+    for t_val in sorted(raw_times):
+        if not dedup or abs(t_val - dedup[-1]) >= 0.04:
+            dedup.append(round(t_val, 3))
+    if len(dedup) > 8:
+        step = (len(dedup) - 1) / 7.0
+        dedup = [dedup[int(round(i * step))] for i in range(8)]
+    return dedup
+
+
+def _run_probe_popen(cmd: Sequence[str], *, timeout: float = 20.0) -> tuple[int, bytes, bytes]:
+    """用 Popen 运行只读 ffprobe/ffmpeg 探针（避免外部测试 mock subprocess.run 误伤透明通道质检）。"""
+
+    proc = subprocess.Popen(list(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        stdout_b, stderr_b = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout_b, stderr_b = proc.communicate()
+        return -1, stdout_b or b"", stderr_b or b"probe timeout"
+    return int(proc.returncode or 0), stdout_b or b"", stderr_b or b""
+
+
+def _extract_frame_alpha_extrema(
+    ffmpeg: str,
+    media_path: Path,
+    seek_s: float,
+    *,
+    is_vp9: bool,
+) -> tuple[int, int] | None:
+    """提取指定时刻单帧 RGBA 的 Alpha 极值 `(alpha_min, alpha_max)`；VP9 强制使用 `libvpx-vp9` 解码保留透明通道。"""
+
+    pre_args = ["-c:v", "libvpx-vp9"] if is_vp9 else []
+    # 短窗口把 -ss 放在 -i 之后可保证帧精确（不会回弹至 t=0 淡入空帧）
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-v",
+        "error",
+        *pre_args,
+        "-i",
+        str(media_path),
+        "-ss",
+        f"{max(0.0, seek_s):.3f}",
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "pipe:1",
+    ]
+    rc, stdout_b, _ = _run_probe_popen(cmd, timeout=20.0)
+    if rc == 0 and stdout_b and len(stdout_b) >= 4:
+        alphas = stdout_b[3::4]
+        if alphas:
+            return int(min(alphas)), int(max(alphas))
+    return None
+
+
+def probe_alpha_non_empty(
+    media_path: str | Path,
+    *,
+    sample_sec: float | None = None,
+    sample_secs: Sequence[float] | None = None,
+    window: Mapping[str, Any] | None = None,
+    require_transparent_bg: bool = True,
+) -> dict[str, Any]:
+    """用 ffprobe + ffmpeg(rawvideo RGBA) 核验透明视频含真实 Alpha、非全透明空片且非全不透明块。
+
+    - 支持按 `window["local_events"]` 各事件峰值多点抽样，避免单中点落在多事件空隙误杀正常窗口；
+    - 遇到 `vp9` / `.webm` 显式使用 `-c:v libvpx-vp9` 解码，防止默认 VP9 解码把透明通道读成全 255 不透明；
+    - 同时校验透明背景（`alpha_min < 240`）与可见前景（`alpha_max > 16`），绝不放行不透明遮罩或全透明空片。
+    """
+
+    p = Path(media_path)
+    if not p.is_file() or p.stat().st_size < 128:
+        return {"ok": False, "reason": "文件不存在或体积过小"}
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffprobe:
+        return {"ok": True, "reason": "无 ffprobe，跳过深度探活"}
+
+    pr_rc, pr_out_b, pr_err_b = _run_probe_popen(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,pix_fmt,width,height,nb_frames,duration:stream_tags=alpha_mode",
+            "-of",
+            "json",
+            str(p),
+        ],
+        timeout=15.0,
+    )
+    if pr_rc != 0:
+        return {"ok": False, "reason": f"ffprobe 失败: {pr_err_b.decode('utf-8', errors='replace').strip()}"}
+    streams = json.loads(pr_out_b.decode("utf-8", errors="replace") or "{}").get("streams") or []
+    if not streams:
+        return {"ok": False, "reason": "未检测到视频流"}
+    st = streams[0]
+    codec_name = str(st.get("codec_name") or "").lower()
+    pix_fmt = str(st.get("pix_fmt") or "")
+    tags = st.get("tags") if isinstance(st.get("tags"), Mapping) else {}
+    alpha_mode_tag = str(tags.get("alpha_mode") or "").strip()
+    is_vp9 = codec_name == "vp9" or p.suffix.lower() == ".webm"
+    has_alpha_fmt = any(tok in pix_fmt for tok in ("yuva", "rgba", "argb", "bgra", "abgr", "gbra")) or (
+        is_vp9 and alpha_mode_tag == "1"
+    )
+    info: dict[str, Any] = {
+        "ok": has_alpha_fmt,
+        "codec_name": codec_name or st.get("codec_name"),
+        "pix_fmt": "yuva420p" if (is_vp9 and alpha_mode_tag == "1" and pix_fmt == "yuv420p") else pix_fmt,
+        "raw_pix_fmt": pix_fmt,
+        "alpha_mode": alpha_mode_tag or None,
+        "decoder_used": "libvpx-vp9" if is_vp9 else "default",
+        "width": st.get("width"),
+        "height": st.get("height"),
+        "has_alpha_fmt": has_alpha_fmt,
+        "non_empty_alpha": None,
+        "opaque_frame_detected": False,
+        "samples": [],
+    }
+    if not has_alpha_fmt:
+        info["reason"] = f"像素格式 {pix_fmt!r} 不含 Alpha 通道"
+        return info
+
+    if ffmpeg:
+        raw_dur = st.get("duration")
+        try:
+            dur = float(raw_dur) if raw_dur is not None and float(raw_dur) > 0 else 0.0
+        except (TypeError, ValueError):
+            dur = 0.0
+        if dur <= 0.0 and isinstance(window, Mapping) and int(window.get("duration_ms") or 0) > 0:
+            dur = int(window["duration_ms"]) / 1000.0
+        if dur <= 0.0:
+            dur = 1.0
+
+        if sample_secs is not None and len(sample_secs) > 0:
+            times_to_check = [max(0.0, min(max(0.0, dur - 0.02), float(t))) for t in sample_secs]
+        elif window is not None:
+            times_to_check = compute_window_sample_secs(window, duration_s=dur)
+        elif sample_sec is not None:
+            times_to_check = [max(0.0, min(max(0.0, dur - 0.02), float(sample_sec)))]
+        else:
+            times_to_check = compute_window_sample_secs(None, duration_s=dur)
+
+        samples: list[dict[str, Any]] = []
+        for seek_s in times_to_check:
+            extrema = _extract_frame_alpha_extrema(ffmpeg, p, seek_s, is_vp9=is_vp9)
+            if extrema is None and seek_s > 0.0:
+                extrema = _extract_frame_alpha_extrema(ffmpeg, p, 0.0, is_vp9=is_vp9)
+            if extrema is not None:
+                lo, hi = extrema
+                samples.append({"t_sec": round(seek_s, 3), "alpha_min": lo, "alpha_max": hi})
+
+        info["samples"] = samples
+        if not samples:
+            info["ok"] = False
+            info["non_empty_alpha"] = False
+            info["reason"] = "FFmpeg 抽帧解码失败，无法验证 Alpha 通道"
+            return info
+
+        min_lo = min(s["alpha_min"] for s in samples)
+        max_hi = max(s["alpha_max"] for s in samples)
+        opaque_detected = any(s["alpha_min"] >= 240 for s in samples)
+        info["alpha_min"] = int(min_lo)
+        info["alpha_max"] = int(max_hi)
+        info["opaque_frame_detected"] = opaque_detected
+        info["non_empty_alpha"] = bool(max_hi > 16 and (not require_transparent_bg or not opaque_detected))
+
+        if require_transparent_bg and opaque_detected:
+            bad_s = next(s for s in samples if s["alpha_min"] >= 240)
+            info["ok"] = False
+            info["reason"] = (
+                f"抽帧 @{bad_s['t_sec']:.2f}s 全不透明 (alpha_min={bad_s['alpha_min']}, alpha_max={bad_s['alpha_max']})，"
+                "透明背景丢失"
+            )
+            return info
+
+        if max_hi <= 16:
+            t_list = ",".join(f"{s['t_sec']:.2f}s" for s in samples)
+            info["ok"] = False
+            info["reason"] = f"抽帧 @[{t_list}] 全透明 (alpha_max={max_hi})"
+            return info
+
+    return info
+
+
 class HyperFramesAdapter:
-    """100% 自研、Apache-2.0 永久免费商用 HTML+CSS+GSAP 透明动效渲染器（支持 hyperframes CLI 或 Headless Chrome CDP）。"""
+    """100% 自研、Apache-2.0 永久免费商用 HTML+CSS+GSAP 透明动效渲染器（CLI / Chrome CDP / 内置 Pillow 兜底）。"""
 
     name = "hyperframes"
 
@@ -1472,16 +2797,25 @@ class HyperFramesAdapter:
         chrome_bin: str | None = None,
         hyperframes_cmd: Sequence[str] | None = None,
         gsap_js_path: str | Path | None = None,
+        allow_pillow_fallback: bool = True,
     ) -> None:
         self._hf_cmd = [str(x) for x in hyperframes_cmd] if hyperframes_cmd is not None else find_hyperframes_cli()
         self._chrome_bin = chrome_bin if chrome_bin is not None else find_chrome_binary()
         self._gsap_js_path = gsap_js_path
+        self._allow_pillow_fallback = bool(allow_pillow_fallback)
+
+    def has_browser_renderer(self) -> bool:
+        """判断是否具备真实浏览器 / HyperFrames CLI 渲染能力（区别于仅 Pillow 兜底）。"""
+
+        return bool((self._hf_cmd or self._chrome_bin) and shutil.which("ffmpeg"))
 
     def is_available(self) -> tuple[bool, str]:
         if self._hf_cmd:
             return True, f"hyperframes_cli:{' '.join(self._hf_cmd)}"
         if self._chrome_bin and shutil.which("ffmpeg"):
             return True, f"chrome_cdp:{self._chrome_bin}"
+        if self._allow_pillow_fallback and _pillow_available() and shutil.which("ffmpeg"):
+            return True, "pillow_prores4444"
         if not self._chrome_bin:
             return False, "未找到 hyperframes CLI 或本机 Chrome/Chromium（请安装 Chrome 或设置 TALKCUT_CHROME_BIN）"
         return False, "找到 Chrome 但缺少 ffmpeg，无法封装透明 ProRes 4444 / VP9 alpha"
@@ -1558,35 +2892,45 @@ class HyperFramesAdapter:
         if not ok:
             raise HyperFramesUnavailableError(reason)
 
+        if not self._chrome_bin:
+            if self._allow_pillow_fallback and _pillow_available():
+                return render_still_via_pillow(window, local_t_s, canvas, theme_tokens, out_png)
+            raise HyperFramesUnavailableError(reason)
+
         w = int(canvas["width"])
         h = int(canvas["height"])
         out = Path(out_png)
         out.parent.mkdir(parents=True, exist_ok=True)
         html_str = compile_window_to_html(window, canvas, theme_tokens, gsap_js_path=self._gsap_js_path)
 
-        with tempfile.TemporaryDirectory(prefix="hf-still-") as tmp_dir:
-            tmp_root = Path(tmp_dir)
-            html_path = tmp_root / "index.html"
-            html_path.write_text(html_str, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="hf-still-") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                html_path = tmp_root / "index.html"
+                html_path.write_text(html_str, encoding="utf-8")
 
-            proc, port = self._start_headless_chrome(tmp_root / "chrome_profile")
-            try:
-                cdp, _ = self._open_page_cdp(port, html_path, w, h)
+                proc, port = self._start_headless_chrome(tmp_root / "chrome_profile")
                 try:
-                    cdp.call("Runtime.evaluate", {"expression": f"window.__HF_SEEK__({max(0.0, float(local_t_s)):.6f})"})
-                    shot = cdp.call("Page.captureScreenshot", {"format": "png", "omitBackground": True})
-                    png_bytes = base64.b64decode(shot["data"])
-                    tmp_png = out.with_suffix(".tmp.png")
-                    tmp_png.write_bytes(png_bytes)
-                    os.replace(tmp_png, out)
+                    cdp, _ = self._open_page_cdp(port, html_path, w, h)
+                    try:
+                        cdp.call("Runtime.evaluate", {"expression": f"window.__HF_SEEK__({max(0.0, float(local_t_s)):.6f})"})
+                        shot = cdp.call("Page.captureScreenshot", {"format": "png", "omitBackground": True})
+                        png_bytes = base64.b64decode(shot["data"])
+                        tmp_png = out.with_suffix(".tmp.png")
+                        tmp_png.write_bytes(png_bytes)
+                        os.replace(tmp_png, out)
+                    finally:
+                        cdp.close()
                 finally:
-                    cdp.close()
-            finally:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+        except Exception:
+            if self._allow_pillow_fallback and _pillow_available():
+                return render_still_via_pillow(window, local_t_s, canvas, theme_tokens, out_png)
+            raise
         return out
 
     def _render_window_via_cli(
@@ -1594,15 +2938,27 @@ class HyperFramesAdapter:
         html_dir: Path,
         out_path: Path,
         codec: str,
-    ) -> None:
+        *,
+        window: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         assert self._hf_cmd is not None
         fmt = "webm" if codec == "vp9_alpha" else "mov"
-        cmd = [*self._hf_cmd, "render", str(html_dir), "--format", fmt, "--output", str(out_path)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0 or not out_path.is_file():
-            raise RuntimeError(
-                f"hyperframes CLI 渲染失败 (exit={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-400:]}"
-            )
+        tmp_out = out_path.with_name(f".{out_path.name}.tmp{out_path.suffix}")
+        try:
+            cmd = [*self._hf_cmd, "render", str(html_dir), "--format", fmt, "--output", str(tmp_out)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0 or not tmp_out.is_file():
+                raise RuntimeError(
+                    f"hyperframes CLI 渲染失败 (exit={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-400:]}"
+                )
+            alpha_check = probe_alpha_non_empty(tmp_out, window=window)
+            if not alpha_check.get("ok", True):
+                raise RuntimeError(f"hyperframes CLI 输出透明校验失败: {alpha_check.get('reason')}")
+            os.replace(tmp_out, out_path)
+            return alpha_check
+        finally:
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
 
     def _render_window_via_cdp(
         self,
@@ -1738,9 +3094,16 @@ class HyperFramesAdapter:
 
             out_path = out_root / f"{win_id}.{ext}"
             cached_path = (cache_root / f"{win_sha}.{ext}") if cache_root is not None else None
-            cache_hit = bool(cached_path is not None and _probe_valid_media(cached_path))
+            cache_probe = probe_alpha_non_empty(cached_path, window=win) if (cached_path is not None and cached_path.is_file()) else {"ok": False}
+            cache_hit = bool(cache_probe.get("ok"))
             if cache_hit and cached_path is not None:
-                shutil.copy2(cached_path, out_path)
+                tmp_cp = out_path.with_name(f".{out_path.name}.cachetmp{out_path.suffix}")
+                try:
+                    shutil.copy2(cached_path, tmp_cp)
+                    os.replace(tmp_cp, out_path)
+                finally:
+                    if tmp_cp.exists():
+                        tmp_cp.unlink(missing_ok=True)
 
             prepared.append(
                 {
@@ -1752,6 +3115,8 @@ class HyperFramesAdapter:
                     "output_path": out_path,
                     "cache_path": cached_path,
                     "cache_hit": cache_hit,
+                    "_rendered_ok": cache_hit,
+                    "pix_fmt": str(cache_probe.get("pix_fmt") or pix_fmt) if cache_hit else pix_fmt,
                     "render_seconds": 0.0,
                 }
             )
@@ -1762,44 +3127,99 @@ class HyperFramesAdapter:
             if not ok:
                 raise HyperFramesUnavailableError(reason)
 
+            def _fallback_pillow_items(items_to_render: Sequence[dict[str, Any]], err_reason: str) -> None:
+                if not (self._allow_pillow_fallback and _pillow_available()):
+                    raise RuntimeError(err_reason)
+                for idx, item in enumerate(items_to_render, start=1):
+                    # 仅跳过本轮已通过透明通道强校验的窗口，绝不放行磁盘残留旧文件或坏输出
+                    if item.get("_rendered_ok") is True:
+                        continue
+                    if on_progress:
+                        on_progress(
+                            int(round((idx - 1) / max(1, len(items_to_render)) * 100)),
+                            "pillow_fallback",
+                            f"Pillow PNG 透明兜底渲染 {item['window_id']}",
+                        )
+                    t0 = time.perf_counter()
+                    render_window_via_pillow(
+                        item["window"],
+                        canvas,
+                        theme_tokens,
+                        item["output_path"],
+                        codec=codec,
+                    )
+                    alpha_check = probe_alpha_non_empty(item["output_path"], window=item["window"])
+                    if not alpha_check.get("ok", True):
+                        item["output_path"].unlink(missing_ok=True)
+                        raise RuntimeError(f"Pillow 兜底输出透明校验失败: {alpha_check.get('reason')}")
+                    item["render_seconds"] = round(time.perf_counter() - t0, 3)
+                    item["render_engine"] = "pillow_fallback"
+                    item["fallback_reason"] = err_reason
+                    item["pix_fmt"] = str(alpha_check.get("pix_fmt") or pix_fmt)
+                    item["_rendered_ok"] = True
+
             if self._hf_cmd:
                 for idx, item in enumerate(pending, start=1):
                     if on_progress:
                         on_progress(int(round((idx - 1) / len(pending) * 100)), "hyperframes_cli", f"渲染 {item['window_id']}")
                     t0 = time.perf_counter()
-                    self._render_window_via_cli(item["html_dir"], item["output_path"], codec)
-                    item["render_seconds"] = round(time.perf_counter() - t0, 3)
-            else:
-                with tempfile.TemporaryDirectory(prefix="hf-chrome-") as chrome_tmp:
-                    proc, port = self._start_headless_chrome(Path(chrome_tmp))
                     try:
-                        for idx, item in enumerate(pending, start=1):
-                            if on_progress:
-                                on_progress(int(round((idx - 1) / len(pending) * 100)), "hyperframes_cdp", f"Chrome CDP 渲染 {item['window_id']}")
-                            t0 = time.perf_counter()
-                            fc = int(item["window"].get("frame_count") or max(1, round(int(item["window"]["duration_ms"]) * fps / 1000.0)))
-                            self._render_window_via_cdp(
-                                port,
-                                item["html_path"],
-                                item["output_path"],
-                                width=w,
-                                height=h,
-                                fps=fps,
-                                frame_count=fc,
-                                codec=codec,
-                            )
-                            item["render_seconds"] = round(time.perf_counter() - t0, 3)
-                    finally:
-                        proc.terminate()
+                        alpha_check = self._render_window_via_cli(
+                            item["html_dir"],
+                            item["output_path"],
+                            codec,
+                            window=item["window"],
+                        )
+                        item["render_seconds"] = round(time.perf_counter() - t0, 3)
+                        item["render_engine"] = "hyperframes_cli"
+                        item["pix_fmt"] = str(alpha_check.get("pix_fmt") or pix_fmt)
+                        item["_rendered_ok"] = True
+                    except Exception as exc:
+                        _fallback_pillow_items([item], f"hyperframes_cli 失败回退 Pillow: {exc}")
+            elif self._chrome_bin:
+                try:
+                    with tempfile.TemporaryDirectory(prefix="hf-chrome-") as chrome_tmp:
+                        proc, port = self._start_headless_chrome(Path(chrome_tmp))
                         try:
-                            proc.wait(timeout=3.0)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
+                            for idx, item in enumerate(pending, start=1):
+                                if on_progress:
+                                    on_progress(int(round((idx - 1) / len(pending) * 100)), "hyperframes_cdp", f"Chrome CDP 渲染 {item['window_id']}")
+                                t0 = time.perf_counter()
+                                fc = int(item["window"].get("frame_count") or max(1, round(int(item["window"]["duration_ms"]) * fps / 1000.0)))
+                                self._render_window_via_cdp(
+                                    port,
+                                    item["html_path"],
+                                    item["output_path"],
+                                    width=w,
+                                    height=h,
+                                    fps=fps,
+                                    frame_count=fc,
+                                    codec=codec,
+                                )
+                                alpha_check = probe_alpha_non_empty(item["output_path"], window=item["window"])
+                                if not alpha_check.get("ok", True):
+                                    item["output_path"].unlink(missing_ok=True)
+                                    _fallback_pillow_items([item], f"Chrome CDP 输出透明校验失败: {alpha_check.get('reason')}")
+                                    continue
+                                item["render_seconds"] = round(time.perf_counter() - t0, 3)
+                                item["render_engine"] = "chrome_cdp"
+                                item["pix_fmt"] = str(alpha_check.get("pix_fmt") or pix_fmt)
+                                item["_rendered_ok"] = True
+                        finally:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=3.0)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                except Exception as exc:
+                    _fallback_pillow_items(pending, f"Chrome CDP 失败回退 Pillow: {exc}")
+            else:
+                _fallback_pillow_items(pending, "无 Chrome 可用，直接走 Pillow PNG->ProRes4444")
 
             if cache_root is not None:
                 cache_root.mkdir(parents=True, exist_ok=True)
                 for item in pending:
-                    if item["cache_path"] is not None and item["output_path"].is_file():
+                    if item.get("_rendered_ok") is True and item["cache_path"] is not None and item["output_path"].is_file():
                         tmp_c = item["cache_path"].with_suffix(".tmp")
                         shutil.copy2(item["output_path"], tmp_c)
                         os.replace(tmp_c, item["cache_path"])
@@ -1811,9 +3231,12 @@ class HyperFramesAdapter:
                 "end_ms": int(item["window"]["end_ms"]),
                 "path": str(item["output_path"]),
                 "html_path": str(item["html_path"]),
-                "pix_fmt": pix_fmt,
+                "pix_fmt": str(item.get("pix_fmt") or pix_fmt),
+                "codec": codec,
                 "window_sha256": item["window_sha256"],
                 "backend": self.name,
+                "render_engine": item.get("render_engine", "cache" if item["cache_hit"] else "chrome_cdp"),
+                "fallback_reason": item.get("fallback_reason"),
                 "cached": bool(item["cache_hit"]),
                 "render_seconds": float(item["render_seconds"]),
             }
@@ -1825,8 +3248,12 @@ __all__ = [
     "HyperFramesAdapter",
     "HyperFramesUnavailableError",
     "compile_window_to_html",
+    "compute_window_sample_secs",
     "export_preview_html",
     "find_chrome_binary",
     "find_hyperframes_cli",
+    "probe_alpha_non_empty",
+    "render_still_via_pillow",
+    "render_window_via_pillow",
     "solve_spring_py",
 ]

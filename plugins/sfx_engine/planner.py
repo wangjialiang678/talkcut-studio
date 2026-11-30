@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,9 @@ except ImportError:
 
 
 SCHEMA_SFX_PLAN = "talkcut.sfx_plan/v1"
+SCHEMA_SFX_PLAN_V2 = "talkcut.sfx_plan/v2"
+VALID_GAIN_MODES: frozenset[str] = frozenset({"static", "sidechain", "macro_swell"})
+VALID_WHOOSH_SCOPES: frozenset[str] = frozenset({"all", "opening_only", "opening_and_chapter", "none"})
 
 # 兼容设计文档别名 → 12 枚核心拟音 ID
 CATEGORY_ALIASES: dict[str, str] = {
@@ -48,6 +51,7 @@ DENSITY_CONFIG: dict[str, dict[str, Any]] = {
 PRIORITY_MAP: dict[str, int] = {
     "slam": 100,
     "stamp": 95,
+    "frostedTitleCard": 90,
     "chapterCard": 90,
     "chapter_start": 88,
     "qaCard": 80,
@@ -67,12 +71,15 @@ PRIORITY_MAP: dict[str, int] = {
 IMPACT_CATEGORIES: frozenset[str] = frozenset({"stamp_thud", "impact_sub"})
 
 # minimal 档仅保留的高价值事件类型
-MINIMAL_ALLOWED_KINDS: frozenset[str] = frozenset({"slam", "stamp", "chapterCard", "chapter_start", "qaCard"})
+MINIMAL_ALLOWED_KINDS: frozenset[str] = frozenset(
+    {"slam", "stamp", "frostedTitleCard", "chapterCard", "chapter_start", "qaCard"}
+)
 
 # overlay kind → 默认拟音类目与触发偏移（ms）
 OVERLAY_KIND_TO_SFX: dict[str, tuple[str, int, float]] = {
     "slam": ("stamp_thud", 100, -12.0),
     "stamp": ("stamp_thud", 90, -13.0),
+    "frostedTitleCard": ("whoosh_soft", 0, -18.0),
     "chapterCard": ("chapter_chime", 0, -16.0),
     "qaCard": ("pop_soft", 0, -18.0),
     "dataCounter": ("ding_warm", 850, -16.0),
@@ -83,6 +90,16 @@ OVERLAY_KIND_TO_SFX: dict[str, tuple[str, int, float]] = {
     "popIn": ("pop_bright", 0, -18.0),
     "typewriter": ("typewriter_tick", 0, -24.0),
     "transition": ("whoosh_fast", 0, -18.0),
+}
+
+# 模板自然联动默认映射（Sprint 3 旗舰节奏：开场钩子 whoosh_soft、金框 slam 重击 -12dB、胸口名牌轻柔 -22dB、章节切换 -18dB）
+STYLE_OVERLAY_SFX_DEFAULTS: dict[str, tuple[str, int, float]] = {
+    "slam": ("stamp_thud", 140, -12.0),
+    "opening_hook": ("whoosh_soft", 0, -18.0),
+    "popIn": ("pop_soft", 0, -18.0),
+    "frostedTitleCard": ("whoosh_soft", 0, -18.0),
+    "lowerThird": ("pop_soft", 0, -22.0),
+    "chapter_start": ("chapter_chime", 0, -18.0),
 }
 
 
@@ -145,14 +162,252 @@ def _build_asset_ref(category: str, manifest: Mapping[str, Any], assets_dir: Pat
     return asset_obj, meta
 
 
+def _resolve_opening_end_ms(
+    handoff: Mapping[str, Any],
+    duration_ms: int,
+    *,
+    opening_end_ms: int | None = None,
+    effective_plan: Mapping[str, Any] | None = None,
+    style_audio: Mapping[str, Any] | None = None,
+) -> int:
+    """推导开场段结束时间点（毫秒），用于 `transition_whoosh_scope == 'opening_only'` 判定。"""
+    if isinstance(opening_end_ms, int) and opening_end_ms >= 0:
+        return opening_end_ms
+    for src in (style_audio, effective_plan):
+        if isinstance(src, Mapping) and isinstance(src.get("opening_end_ms"), int):
+            val = int(src["opening_end_ms"])
+            if val >= 0:
+                return val
+    chapters = [ch for ch in (handoff.get("chapters") or []) if isinstance(ch, Mapping)]
+    if chapters:
+        first_end = chapters[0].get("end_ms")
+        if isinstance(first_end, int) and first_end > 0:
+            return first_end
+        if len(chapters) >= 2:
+            second_start = chapters[1].get("start_ms")
+            if isinstance(second_start, int) and second_start > 0:
+                return second_start
+    return min(15000, max(1000, duration_ms // 4))
+
+
+def _resolve_event_section(
+    trigger_ms: int,
+    opening_end_ms: int,
+    explicit_section: str | None = None,
+) -> str:
+    if isinstance(explicit_section, str) and explicit_section.strip().lower() in ("opening", "body"):
+        return explicit_section.strip().lower()
+    return "opening" if trigger_ms < opening_end_ms else "body"
+
+
+def _is_transition_whoosh_allowed(
+    *,
+    scope: str,
+    trigger_ms: int,
+    opening_end_ms: int,
+    section: str | None = None,
+    sections: Mapping[str, Any] | None = None,
+    is_chapter_boundary: bool = False,
+) -> bool:
+    sec_name = _resolve_event_section(trigger_ms, opening_end_ms, section)
+    sec_enabled: bool | None = None
+    if isinstance(sections, Mapping):
+        sec_cfg = sections.get(sec_name)
+        if isinstance(sec_cfg, Mapping):
+            sec_audio = sec_cfg.get("audio") if isinstance(sec_cfg.get("audio"), Mapping) else {}
+            sec_scope = sec_audio.get("transition_whoosh_scope")
+            if isinstance(sec_scope, str) and sec_scope in VALID_WHOOSH_SCOPES:
+                scope = sec_scope
+            if isinstance(sec_audio.get("transition_whoosh_enabled"), bool):
+                sec_enabled = sec_audio["transition_whoosh_enabled"]
+
+    # 先执行 scope 全局硬禁用与段落显式关闭，再严守 opening_and_chapter 范围守卫（绝不被 body.transition_whoosh_enabled=True 短路）
+    if scope == "none":
+        return False
+    if sec_enabled is False:
+        return False
+    if scope == "opening_and_chapter":
+        return sec_name == "opening" or bool(is_chapter_boundary)
+    if sec_enabled is True:
+        return True
+    if scope == "opening_only":
+        return sec_name == "opening"
+    return True
+
+
+def _lookup_sfx_map_entry(
+    sfx_event_map: Mapping[str, Any] | None,
+    keys: Sequence[str],
+    *,
+    default_offset: int,
+    default_gain: float,
+) -> tuple[str, int, float] | None:
+    if not isinstance(sfx_event_map, Mapping):
+        return None
+    for k in keys:
+        if k not in sfx_event_map or sfx_event_map[k] is None:
+            continue
+        raw = sfx_event_map[k]
+        if isinstance(raw, str) and raw.strip():
+            return resolve_category(raw), default_offset, default_gain
+        if isinstance(raw, Mapping):
+            raw_cat = str(raw.get("category") or raw.get("sfx_category") or "").strip()
+            if raw_cat:
+                off = int(raw.get("offset_ms", default_offset))
+                gain = float(raw.get("gain_db", default_gain))
+                return resolve_category(raw_cat), off, gain
+    return None
+
+
+def _resolve_overlay_event_sfx(
+    ev: Mapping[str, Any],
+    *,
+    sec_name: str,
+    sfx_event_map: Mapping[str, Any] | None,
+    use_style_defaults: bool,
+) -> tuple[str, int, float] | None:
+    """按 显式 sfx_cue_hint > 模板 sfx_event_map > 风格默认映射 > 历史 OVERLAY_KIND_TO_SFX 匹配内置 WAV。"""
+
+    kind = str(ev.get("kind") or "")
+    payload = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+
+    hint = ev.get("sfx_cue_hint") if isinstance(ev.get("sfx_cue_hint"), Mapping) else None
+    if hint and hint.get("sfx_category"):
+        return (
+            resolve_category(str(hint["sfx_category"])),
+            int(hint.get("offset_ms", 0)),
+            float(hint.get("gain_db", -16.0)),
+        )
+
+    is_frosted_title = kind == "frostedTitleCard" or (
+        kind == "chapterCard"
+        and (
+            bool(payload.get("frosted_backdrop"))
+            or payload.get("mode") == "frosted_title"
+            or payload.get("card_style") == "frostedTitleCard"
+        )
+    )
+    is_opening_hook = kind == "popIn" and (
+        sec_name == "opening"
+        or payload.get("role") == "opening_hook"
+        or payload.get("craft_style") == "editorial_hook"
+    )
+    is_craft_lower_third = kind == "lowerThird" and (
+        bool(payload.get("frosted_backdrop")) or payload.get("craft_style") == "s4_glass"
+    )
+
+    if is_frosted_title:
+        mapped = _lookup_sfx_map_entry(
+            sfx_event_map,
+            ("frostedTitleCard", "frosted_title", "opening_frosted_title", "chapterCard"),
+            default_offset=0,
+            default_gain=-18.0,
+        )
+        if mapped is not None:
+            return mapped
+        return STYLE_OVERLAY_SFX_DEFAULTS["frostedTitleCard"]
+
+    if is_opening_hook:
+        mapped = _lookup_sfx_map_entry(
+            sfx_event_map,
+            ("opening_hook", "opening_hook_pop", "popIn"),
+            default_offset=0,
+            default_gain=-18.0,
+        )
+        if mapped is not None:
+            return mapped
+        if use_style_defaults or payload.get("role") == "opening_hook" or payload.get("craft_style") == "editorial_hook":
+            return STYLE_OVERLAY_SFX_DEFAULTS["opening_hook"]
+
+    if kind == "slam":
+        slam_default_off = 140 if (payload.get("double_gold_frame") or payload.get("craft_style") == "s3_gold_stamp") else 100
+        mapped = _lookup_sfx_map_entry(
+            sfx_event_map,
+            ("slam", "body_keypoint_slam"),
+            default_offset=slam_default_off,
+            default_gain=-12.0,
+        )
+        if mapped is not None:
+            return mapped
+        return ("stamp_thud", slam_default_off, -12.0)
+
+    if kind == "lowerThird":
+        mapped = _lookup_sfx_map_entry(
+            sfx_event_map,
+            ("lowerThird", "lower_third"),
+            default_offset=0,
+            default_gain=-22.0,
+        )
+        if mapped is not None:
+            return mapped
+        if use_style_defaults or is_craft_lower_third:
+            return STYLE_OVERLAY_SFX_DEFAULTS["lowerThird"]
+
+    if kind == "popIn":
+        mapped = _lookup_sfx_map_entry(
+            sfx_event_map,
+            ("popIn",),
+            default_offset=0,
+            default_gain=-18.0,
+        )
+        if mapped is not None:
+            return mapped
+        if use_style_defaults:
+            return STYLE_OVERLAY_SFX_DEFAULTS["popIn"]
+
+    if kind in OVERLAY_KIND_TO_SFX:
+        def_cat, def_off, def_gain = OVERLAY_KIND_TO_SFX[kind]
+        mapped = _lookup_sfx_map_entry(
+            sfx_event_map,
+            (kind,),
+            default_offset=def_off,
+            default_gain=def_gain,
+        )
+        if mapped is not None:
+            return mapped
+        return def_cat, def_off, def_gain
+
+    return None
+
+
+def _is_overlay_sfx_allowed(
+    *,
+    default_enabled: bool,
+    trigger_ms: int,
+    opening_end_ms: int,
+    section: str | None = None,
+    sections: Mapping[str, Any] | None = None,
+) -> bool:
+    sec_name = _resolve_event_section(trigger_ms, opening_end_ms, section)
+    if isinstance(sections, Mapping):
+        sec_cfg = sections.get(sec_name)
+        if isinstance(sec_cfg, Mapping):
+            sec_audio = sec_cfg.get("audio") if isinstance(sec_cfg.get("audio"), Mapping) else {}
+            if isinstance(sec_audio.get("overlay_sfx_enabled"), bool):
+                return bool(sec_audio["overlay_sfx_enabled"])
+    return bool(default_enabled)
+
+
 def _collect_candidates(
     *,
     handoff: Mapping[str, Any],
     overlay_spec: Mapping[str, Any] | None,
     broll_plan: Mapping[str, Any] | None,
     density: str,
+    duration_ms: int = 0,
+    overlay_sfx_enabled: bool = True,
+    transition_whoosh_scope: str = "all",
+    opening_end_ms: int = 15000,
+    sections: Mapping[str, Any] | None = None,
+    sfx_event_map: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
+    use_style_defaults = bool(sfx_event_map) or transition_whoosh_scope in ("opening_and_chapter", "opening_only")
+    chapter_starts = [
+        int(ch["start_ms"])
+        for ch in (handoff.get("chapters") or [])
+        if isinstance(ch, Mapping) and isinstance(ch.get("start_ms"), int) and int(ch["start_ms"]) > 0
+    ]
 
     # 1. 消费 overlay_spec.json 事件
     if isinstance(overlay_spec, Mapping):
@@ -163,55 +418,127 @@ def _collect_candidates(
             if kind in ("wordKaraoke", "jumpCutZoom", "kenBurns"):
                 # 逐词卡拉OK与常规跳切默认静音
                 continue
-            if density == "minimal" and kind not in MINIMAL_ALLOWED_KINDS:
-                continue
             start_ms = ev.get("start_ms")
             if not isinstance(start_ms, int) or start_ms < 0:
                 continue
 
-            hint = ev.get("sfx_cue_hint") if isinstance(ev.get("sfx_cue_hint"), Mapping) else None
-            if hint and hint.get("sfx_category"):
-                cat = resolve_category(str(hint["sfx_category"]))
-                hint_offset = int(hint.get("offset_ms", 0))
-                base_gain = float(hint.get("gain_db", -16.0))
-            elif kind in OVERLAY_KIND_TO_SFX:
-                cat, hint_offset, base_gain = OVERLAY_KIND_TO_SFX[kind]
-            else:
+            ev_section = str(ev["section"]) if ev.get("section") is not None else None
+            prelim_sec = _resolve_event_section(start_ms, opening_end_ms, ev_section)
+            resolved_sfx = _resolve_overlay_event_sfx(
+                ev,
+                sec_name=prelim_sec,
+                sfx_event_map=sfx_event_map,
+                use_style_defaults=use_style_defaults,
+            )
+            if resolved_sfx is None:
+                continue
+            cat, hint_offset, base_gain = resolved_sfx
+
+            # 先计算最终触发时刻并过滤越出片长的候选，再按最终时间做范围与段落开关判定
+            trigger_ms = max(0, start_ms + hint_offset)
+            if duration_ms > 0 and trigger_ms >= duration_ms:
                 continue
 
-            # equation 多步骤或 dataCounter 特殊处理
-            trigger_ms = max(0, start_ms + hint_offset)
+            is_transition = kind == "transition"
+            if is_transition:
+                ev_payload = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+                is_ch_trans = (
+                    bool(ev.get("is_chapter_transition"))
+                    or str(ev_payload.get("trigger") or "").lower() == "chapter"
+                    or any(abs(trigger_ms - cs) <= 800 for cs in chapter_starts)
+                )
+                if not _is_transition_whoosh_allowed(
+                    scope=transition_whoosh_scope,
+                    trigger_ms=trigger_ms,
+                    opening_end_ms=opening_end_ms,
+                    section=ev_section,
+                    sections=sections,
+                    is_chapter_boundary=is_ch_trans,
+                ):
+                    continue
+            else:
+                if not _is_overlay_sfx_allowed(
+                    default_enabled=overlay_sfx_enabled,
+                    trigger_ms=trigger_ms,
+                    opening_end_ms=opening_end_ms,
+                    section=ev_section,
+                    sections=sections,
+                ):
+                    continue
+                if density == "minimal" and kind not in MINIMAL_ALLOWED_KINDS:
+                    continue
+
             candidates.append(
                 {
                     "origin": "polish",
                     "trigger_source": "overlay_event",
                     "trigger_ref_id": str(ev.get("event_id") or f"ov_{start_ms}"),
                     "trigger_ms": trigger_ms,
+                    "event_kind": kind,
                     "category": cat,
                     "gain_db": base_gain,
                     "priority": PRIORITY_MAP.get(kind, 50),
                 }
             )
 
-    # 2. 消费 handoff.json 章节切点（仅在 overlay_spec 未已有同位置 chapterCard 时补充）
-    existing_chapter_times = [c["trigger_ms"] for c in candidates if c["priority"] >= 88]
+    # 2. 消费 handoff.json 章节切点（仅在 overlay_spec 未已有同位置 chapterCard / frostedTitleCard 时补充）
+    existing_chapter_times = [
+        c["trigger_ms"]
+        for c in candidates
+        if c.get("event_kind") in ("chapterCard", "frostedTitleCard")
+    ]
     for idx, ch in enumerate(handoff.get("chapters") or []):
         if not isinstance(ch, Mapping):
             continue
         start_ms = ch.get("start_ms")
         if not isinstance(start_ms, int) or start_ms <= 0:
             continue
-        if any(abs(start_ms - t) <= 600 for t in existing_chapter_times):
+        mapped_ch = _lookup_sfx_map_entry(
+            sfx_event_map,
+            ("chapter_start", "chapter"),
+            default_offset=0,
+            default_gain=-18.0,
+        )
+        if mapped_ch is not None:
+            cat, ch_offset, ch_gain = mapped_ch
+        elif use_style_defaults:
+            cat, ch_offset, ch_gain = STYLE_OVERLAY_SFX_DEFAULTS["chapter_start"]
+        else:
+            cat = "chapter_chime" if idx % 2 == 0 else "ding_warm"
+            ch_offset = 0
+            ch_gain = -16.0
+
+        ch_trigger_ms = max(0, start_ms + ch_offset)
+        if duration_ms > 0 and ch_trigger_ms >= duration_ms:
             continue
-        cat = "chapter_chime" if idx % 2 == 0 else "ding_warm"
+
+        ch_section = str(ch["section"]) if ch.get("section") is not None else None
+        ch_overlay_allowed = _is_overlay_sfx_allowed(
+            default_enabled=overlay_sfx_enabled,
+            trigger_ms=ch_trigger_ms,
+            opening_end_ms=opening_end_ms,
+            section=ch_section,
+            sections=sections,
+        )
+        if transition_whoosh_scope == "none" and not ch_overlay_allowed:
+            continue
+        if (
+            transition_whoosh_scope == "opening_only"
+            and ch_trigger_ms >= opening_end_ms
+            and not ch_overlay_allowed
+        ):
+            continue
+        if any(abs(ch_trigger_ms - t) <= 600 for t in existing_chapter_times):
+            continue
+
         candidates.append(
             {
                 "origin": "polish",
                 "trigger_source": "chapter_start",
                 "trigger_ref_id": str(ch.get("id") or f"ch_{idx + 1}"),
-                "trigger_ms": start_ms,
+                "trigger_ms": ch_trigger_ms,
                 "category": cat,
-                "gain_db": -16.0,
+                "gain_db": ch_gain,
                 "priority": PRIORITY_MAP["chapter_start"],
             }
         )
@@ -228,6 +555,20 @@ def _collect_candidates(
                 continue
             start_ms = slot.get("start_ms")
             if not isinstance(start_ms, int) or start_ms < 0:
+                continue
+            if duration_ms > 0 and start_ms >= duration_ms:
+                continue
+            if (
+                transition_whoosh_scope == "opening_only"
+                and start_ms >= opening_end_ms
+                and not _is_overlay_sfx_allowed(
+                    default_enabled=overlay_sfx_enabled,
+                    trigger_ms=start_ms,
+                    opening_end_ms=opening_end_ms,
+                    section=str(slot["section"]) if slot.get("section") is not None else None,
+                    sections=sections,
+                )
+            ):
                 continue
             sfx_cue = slot.get("sfx_cue") if isinstance(slot.get("sfx_cue"), Mapping) else {}
             raw_cat = str(sfx_cue.get("category") or "")
@@ -254,7 +595,7 @@ def _collect_candidates(
                 }
             )
 
-    # 4. 跳切：默认静音！仅 energetic 档且相邻推近间隔 > 12000ms 允许轻风
+    # 4. 跳切：默认静音！仅 energetic 档且相邻推近间隔 > 12000ms 允许轻风（并受 sections / transition_whoosh_scope 约束）
     if DENSITY_CONFIG[density]["allow_jump_cut"]:
         last_cut_ms = -999999
         for idx, cut in enumerate(handoff.get("cuts") or []):
@@ -265,6 +606,19 @@ def _collect_candidates(
                 continue
             tms = cut.get("timeline_ms")
             if not isinstance(tms, int) or tms <= 0:
+                continue
+            if duration_ms > 0 and tms >= duration_ms:
+                continue
+            cut_section = str(cut["section"]) if cut.get("section") is not None else None
+            is_ch_cut = any(abs(tms - cs) <= 800 for cs in chapter_starts)
+            if not _is_transition_whoosh_allowed(
+                scope=transition_whoosh_scope,
+                trigger_ms=tms,
+                opening_end_ms=opening_end_ms,
+                section=cut_section,
+                sections=sections,
+                is_chapter_boundary=is_ch_cut,
+            ):
                 continue
             if tms - last_cut_ms > 12000:
                 candidates.append(
@@ -316,17 +670,85 @@ def _apply_anti_noise_rules(
     return kept
 
 
-def _validate_with_layer1_contracts(plan: dict[str, Any]) -> list[str]:
-    """调用 Layer 1 `cutpoint_lab.contracts.validate_contract(..., SCHEMA_SFX_PLAN)` 校验。"""
+def _validate_with_layer1_contracts(plan: dict[str, Any], expected_schema: str = SCHEMA_SFX_PLAN) -> list[str]:
+    """调用 Layer 1 `cutpoint_lab.contracts.validate_contract(...)` 校验 v1 或 v2 契约。"""
     try:
-        from cutpoint_lab.contracts import SCHEMA_SFX_PLAN as CANONICAL_SCHEMA, validate_contract
+        from cutpoint_lab.contracts import validate_contract
     except ImportError:
         repo_src = Path(__file__).resolve().parents[2] / "src"
         if repo_src.is_dir() and str(repo_src) not in sys.path:
             sys.path.insert(0, str(repo_src))
-        from cutpoint_lab.contracts import SCHEMA_SFX_PLAN as CANONICAL_SCHEMA, validate_contract
+        from cutpoint_lab.contracts import validate_contract
 
-    return validate_contract(plan, CANONICAL_SCHEMA)
+    return validate_contract(plan, expected_schema)
+
+
+def _normalize_bgm_segments(
+    bgm_segments: Sequence[Mapping[str, Any]] | None,
+    bgm_block: Mapping[str, Any],
+    *,
+    bgm_mode: str | None = None,
+) -> list[dict[str, Any]]:
+    if bgm_segments is not None:
+        normalized: list[dict[str, Any]] = []
+        for idx, seg in enumerate(bgm_segments, start=1):
+            if not isinstance(seg, Mapping):
+                continue
+            item = dict(seg)
+            item.setdefault("segment_id", f"bgm_{idx:02d}")
+            item["start_ms"] = max(0, int(item.get("start_ms", 0)))
+            if item.get("end_ms") is not None:
+                item["end_ms"] = int(item["end_ms"])
+            item["track_path"] = str(item.get("track_path") or "")
+            item["fade_in_ms"] = max(0, int(item.get("fade_in_ms", 800)))
+            item["fade_out_ms"] = max(0, int(item.get("fade_out_ms", 1600)))
+            normalized.append(item)
+        return normalized
+
+    if bgm_mode == "none":
+        return []
+
+    track_path = bgm_block.get("track_path")
+    if bgm_block.get("enabled") and isinstance(track_path, str) and track_path.strip():
+        seg_item: dict[str, Any] = {
+            "segment_id": "bgm_01",
+            "start_ms": max(0, int(bgm_block.get("start_ms", 0))) if isinstance(bgm_block.get("start_ms"), int) else 0,
+            "end_ms": int(bgm_block["end_ms"]) if isinstance(bgm_block.get("end_ms"), int) else None,
+            "track_path": track_path,
+            "fade_in_ms": max(0, int(bgm_block.get("fade_in_ms", 800))),
+            "fade_out_ms": max(0, int(bgm_block.get("fade_out_ms", 1600))),
+            "loop": bool(bgm_block.get("loop", True)),
+            "offset_ms": max(0, int(bgm_block.get("offset_ms", 0))),
+        }
+        if bgm_block.get("volume_db") is not None:
+            seg_item["volume_db"] = float(bgm_block["volume_db"])
+        if bgm_block.get("base_volume_db") is not None:
+            seg_item["base_volume_db"] = float(bgm_block["base_volume_db"])
+        if bgm_block.get("target_lufs") is not None:
+            seg_item["target_lufs"] = float(bgm_block["target_lufs"])
+        return [seg_item]
+    return []
+
+
+def _normalize_dry_windows(dry_windows: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    if not dry_windows:
+        return []
+    out: list[dict[str, Any]] = []
+    for win in dry_windows:
+        if not isinstance(win, Mapping):
+            continue
+        s = max(0, int(win.get("start_ms", 0)))
+        e = int(win.get("end_ms", 0))
+        if e <= s:
+            continue
+        out.append(
+            {
+                "start_ms": s,
+                "end_ms": e,
+                "fade_ms": max(0, int(win.get("fade_ms", 200))),
+            }
+        )
+    return out
 
 
 def build_sfx_plan(
@@ -340,10 +762,63 @@ def build_sfx_plan(
     bgm: Mapping[str, Any] | None = None,
     assets_dir: Path | None = None,
     validate: bool = True,
+    effective_plan: Mapping[str, Any] | None = None,
+    style_audio: Mapping[str, Any] | None = None,
+    sections: Mapping[str, Any] | None = None,
+    bgm_segments: Sequence[Mapping[str, Any]] | None = None,
+    dry_windows: Sequence[Mapping[str, Any]] | None = None,
+    gain_mode: str | None = None,
+    opening_end_ms: int | None = None,
+    schema_version: str | None = None,
 ) -> dict[str, Any]:
-    """生成并校验 `talkcut.sfx_plan/v1` 契约对象，支持按 `origin` 幂等合并。"""
+    """生成并校验 `talkcut.sfx_plan/v1` 或 `talkcut.sfx_plan/v2` 契约对象，支持按 `origin` 幂等合并。
+
+    - 传入 `effective_plan` / `style_audio` / `bgm_segments` / `dry_windows` / `gain_mode` 或
+      `schema_version="talkcut.sfx_plan/v2"` 时，输出合法 `talkcut.sfx_plan/v2`；
+    - 未传上述 v2 参数时，保持 `talkcut.sfx_plan/v1` 历史行为 100% 兼容。
+    """
     if density not in DENSITY_CONFIG:
         raise ValueError(f"不支持的音效密度档位: {density!r}，可选 {sorted(DENSITY_CONFIG)}")
+
+    # 合并 effective_plan["audio"] 与显式 style_audio，并透传 sections（opening/body）覆盖策略与 sfx_event_map
+    resolved_audio: dict[str, Any] = {}
+    if isinstance(effective_plan, Mapping):
+        ep_defaults = effective_plan.get("defaults") if isinstance(effective_plan.get("defaults"), Mapping) else {}
+        if isinstance(ep_defaults.get("audio"), Mapping):
+            resolved_audio.update(dict(ep_defaults["audio"]))
+        if isinstance(effective_plan.get("audio"), Mapping):
+            resolved_audio.update(dict(effective_plan["audio"]))
+    if isinstance(style_audio, Mapping):
+        resolved_audio.update(dict(style_audio))
+
+    sfx_event_map: Mapping[str, Any] | None = (
+        resolved_audio.get("sfx_event_map")
+        if isinstance(resolved_audio.get("sfx_event_map"), Mapping)
+        else None
+    )
+
+    resolved_sections: Mapping[str, Any] | None = None
+    if isinstance(sections, Mapping):
+        resolved_sections = sections
+    elif isinstance(effective_plan, Mapping) and isinstance(effective_plan.get("sections"), Mapping):
+        resolved_sections = effective_plan["sections"]
+
+    emit_v2 = (
+        effective_plan is not None
+        or style_audio is not None
+        or resolved_sections is not None
+        or bgm_segments is not None
+        or dry_windows is not None
+        or gain_mode is not None
+        or (isinstance(schema_version, str) and schema_version.strip() in (SCHEMA_SFX_PLAN_V2, "sfx_plan/v2"))
+    )
+
+    overlay_sfx_enabled = bool(resolved_audio.get("overlay_sfx_enabled", True))
+    transition_whoosh_scope = str(resolved_audio.get("transition_whoosh_scope") or "all")
+    if transition_whoosh_scope not in VALID_WHOOSH_SCOPES:
+        raise ValueError(
+            f"不支持的 transition_whoosh_scope: {transition_whoosh_scope!r}，可选 {sorted(VALID_WHOOSH_SCOPES)}"
+        )
 
     resolved_assets_dir = assets_dir or (Path(__file__).resolve().parent / "assets")
     manifest = load_core_manifest(resolved_assets_dir)
@@ -351,7 +826,16 @@ def build_sfx_plan(
     project_id = str(handoff.get("project_id") or "unknown-project")
     cut_name = str(handoff.get("cut_name") or "default")
     edited = handoff.get("edited") if isinstance(handoff.get("edited"), Mapping) else {}
-    duration_ms = int(edited.get("duration_ms") or 60000)
+    source = handoff.get("source") if isinstance(handoff.get("source"), Mapping) else {}
+    duration_ms = int(edited.get("duration_ms") or source.get("duration_ms") or 60000)
+
+    resolved_opening_end_ms = _resolve_opening_end_ms(
+        handoff,
+        duration_ms,
+        opening_end_ms=opening_end_ms,
+        effective_plan=effective_plan,
+        style_audio=resolved_audio,
+    )
 
     speech_intervals = _extract_speech_intervals(handoff)
     raw_candidates = _collect_candidates(
@@ -359,6 +843,12 @@ def build_sfx_plan(
         overlay_spec=overlay_spec,
         broll_plan=broll_plan,
         density=density,
+        duration_ms=duration_ms,
+        overlay_sfx_enabled=overlay_sfx_enabled,
+        transition_whoosh_scope=transition_whoosh_scope,
+        opening_end_ms=resolved_opening_end_ms,
+        sections=resolved_sections,
+        sfx_event_map=sfx_event_map,
     )
 
     # 确定本次负责重算的 origin 集合（用于按 origin 幂等合并）
@@ -366,8 +856,12 @@ def build_sfx_plan(
     if broll_plan is not None:
         active_origins.add("video-broll")
 
-    # 仅保留属于 active_origins 的新候选
-    scoped_candidates = [c for c in raw_candidates if c["origin"] in active_origins]
+    # 仅保留属于 active_origins 且未越出片长的有效候选（防止越界事件占用密度配额）
+    scoped_candidates = [
+        c
+        for c in raw_candidates
+        if c["origin"] in active_origins and 0 <= int(c["trigger_ms"]) < duration_ms
+    ]
     selected = _apply_anti_noise_rules(scoped_candidates, density=density, duration_ms=duration_ms)
 
     # 组装新事件（含 t_hit_ms 峰点对齐与 VAD 人声 -3dB 退让）
@@ -464,33 +958,91 @@ def build_sfx_plan(
         },
     }
 
-    plan: dict[str, Any] = {
-        "schema_version": SCHEMA_SFX_PLAN,
-        "project_id": project_id,
-        "cut_name": cut_name,
-        "enabled": density != "off" or bgm_block["enabled"],
-        "density": density,
-        "master_limits": {
-            "target_lufs": -16.0,
-            "max_true_peak_dbtp": -3.0,
-            "pre_encode_limiter_dbtp": -3.5,
-            "sfx_master_gain_db": -6.0,
-            "min_event_spacing_ms": int(DENSITY_CONFIG[density]["min_spacing_ms"]),
-            "max_concurrent_sfx": 2,
-        },
-        "bgm": bgm_block,
-        "events": merged_events,
-        "post_mix_verification": {
-            "verified": False,
-            "measured_lufs": None,
-            "measured_true_peak_dbtp": None,
-            "clipped_events": 0,
-            "phone_audibility_warnings": [],
-        },
-    }
+    if emit_v2:
+        raw_gm = gain_mode or resolved_audio.get("gain_mode") or resolved_audio.get("ducking_mode")
+        resolved_gain_mode = str(raw_gm) if isinstance(raw_gm, str) and raw_gm in VALID_GAIN_MODES else "static"
+        bgm_mode = str(resolved_audio.get("bgm_mode") or "") or None
+        normalized_segments = _normalize_bgm_segments(bgm_segments, bgm_block, bgm_mode=bgm_mode)
+        normalized_dry = _normalize_dry_windows(dry_windows)
+
+        target_lufs = float(resolved_audio.get("target_lufs", -16.0))
+        target_lufs = max(-24.0, min(-9.0, target_lufs))
+        true_peak_dbtp = float(resolved_audio.get("true_peak_dbtp", -1.0))
+        if true_peak_dbtp > -0.5:
+            true_peak_dbtp = -1.0
+        raw_outro = resolved_audio.get("outro_fade_sec")
+        if raw_outro is None:
+            raw_outro = resolved_audio.get("outro_fade_s", 1.2)
+        outro_fade_sec = max(0.0, float(raw_outro))
+
+        plan = {
+            "schema": SCHEMA_SFX_PLAN_V2,
+            "schema_version": SCHEMA_SFX_PLAN_V2,
+            "project_id": project_id,
+            "cut_name": cut_name,
+            "enabled": density != "off" or bool(normalized_segments) or bool(merged_events),
+            "density": density,
+            "gain_mode": resolved_gain_mode,
+            "bgm_segments": normalized_segments,
+            "dry_windows": normalized_dry,
+            "target_lufs": target_lufs,
+            "true_peak_dbtp": true_peak_dbtp,
+            "outro_fade_sec": outro_fade_sec,
+            "style_audio_applied": {
+                "overlay_sfx_enabled": overlay_sfx_enabled,
+                "transition_whoosh_scope": transition_whoosh_scope,
+                "opening_end_ms": resolved_opening_end_ms,
+                "bgm_mode": bgm_mode,
+                "sfx_event_map": dict(sfx_event_map) if isinstance(sfx_event_map, Mapping) else {},
+                "sections_applied": sorted(resolved_sections.keys()) if isinstance(resolved_sections, Mapping) else [],
+            },
+            "master_limits": {
+                "target_lufs": target_lufs,
+                "max_true_peak_dbtp": true_peak_dbtp,
+                "sfx_master_gain_db": -6.0,
+                "min_event_spacing_ms": int(DENSITY_CONFIG[density]["min_spacing_ms"]),
+                "max_concurrent_sfx": 2,
+            },
+            "bgm": bgm_block,
+            "events": merged_events,
+            "post_mix_verification": {
+                "verified": False,
+                "measured_lufs": None,
+                "measured_true_peak_dbtp": None,
+                "clipped_events": 0,
+                "phone_audibility_warnings": [],
+            },
+        }
+        expected_schema = SCHEMA_SFX_PLAN_V2
+    else:
+        plan = {
+            "schema_version": SCHEMA_SFX_PLAN,
+            "project_id": project_id,
+            "cut_name": cut_name,
+            "enabled": density != "off" or bgm_block["enabled"],
+            "density": density,
+            "master_limits": {
+                "target_lufs": -16.0,
+                "max_true_peak_dbtp": -3.0,
+                "pre_encode_limiter_dbtp": -3.5,
+                "sfx_master_gain_db": -6.0,
+                "min_event_spacing_ms": int(DENSITY_CONFIG[density]["min_spacing_ms"]),
+                "max_concurrent_sfx": 2,
+            },
+            "bgm": bgm_block,
+            "events": merged_events,
+            "post_mix_verification": {
+                "verified": False,
+                "measured_lufs": None,
+                "measured_true_peak_dbtp": None,
+                "clipped_events": 0,
+                "phone_audibility_warnings": [],
+            },
+        }
+        expected_schema = SCHEMA_SFX_PLAN
 
     if validate:
-        errors = _validate_with_layer1_contracts(plan)
+        errors = _validate_with_layer1_contracts(plan, expected_schema)
         if errors:
             raise ValueError("sfx_plan.json 契约校验失败: " + "; ".join(errors))
 

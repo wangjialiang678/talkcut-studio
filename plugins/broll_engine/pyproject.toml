@@ -17,3 +17,6 @@ browser = [
 local-vlm = [
     "mlx-vlm>=0.1",
 ]
+
+[tool.setuptools]
+py-modules = ["worker", "proof_capture", "vlm_tagger", "stock_providers"]

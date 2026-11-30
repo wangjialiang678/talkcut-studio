@@ -1,0 +1,101 @@
+{
+  "schema": "talkcut.style_pack/v1",
+  "pack_id": "dense-knowledge-v2",
+  "name": "高密知识口播风",
+  "display_name": "高密知识口播风",
+  "version": "2.0.0",
+  "description": "高信息密度知识口播默认风格：顶黑压暗与章节进度条增强结构感，适度跳切微推配合单曲侧链压低与全片轻音效。",
+  "compatible_scenes": [
+    "solo-talking-head",
+    "keynote-clip",
+    "product-demo"
+  ],
+  "preview_meta": {
+    "badge": "高密知识",
+    "tagline": "章节进度条 + 1.12x 跳切微推 + 单曲侧链压低与全片轻音效",
+    "accent_hex": "#F5C451",
+    "chapter_hex": "#F5C451",
+    "summary_chips": [
+      "章节进度条",
+      "1.12x 跳切微推",
+      "单曲侧链压低",
+      "全片轻音效"
+    ]
+  },
+  "defaults": {
+    "typography": {
+      "font_family_title": "PingFang SC",
+      "font_family_subtitle": "PingFang SC",
+      "font_weight": "bold",
+      "title_size_16_9": 62,
+      "title_size_9_16": 66,
+      "subtitle_size_16_9": 62,
+      "subtitle_size_9_16": 74,
+      "keyword_highlight_enabled": true,
+      "keyword_highlight_color": "#F5C451",
+      "subtitle_fade_ms": 90,
+      "subtitle_polish_enabled": true,
+      "word_karaoke_enabled": false
+    },
+    "visual": {
+      "scrim_enabled": true,
+      "progress_bar_enabled": true,
+      "title_appear_section": "opening",
+      "subtitle_backdrop": "none",
+      "safe_area_9_16": {
+        "x_min": 0.05,
+        "x_max": 0.85,
+        "y_min": 0.08,
+        "y_max": 0.78
+      }
+    },
+    "camera": {
+      "jump_cut_zoom": true,
+      "zoom_scale": 1.12,
+      "respect_picture_locked": true
+    },
+    "audio": {
+      "gain_mode": "sidechain",
+      "bgm_mode": "single",
+      "dry_windows_enabled": false,
+      "overlay_sfx_enabled": true,
+      "transition_whoosh_scope": "all",
+      "target_lufs": -16.0,
+      "true_peak_dbtp": -1.0,
+      "outro_fade_sec": 1.2
+    },
+    "pacing": {
+      "pause_retention": "tight",
+      "cold_open_enabled": false,
+      "body_transition": "hard_cut"
+    },
+    "broll": {
+      "density": "balanced",
+      "placement": "cover",
+      "broll_letterbox_y_bottom": 0.62
+    }
+  },
+  "section_overrides": {
+    "opening": {
+      "visual": {
+        "title_visible": true
+      },
+      "audio": {
+        "transition_whoosh_enabled": true,
+        "overlay_sfx_enabled": true
+      }
+    },
+    "body": {
+      "visual": {
+        "title_visible": true
+      },
+      "audio": {
+        "transition_whoosh_enabled": true,
+        "overlay_sfx_enabled": true
+      },
+      "pacing": {
+        "transition": "hard_cut"
+      }
+    }
+  }
+}
