@@ -6,6 +6,7 @@ import http.client
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import struct
@@ -188,15 +189,15 @@ _HYPERFRAMES_RUNTIME_JS = r"""
   }
 
   function extractHookKeywordJs(text) {
-    const s = String(text || "").trim();
+    const s = String(text || "").replace(/[\r\n]+/g, "").trim();
     if (s.length < 4) return "";
     const pats = [
-      /不(?:用|要|能|再|必|需要)[\u4e00-\u9fff]{1,4}/,
+      /不(?:用|要|能|再|必|需要)(?:是)?[\u4e00-\u9fff]{1,3}/,
       /\d{2,4}年(?:初|底|中|前|后)?/,
       /\d+(?:\.\d+)?[%％倍万亿条个次年天小时月]/,
-      /[一两二三四五六七八九十百千万][条个项次种件步大][\u4e00-\u9fff]{1,3}/,
-      /[A-Za-z]{2,8}[\u4e00-\u9fff]{1,3}/,
-      /护城河|底层逻辑|分水岭|时代课题|认知升级|破局|真相|颠覆|重构|跃迁|红利|淘汰|孤独|觉醒|破茧/
+      /[一两二三四五六七八九十百千万][条个项次种件步大][\u4e00-\u9fff]{1,2}/,
+      /[A-Za-z]{2,8}[\u4e00-\u9fff]{1,2}/,
+      /护城河|底层逻辑|分水岭|时代课题|认知升级|核心能力|独立审美|创造力|破局|真相|颠覆|重构|跃迁|红利|淘汰|孤独|觉醒|破茧|效率翻倍|算力暴跌/
     ];
     for (let i = 0; i < pats.length; i++) {
       const m = s.match(pats[i]);
@@ -205,12 +206,130 @@ _HYPERFRAMES_RUNTIME_JS = r"""
         while (cand.length > 3 && "的了呢吗啊吧呀".indexOf(cand[cand.length - 1]) >= 0) {
           cand = cand.slice(0, -1);
         }
-        if (cand.length >= 2 && cand.length <= 5 && cand.length < s.length) return cand;
+        if (cand.length >= 2 && cand.length <= 7 && visualUnits(cand) <= 5.5 && cand.length < s.length) return cand;
       }
     }
-    const subj = s.match(/^([\u4e00-\u9fffA-Za-z0-9]{2,4})(?:也是|就是|不是|才是|已经|正在|真的|其实|的|是|也|都|不)/);
-    if (subj && subj[1] && subj[1].length < s.length) return subj[1];
-    return s.length >= 5 ? s.slice(0, 2) : "";
+    const subj = s.match(/^([\u4e00-\u9fffA-Za-z0-9]{2,4}?)(?:也是|就是|不是|才是|已经|正在|真的|其实|的|是|也|都|不)/);
+    if (subj && subj[1] && subj[1].length >= 2 && subj[1].length <= 4 && subj[1].length < s.length) return subj[1];
+    const trimmedTail = s.replace(/[的了呢吗啊吧呀]+$/, "");
+    if (trimmedTail.length >= 4) return trimmedTail.slice(-2);
+    return s.slice(0, 2);
+  }
+
+  function ensureValidHighlightsJs(text, highlights, accentColor) {
+    const rawText = String(text || "").trim();
+    const compact = rawText.replace(/[\r\n]+/g, "");
+    if (!compact) return [];
+    const accent = accentColor || "#2EC9F3";
+    const list = Array.isArray(highlights) ? highlights : [];
+    const valid = [];
+    const seen = Object.create(null);
+    for (let i = 0; i < list.length; i++) {
+      const h = list[i];
+      const term = (typeof h === "string" ? h : String((h && h.text) || "")).trim();
+      const col = (typeof h === "object" && h && h.color) ? h.color : accent;
+      if (!term || seen[term]) continue;
+      // 关键修复：必须真实命中当前文案且短于整句，彻底拦截 Gate 2 改字后旧高亮残留导致整句纯白！
+      if ((rawText.indexOf(term) >= 0 || compact.indexOf(term) >= 0) && term.length < compact.length) {
+        valid.push({ text: term, color: col });
+        seen[term] = true;
+      }
+    }
+    if (valid.length > 0) return valid;
+    const autoKw = extractHookKeywordJs(compact);
+    if (autoKw && (rawText.indexOf(autoKw) >= 0 || compact.indexOf(autoKw) >= 0) && autoKw.length < compact.length) {
+      return [{ text: autoKw, color: accent }];
+    }
+    return [];
+  }
+
+  function splitStaggeredHookLines(text, hlTerms, minChars) {
+    const raw = String(text || "").trim();
+    if (!raw) return [""];
+    if (raw.indexOf("\n") >= 0) {
+      const manual = raw.split(/\r?\n/).map(function (x) { return x.trim(); }).filter(Boolean);
+      if (manual.length >= 2) return [manual[0], manual.slice(1).join("")];
+      if (manual.length === 1) return [manual[0]];
+    }
+    const chars = Array.from(raw);
+    const minCutChars = Math.max(6, Number(minChars || 7));
+    // 4–6 字超大单行居中，绝不折孤字
+    if (chars.length < minCutChars) return [raw];
+
+    function splitsHighlight(cutIdx) {
+      const a = chars.slice(0, cutIdx).join("");
+      for (let i = 0; i < hlTerms.length; i++) {
+        const term = hlTerms[i].text;
+        if (!term) continue;
+        const pos = raw.indexOf(term);
+        if (pos >= 0 && pos < a.length && pos + term.length > a.length) return true;
+      }
+      return false;
+    }
+
+    // 1. 标点自然切分（每行 >= 2 字）
+    const puncIdx = [];
+    for (let i = 2; i < chars.length - 1; i++) {
+      if ("，,、：:；;！？!? ".indexOf(chars[i]) >= 0) puncIdx.push(i);
+    }
+    if (puncIdx.length > 0) {
+      let best = -1;
+      let bestDiff = 1e9;
+      for (let i = 0; i < puncIdx.length; i++) {
+        const idx = puncIdx[i];
+        const l1 = chars.slice(0, idx + 1).join("").trim();
+        const l2 = chars.slice(idx + 1).join("").trim();
+        if (Array.from(l1).length < 2 || Array.from(l2).length < 2) continue;
+        const diff = Math.abs(visualUnits(l1) - visualUnits(l2));
+        if (diff < bestDiff) { bestDiff = diff; best = idx; }
+      }
+      if (best >= 0) {
+        return [chars.slice(0, best + 1).join("").trim(), chars.slice(best + 1).join("").trim()];
+      }
+    }
+
+    // 2. 语义短语边界切分（23年初/两条预言、孩子/不用读大学了、名校学历/不再是护城河）
+    const semanticCuts = [];
+    const mYear = raw.match(/^(\d{2,4}年(?:初|底|中|前|后)?(?:的)?)/);
+    if (mYear && mYear[1]) semanticCuts.push(Array.from(mYear[1]).length);
+    const negRe = /不用|不要|不能|不再是|不再|不必|不需要|不是|就是|才是|已经|正在|必须|全都|彻底/g;
+    let mNeg;
+    while ((mNeg = negRe.exec(raw)) !== null) {
+      if (mNeg.index > 0) semanticCuts.push(Array.from(raw.slice(0, mNeg.index)).length);
+    }
+    const numRe = /[一两二三四五六七八九十百千万][条个项次种件步大]/g;
+    let mNum;
+    while ((mNum = numRe.exec(raw)) !== null) {
+      if (mNum.index > 0) semanticCuts.push(Array.from(raw.slice(0, mNum.index)).length);
+    }
+    for (let i = 0; i < semanticCuts.length; i++) {
+      const cut = semanticCuts[i];
+      if (cut >= 2 && chars.length - cut >= 2 && !splitsHighlight(cut)) {
+        const l1 = chars.slice(0, cut).join("");
+        const l2 = chars.slice(cut).join("");
+        if (Array.from(l1).length <= 8 && Array.from(l2).length <= 8) {
+          return [l1, l2];
+        }
+      }
+    }
+
+    // 3. 按视觉宽度均衡切分（严禁拆开高亮词/连续数字英文，绝不折孤字）
+    const half = visualUnits(raw) / 2;
+    let bestPos = Math.floor(chars.length / 2);
+    let bestCost = 1e9;
+    let acc = 0;
+    for (let i = 0; i < chars.length; i++) {
+      acc += visualUnits(chars[i]);
+      const cut = i + 1;
+      if (cut < 2 || chars.length - cut < 2) continue;
+      if (/[A-Za-z0-9]/.test(chars[cut - 1]) && /[A-Za-z0-9]/.test(chars[cut])) continue;
+      let penalty = ("的了在是和与".indexOf(chars[cut - 1]) >= 0 ? 0.45 : 0);
+      if (splitsHighlight(cut)) penalty += 6.0;
+      if (cut === 2 || chars.length - cut === 2) penalty += 0.35;
+      const cost = Math.abs(acc - half) + penalty;
+      if (cost < bestCost) { bestCost = cost; bestPos = cut; }
+    }
+    return [chars.slice(0, bestPos).join(""), chars.slice(bestPos).join("")];
   }
 
   function splitBalancedTwoLines(text, maxSingleUnits) {
@@ -256,15 +375,16 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     return [chars.slice(0, bestPos).join(""), chars.slice(bestPos).join("")];
   }
 
-  function renderHighlightedLineHtml(lineText, hlTerms, defaultColor, isEditorial) {
+  function renderHighlightedLineHtml(lineText, hlTerms, defaultColor, isEditorial, glowShadow) {
     let html = escapeHtml(lineText);
     for (let i = 0; i < hlTerms.length; i++) {
       const h = hlTerms[i];
       if (!h.text) continue;
       const esc = escapeHtml(h.text);
       if (html.indexOf(esc) < 0) continue;
+      const shadowStr = glowShadow || "0 0 28px rgba(46,201,243,0.48),0 8px 26px rgba(0,0,0,0.88),0 2px 8px rgba(0,0,0,0.92)";
       const spanCss = isEditorial
-        ? ("color:" + escapeHtml(h.color) + ";text-shadow:0 4px 16px rgba(0,0,0,0.86),0 0 18px rgba(46,201,243,0.22);display:inline;")
+        ? ("color:" + escapeHtml(h.color) + ";text-shadow:" + shadowStr + ";display:inline;")
         : ("color:" + escapeHtml(h.color) + ";display:inline-block;");
       html = html.replace(
         esc,
@@ -372,7 +492,13 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     const p = ev.payload || {};
     const st = ev.style || {};
     const isPortrait = CANVAS.height >= CANVAS.width;
+    const isBurst = (
+      p.emphasis_preset === "liuqin-hook-burst" ||
+      p.craft_style === "liuqin_hook_burst" ||
+      !!p.staggered_diagonal
+    );
     const isEditorial = (
+      isBurst ||
       p.role === "opening_hook" ||
       p.craft_style === "editorial_hook" ||
       Number(st.stroke_width) === 0
@@ -385,12 +511,114 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     const baseT = el.dataset.baseTransform;
 
     if (isEditorial) {
-      // 1:1 复刻 ref_liuqin 格 1：粗展示衬线纯白主句 + 2–5 字克制清透青蓝 #2EC9F3 关键词 + 电影级柔暗影（零死黑粗描边、零孤字折行）
       el.style.maxWidth = "none";
       const accent = (p.accent_color || st.accent_color || "#2EC9F3");
       const mainCol = (p.color || st.color || "#FFFFFF");
       const serifFont = st.font_family || THEME.title_font_family || "Songti SC";
-      const totalUnits = visualUnits(text);
+      const hlTerms = ensureValidHighlightsJs(text, highlights, accent);
+
+      if (isBurst) {
+        // 刘擎冲击大花字形态（liuqin-hook-burst）：1.6× 字号层级 + 视觉重心错位双行 + 电光青蓝微光 + 150ms 急弹 + 高光斜扫
+        const staggerOn = p.staggered_diagonal !== false;
+        const minStagger = Number(p.stagger_min_chars || 7);
+        const lines = staggerOn
+          ? splitStaggeredHookLines(text, hlTerms, minStagger)
+          : splitBalancedTwoLines(text, isPortrait ? 6.5 : 10.5);
+        const maxLineUnits = Math.max.apply(null, lines.map(visualUnits).concat([1]));
+
+        const fsRange = Array.isArray(p.font_size_range) && p.font_size_range.length >= 2
+          ? [Number(p.font_size_range[0]), Number(p.font_size_range[1])]
+          : (isPortrait ? [136, 152] : [104, 118]);
+        const loFs = fsRange[0];
+        const hiFs = fsRange[1];
+        let fs = Number(st.font_size || p.font_size || (isPortrait ? 144 : 112));
+        fs = clamp(fs, loFs, hiFs);
+        // 若单行字符较宽（>6 视觉字），在保证不截断画布的前提下温和微调
+        const maxFitCanvas = Math.floor((isPortrait ? 920 : 1560) / Math.max(1, maxLineUnits * 0.98));
+        if (maxFitCanvas < fs) fs = Math.max(isPortrait ? 112 : 92, maxFitCanvas);
+
+        const baseOffset = Number(p.stagger_offset_x != null ? p.stagger_offset_x : (isPortrait ? 44 : 56));
+        const estMaxLineW = maxLineUnits * fs * 0.98;
+        const safeHalfSpan = isPortrait ? 410 : 720;
+        const effOffset = (staggerOn && lines.length === 2)
+          ? Math.max(18, Math.min(baseOffset, Math.floor(Math.max(18, safeHalfSpan - estMaxLineW / 2))))
+          : 0;
+
+        const baseShadow = p.text_shadow || "0 8px 26px rgba(0,0,0,0.88),0 2px 8px rgba(0,0,0,0.94)";
+        const glowPart = p.accent_glow || "0 0 28px rgba(46,201,243,0.48)";
+        const hlShadow = glowPart + ",0 0 12px rgba(46,201,243,0.34)," + baseShadow;
+        const shimmerOn = p.shimmer_sweep !== false;
+
+        const linesHtml = lines.map(function (ln, idx) {
+          let shiftX = 0;
+          if (effOffset > 0 && lines.length === 2) {
+            shiftX = idx === 0 ? -effOffset : effOffset;
+          }
+          const baseLineHtml = renderHighlightedLineHtml(ln, hlTerms, mainCol, true, hlShadow);
+          const shimmerSpan = shimmerOn
+            ? ('<span class="hf-hook-shimmer" aria-hidden="true" style="position:absolute;inset:0;pointer-events:none;white-space:nowrap;' +
+               'background-image:linear-gradient(112deg, rgba(255,255,255,0) 30%, rgba(255,255,255,0.94) 48%, rgba(168,242,255,0.78) 56%, rgba(255,255,255,0) 70%);' +
+               'background-size:260% 100%;background-position:130% 0%;-webkit-background-clip:text;background-clip:text;' +
+               'color:transparent;-webkit-text-fill-color:transparent;text-shadow:none;opacity:0;">' +
+               escapeHtml(ln) + "</span>")
+            : "";
+          return '<div class="hf-hook-line" style="position:relative;display:inline-block;white-space:nowrap;transform:translateX(' + shiftX + 'px);">' +
+            '<span class="hf-hook-base">' + baseLineHtml + "</span>" +
+            shimmerSpan +
+            "</div>";
+        }).join("");
+
+        el.innerHTML =
+          '<div class="hf-liuqin-burst" style="' +
+          "display:flex;flex-direction:column;align-items:center;justify-content:center;gap:" + (isPortrait ? 14 : 10) + "px;" +
+          "font-family:'" + escapeHtml(serifFont) + "','Songti SC','STSong','Hiragino Mincho ProN','Noto Serif CJK SC',serif;" +
+          "font-size:" + fs + "px;font-weight:900;line-height:1.08;letter-spacing:-0.015em;text-align:center;" +
+          "color:" + escapeHtml(mainCol) + ";-webkit-text-stroke:0px transparent;" +
+          "text-shadow:" + escapeHtml(baseShadow) + ';">' +
+          linesHtml + "</div>";
+
+        const shimmerEls = el.querySelectorAll(".hf-hook-shimmer");
+        const inS = Math.max(0.06, Number(p.in_ms || (ev.motion && ev.motion.in_ms) || 150) / 1000);
+        const dropS = inS * 0.68;
+        const startSc = Number(p.start_scale != null ? p.start_scale : 1.35);
+        const overshootSc = Number(p.overshoot_scale != null ? p.overshoot_scale : 0.97);
+        const endSc = Number(p.end_scale != null ? p.end_scale : 1.0);
+
+        return function (t) {
+          if (t < s0 || t >= e0) { el.style.display = "none"; return; }
+          const local = t - s0;
+          el.style.display = "block";
+          // 爆发急弹入场：scale 1.35 -> 0.97 -> 1.00 (150ms)
+          let scale = endSc;
+          if (local < dropS) {
+            const pDrop = easeInPower3(clamp(local / dropS, 0, 1));
+            scale = lerp(startSc, overshootSc, pDrop);
+          } else if (local < inS) {
+            const pSettle = easeOutCubic(clamp((local - dropS) / Math.max(0.01, inS - dropS), 0, 1));
+            scale = lerp(overshootSc, endSc, pSettle);
+          }
+          const fadeIn = clamp(local / Math.min(0.055, dropS * 0.55), 0, 1);
+          const fadeOut = calcFadeOut(local, dur, 110);
+          el.style.opacity = String(fadeIn * fadeOut);
+          el.style.transform = baseT + " scale(" + scale.toFixed(4) + ")";
+
+          // 短瞬高光斜扫（背景 100% 透明，严格裁切至字形内部）
+          const sweepStart = inS * 0.85;
+          const sweepDur = 0.44;
+          for (let i = 0; i < shimmerEls.length; i++) {
+            const sLocal = local - (sweepStart + i * 0.06);
+            if (sLocal >= 0 && sLocal <= sweepDur) {
+              const sp = sLocal / sweepDur;
+              shimmerEls[i].style.opacity = String((Math.sin(sp * Math.PI) * 0.88).toFixed(3));
+              shimmerEls[i].style.backgroundPosition = lerp(130, -40, sp).toFixed(1) + "% 0%";
+            } else {
+              shimmerEls[i].style.opacity = "0";
+            }
+          }
+        };
+      }
+
+      // 兼容旧版 editorial_hook 格 1 渲染
       const maxSingle = isPortrait ? 9.4 : 13.5;
       const lines = splitBalancedTwoLines(text, maxSingle);
       const maxLineUnits = Math.max.apply(null, lines.map(visualUnits).concat([1]));
@@ -406,14 +634,6 @@ _HYPERFRAMES_RUNTIME_JS = r"""
         }
       } else {
         fs = Math.min(100, Math.max(76, Math.floor(1320 / Math.max(1, maxLineUnits))));
-      }
-
-      let hlTerms = highlights.map(function (h) {
-        return typeof h === "string" ? { text: h, color: accent } : { text: String(h.text || ""), color: h.color || accent };
-      }).filter(function (h) { return h.text.length > 0 && h.text.length < text.length; });
-      if (hlTerms.length === 0) {
-        const autoKw = extractHookKeywordJs(text);
-        if (autoKw) hlTerms = [{ text: autoKw, color: accent }];
       }
 
       const linesHtml = lines.map(function (ln) {
@@ -438,7 +658,6 @@ _HYPERFRAMES_RUNTIME_JS = r"""
         if (t < s0 || t >= e0) { el.style.display = "none"; return; }
         const local = t - s0;
         el.style.display = "block";
-        // 干脆利落的 3 帧弹性微放大入场（scale 0.92 -> 1.00, 120ms）
         let scale = 1.0;
         if (local < inS) {
           const pIn = easeOutBack(local / inS, 1.35);
@@ -698,17 +917,20 @@ _HYPERFRAMES_RUNTIME_JS = r"""
     };
   }
 
-  // ===== ⑤ SLAM S3「咚一下双层倾斜金框盖章」（1:1 复刻 ref_fx_benchmark_1x2 左图） =====
+  // ===== ⑤ SLAM S3「咚一下双层倾斜金框盖章」（gold-seal-slam，1:1 复刻 ref_fx_benchmark_1x2 左图 + 银白衬线引导半句） =====
   function buildSlam(ev) {
     const el = makeLayerWrapper(ev);
     const p = ev.payload || {};
     const st = ev.style || {};
     const text = String(p.text || "");
-    const leadText = p.lead_text ? String(p.lead_text) : "";
+    const leadText = String(p.lead_in_text || p.lead_text || "").trim();
     const subtext = p.subtext ? String(p.subtext) : "";
     const chars = Array.from(text);
     const isPortrait = CANVAS.height >= CANVAS.width;
-    const useGoldStamp = (p.double_gold_frame !== false) && (p.orientation !== "vertical");
+    const useGoldStamp = (
+      p.emphasis_preset === "gold-seal-slam" ||
+      (p.double_gold_frame !== false && p.orientation !== "vertical")
+    );
 
     const s0 = ev.start_ms / 1000;
     const e0 = ev.end_ms / 1000;
@@ -719,11 +941,12 @@ _HYPERFRAMES_RUNTIME_JS = r"""
       el.style.maxWidth = "none";
       const serifFont = st.font_family || THEME.title_font_family || "Songti SC";
       const borderGold = p.border_color || st.accent_color || "#E7C86F";
+      const leadCol = p.lead_in_color || "rgba(246,248,252,0.96)";
       const tiltDeg = Number(p.tilt_deg != null ? p.tilt_deg : -2.0);
-      const startScale = Number(p.start_scale != null ? p.start_scale : 1.65);
-      const overshootScale = Number(p.overshoot_scale != null ? p.overshoot_scale : 0.96);
+      const startScale = Number(p.start_scale != null ? p.start_scale : 1.72);
+      const overshootScale = Number(p.overshoot_scale != null ? p.overshoot_scale : 0.95);
       const endScale = Number(p.end_scale != null ? p.end_scale : 1.0);
-      const stopS = Math.max(0.08, Number(p.stop_ms || 180) / 1000);
+      const stopS = Math.max(0.08, Number(p.stop_ms || 170) / 1000);
       const dropS = stopS * 0.78;
 
       // 按字数精准定字号 + white-space:nowrap 严格单行居中（绝不折孤字！）
@@ -732,37 +955,44 @@ _HYPERFRAMES_RUNTIME_JS = r"""
       if (isPortrait) {
         if (chars.length <= 4) autoFs = 92;
         else if (chars.length <= 6) autoFs = 84;
-        else if (chars.length <= 8) autoFs = 70;
-        else autoFs = 58;
+        else if (chars.length <= 8) autoFs = 72;
+        else autoFs = 60;
       } else {
         if (chars.length <= 4) autoFs = 88;
         else if (chars.length <= 6) autoFs = 80;
         else if (chars.length <= 8) autoFs = 68;
         else autoFs = 56;
       }
-      const maxFitFs = Math.floor(((isPortrait ? 700 : 880) - 104) / (uLen * 1.12));
+      const maxFitFs = Math.floor(((isPortrait ? 730 : 900) - 96) / (uLen * 1.10));
       const reqFs = Number(st.font_size || p.font_size || autoFs);
       const fs = Math.max(46, Math.min(autoFs, reqFs, Math.max(46, maxFitFs)));
       const padV = isPortrait ? 24 : 22;
-      const padH = isPortrait ? 48 : 54;
+      const padH = isPortrait ? 46 : 54;
+      const leadUnits = Math.max(1, visualUnits(leadText));
+      const leadBaseFs = isPortrait ? 42 : 36;
+      const leadFs = leadText ? clamp(Math.floor((isPortrait ? 720 : 880) / (leadUnits * 1.12)), 28, leadBaseFs) : leadBaseFs;
 
       el.innerHTML =
         '<div class="hf-s3-root" style="position:relative;display:flex;flex-direction:column;align-items:center;">' +
-        '<div class="hf-s3-quote" style="position:absolute;left:-28px;top:' + (leadText ? "-64px" : "-52px") + ";" +
-        "font-family:'" + escapeHtml(serifFont) + "','Songti SC',serif;font-size:" + (isPortrait ? 112 : 98) + 'px;line-height:1;' +
-        'color:rgba(231,200,111,0.28);pointer-events:none;user-select:none;">“</div>' +
+        '<div class="hf-s3-quote" style="position:absolute;left:' + (leadText ? "18px" : "-18px") + ";top:" + (leadText ? "-46px" : "-48px") + ";" +
+        "font-family:'" + escapeHtml(serifFont) + "','Songti SC',serif;font-size:" + (isPortrait ? 96 : 86) + 'px;line-height:1;' +
+        'color:rgba(231,200,111,0.26);pointer-events:none;user-select:none;">“</div>' +
         (leadText
-          ? '<div class="hf-s3-lead" style="margin-bottom:22px;font-family:\'' + escapeHtml(serifFont) + "','Songti SC',serif;" +
-            "font-size:" + (isPortrait ? 40 : 36) + 'px;font-weight:700;letter-spacing:0.08em;color:rgba(250,246,238,0.94);' +
-            'text-shadow:0 4px 18px rgba(0,0,0,0.88);white-space:nowrap;">' + escapeHtml(leadText) + "</div>"
+          ? '<div class="hf-s3-lead" style="position:relative;z-index:3;margin-bottom:30px;display:inline-flex;align-items:center;gap:14px;">' +
+            '<span style="width:28px;height:1.5px;background:linear-gradient(90deg, rgba(231,200,111,0) 0%, rgba(236,240,248,0.72) 100%);display:inline-block;"></span>' +
+            '<span style="font-family:\'' + escapeHtml(serifFont) + "','Songti SC','STSong','Noto Serif CJK SC',serif;" +
+            "font-size:" + leadFs + "px;font-weight:700;letter-spacing:0.08em;color:" + escapeHtml(leadCol) + ";" +
+            'text-shadow:0 4px 18px rgba(0,0,0,0.94),0 0 14px rgba(255,255,255,0.18);white-space:nowrap;">' + escapeHtml(leadText) + "</span>" +
+            '<span style="width:28px;height:1.5px;background:linear-gradient(90deg, rgba(236,240,248,0.72) 0%, rgba(231,200,111,0) 100%);display:inline-block;"></span>' +
+            "</div>"
           : "") +
-        '<div class="hf-s3-stage" style="position:relative;display:inline-flex;align-items:center;justify-content:center;">' +
-        '<div class="hf-s3-aura" style="position:absolute;inset:-42px -56px;border-radius:50%;' +
-        'background:radial-gradient(ellipse at center, rgba(245,202,84,0.44) 0%, rgba(231,200,111,0) 70%);' +
+        '<div class="hf-s3-stage" style="position:relative;z-index:2;display:inline-flex;align-items:center;justify-content:center;">' +
+        '<div class="hf-s3-aura" style="position:absolute;inset:-36px -44px;border-radius:50%;' +
+        'background:radial-gradient(ellipse at center, rgba(245,202,84,0.42) 0%, rgba(231,200,111,0) 70%);' +
         'filter:blur(18px);pointer-events:none;opacity:0;"></div>' +
-        '<div class="hf-s3-ring" style="position:absolute;inset:-8px -12px;border-radius:24px;' +
-        'border:2.5px solid rgba(255,234,152,0.88);' +
-        'box-shadow:0 0 38px rgba(231,200,111,0.68), inset 0 0 24px rgba(255,242,178,0.32);' +
+        '<div class="hf-s3-ring" style="position:absolute;inset:-6px -10px;border-radius:22px;' +
+        'border:2px solid rgba(255,234,152,0.84);' +
+        'box-shadow:0 0 32px rgba(231,200,111,0.62), inset 0 0 20px rgba(255,242,178,0.28);' +
         'pointer-events:none;opacity:0;"></div>' +
         '<div class="hf-s3-ghost" style="position:absolute;font-family:\'' + escapeHtml(serifFont) + "','Songti SC',serif;" +
         "font-size:" + fs + 'px;font-weight:900;letter-spacing:0.08em;color:#FFE694;filter:blur(7px);white-space:nowrap;pointer-events:none;opacity:0;">' +
@@ -843,11 +1073,11 @@ _HYPERFRAMES_RUNTIME_JS = r"""
           ghostEl.style.opacity = "0";
         }
 
-        // 金色微光外扩波纹（冲击波）
-        if (local >= dropS && local <= dropS + 0.62) {
-          const rp = (local - dropS) / 0.62;
-          const rSc = lerp(0.94, 1.32, easeOutExpo(rp));
-          const rOp = rp < 0.10 ? lerp(0, 0.92, rp / 0.10) : lerp(0.92, 0, easeOutCubic((rp - 0.10) / 0.90));
+        // 金色微光外扩波纹（冲击波，紧凑光环收束在安全区内不压引导句）
+        if (local >= dropS && local <= dropS + 0.52) {
+          const rp = (local - dropS) / 0.52;
+          const rSc = lerp(0.96, 1.15, easeOutExpo(rp));
+          const rOp = rp < 0.12 ? lerp(0, 0.88, rp / 0.12) : lerp(0.88, 0, easeOutCubic((rp - 0.12) / 0.88));
           ringEl.style.opacity = String(rOp * fadeOut);
           ringEl.style.transform = "rotate(" + tiltDeg + "deg) scale(" + rSc.toFixed(4) + ")";
         } else {
@@ -2151,6 +2381,72 @@ def _ease_out_cubic(t: float) -> float:
     return 1.0 - u * u * u
 
 
+_PY_HOOK_HL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"不(?:用|要|能|再|必|需要)(?:是)?[\u4e00-\u9fff]{1,3}"),
+    re.compile(r"\d{2,4}年(?:初|底|中|前|后)?"),
+    re.compile(r"\d+(?:\.\d+)?[%％倍万亿条个次年天小时月]"),
+    re.compile(r"[一两二三四五六七八九十百千万][条个项次种件步大][\u4e00-\u9fff]{1,2}"),
+    re.compile(r"[A-Za-z]{2,8}[\u4e00-\u9fff]{1,2}"),
+    re.compile(
+        r"护城河|底层逻辑|分水岭|时代课题|认知升级|核心能力|独立审美|创造力|"
+        r"破局|真相|颠覆|重构|跃迁|红利|淘汰|孤独|觉醒|破茧|效率翻倍|算力暴跌"
+    ),
+)
+
+
+def ensure_valid_highlights(
+    text: str,
+    highlights: Sequence[Any] | None = None,
+    accent_color: str = "#2EC9F3",
+) -> list[dict[str, str]]:
+    """渲染层 Python 兜底：若 highlights 为空或旧词均不在 text 中，自动提取 2–5 字核心词防纯白。"""
+
+    raw_text = str(text or "").strip()
+    compact = re.sub(r"[\r\n]+", "", raw_text)
+    if not compact:
+        return []
+    accent = str(accent_color or "#2EC9F3").strip() or "#2EC9F3"
+    valid: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if isinstance(highlights, Sequence) and not isinstance(highlights, (str, bytes)):
+        for item in highlights:
+            if isinstance(item, Mapping):
+                term = str(item.get("text") or "").strip()
+                col = str(item.get("color") or accent).strip() or accent
+            else:
+                term = str(item or "").strip()
+                col = accent
+            if not term or term in seen:
+                continue
+            if (term in raw_text or term in compact) and len(term) < len(compact):
+                valid.append({"text": term, "color": col})
+                seen.add(term)
+    if valid:
+        return valid
+
+    cleaned = compact.strip("，,。！？!?;；：:、\"'“”‘’()（）[]【】")
+    if len(cleaned) < 4:
+        return []
+    for pat in _PY_HOOK_HL_PATTERNS:
+        m = pat.search(cleaned)
+        if m:
+            cand = m.group(0).strip()
+            while len(cand) > 3 and cand[-1] in frozenset("的了呢吗啊吧呀"):
+                cand = cand[:-1]
+            vis_units = sum(0.55 if ch.isascii() else 1.0 for ch in cand)
+            if 2 <= len(cand) <= 7 and vis_units <= 5.5 and len(cand) < len(cleaned):
+                return [{"text": cand, "color": accent}]
+    subj = re.match(
+        r"^([\u4e00-\u9fffA-Za-z0-9]{2,4}?)(?:也是|就是|不是|才是|已经|正在|真的|其实|的|是|也|都|不)",
+        cleaned,
+    )
+    if subj and 2 <= len(subj.group(1)) <= 4 and len(subj.group(1)) < len(cleaned):
+        return [{"text": subj.group(1), "color": accent}]
+    trimmed_tail = cleaned.rstrip("的了呢吗啊吧呀")
+    fallback = trimmed_tail[-2:] if len(trimmed_tail) >= 4 else cleaned[:2]
+    return [{"text": fallback, "color": accent}] if fallback and len(fallback) < len(compact) else []
+
+
 def _render_pillow_frame(
     window: Mapping[str, Any],
     t_sec: float,
@@ -2326,30 +2622,39 @@ def _render_pillow_frame(
                 cur_ty += int(sub_fs * 1.32)
 
         elif kind == "popIn":
-            in_s = 0.12
+            is_burst = (
+                p.get("emphasis_preset") == "liuqin-hook-burst"
+                or str(p.get("craft_style") or "") == "liuqin_hook_burst"
+                or bool(p.get("staggered_diagonal"))
+            )
+            in_s = max(0.06, float(p.get("in_ms", 150 if is_burst else 120)) / 1000.0)
             p_in = max(0.0, min(1.0, local / in_s))
-            scale = 0.92 + 0.08 * _ease_out_cubic(p_in)
+            if is_burst:
+                start_sc = float(p.get("start_scale", 1.35))
+                over_sc = float(p.get("overshoot_scale", 0.97))
+                scale = (start_sc + (over_sc - start_sc) * (p_in ** 3)) if p_in < 0.7 else (over_sc + (1.0 - over_sc) * _ease_out_cubic((p_in - 0.7) / 0.3))
+            else:
+                scale = 0.92 + 0.08 * _ease_out_cubic(p_in)
             fade_in = max(0.0, min(1.0, local / 0.08))
             fade_out = max(0.0, min(1.0, (dur - local) / 0.14)) if local > dur - 0.14 else 1.0
             op = fade_in * fade_out
-            is_editorial = str(p.get("craft_style") or p.get("variant") or "") == "editorial_hook" or float(st.get("stroke_width", 0) or 0) == 0.0
-            base_fs = int(st.get("font_size") or p.get("font_size") or (96 if is_portrait else 88))
+            is_editorial = (
+                is_burst
+                or str(p.get("craft_style") or p.get("variant") or "") == "editorial_hook"
+                or float(st.get("stroke_width", 0) or 0) == 0.0
+            )
+            default_pop_fs = (144 if is_portrait else 112) if is_burst else (96 if is_portrait else 88)
+            base_fs = int(st.get("font_size") or p.get("font_size") or default_pop_fs)
             fs = max(18, int(round(base_fs * scale)))
             txt = str(p.get("text") or "")
             f_pop = _load_pillow_font(fs, serif=is_editorial, sample_text=txt)
             main_col = _scale_alpha(_parse_rgba_tuple(st.get("color") or p.get("color") or ("#FFFFFF" if is_editorial else accent_hex)), op)
-            hl_col = _scale_alpha(_parse_rgba_tuple(st.get("accent_color") or p.get("highlight_color") or "#2EC9F3"), op)
+            hl_hex = str(p.get("accent_color") or st.get("accent_color") or p.get("highlight_color") or "#2EC9F3")
+            hl_col = _scale_alpha(_parse_rgba_tuple(hl_hex), op)
             stroke_w = 0 if is_editorial else max(2, int(round(float(st.get("stroke_width", 6)) * 0.55)))
             stroke_col = _scale_alpha(_parse_rgba_tuple(st.get("stroke_color") or "#0A0D24"), op)
-            highlights: list[str] = []
-            for item in p.get("highlights") or []:
-                if isinstance(item, Mapping):
-                    s = str(item.get("text") or "").strip()
-                else:
-                    s = str(item or "").strip()
-                if s:
-                    highlights.append(s)
-            hl_term = next((t for t in highlights if t in txt), "")
+            valid_hls = ensure_valid_highlights(txt, p.get("highlights"), accent_color=hl_hex) if is_editorial else []
+            hl_term = valid_hls[0]["text"] if valid_hls else ""
 
             tb = draw.textbbox((0, 0), txt, font=f_pop, stroke_width=stroke_w)
             tw, th = tb[2] - tb[0], tb[3] - tb[1]
@@ -2357,7 +2662,7 @@ def _render_pillow_frame(
             ty = (cy - th) if anchor == "bottomCenter" else (cy - th // 2)
             # 电影级柔影（零黑粗描边）
             draw.text((tx, ty + 4), txt, font=f_pop, fill=_scale_alpha((0, 0, 0, 185), op))
-            if is_editorial and hl_term:
+            if is_editorial and hl_term and hl_term in txt:
                 idx_hl = txt.find(hl_term)
                 segs = [
                     (txt[:idx_hl], main_col),
@@ -2375,9 +2680,9 @@ def _render_pillow_frame(
                 draw.text((tx, ty), txt, font=f_pop, fill=main_col, stroke_width=stroke_w, stroke_fill=stroke_col)
 
         elif kind == "slam":
-            stop_s = max(0.05, float(p.get("stop_ms", 180)) / 1000.0)
+            stop_s = max(0.05, float(p.get("stop_ms", 170)) / 1000.0)
             p_slam = max(0.0, min(1.0, local / stop_s))
-            start_sc = float(p.get("start_scale", 1.65))
+            start_sc = float(p.get("start_scale", 1.72))
             end_sc = float(p.get("end_scale", 1.0))
             scale = start_sc + (end_sc - start_sc) * (p_slam ** 3)
             fade_out = max(0.0, min(1.0, (dur - local) / 0.24)) if local > dur - 0.24 else 1.0
@@ -2389,7 +2694,11 @@ def _render_pillow_frame(
             elif len(txt) >= 7:
                 base_fs = min(base_fs, 70)
             fs = max(22, int(round(base_fs * scale)))
-            is_gold_stamp = bool(p.get("double_gold_frame", True)) or str(p.get("craft_style") or p.get("variant") or "") == "s3_gold_stamp"
+            is_gold_stamp = (
+                p.get("emphasis_preset") == "gold-seal-slam"
+                or bool(p.get("double_gold_frame", True))
+                or str(p.get("craft_style") or p.get("variant") or "") == "s3_gold_stamp"
+            )
             f_slam = _load_pillow_font(fs, serif=is_gold_stamp, sample_text=txt)
             gold_col = _scale_alpha(_parse_rgba_tuple(st.get("color") or p.get("color") or "#F5D67B"), op)
             tb = draw.textbbox((0, 0), txt, font=f_slam)
@@ -2416,12 +2725,12 @@ def _render_pillow_frame(
                 tx, ty = cx - tw // 2, cy - th // 2 - 2
                 draw.text((tx, ty + 3), txt, font=f_slam, fill=_scale_alpha((0, 0, 0, 165), op))
                 draw.text((tx, ty), txt, font=f_slam, fill=gold_col)
-                lead_txt = str(p.get("lead_text") or "").strip()
+                lead_txt = str(p.get("lead_in_text") or p.get("lead_text") or "").strip()
                 if lead_txt:
-                    f_lead = _load_pillow_font(34 if is_portrait else 32, serif=True, sample_text=lead_txt)
+                    f_lead = _load_pillow_font(36 if is_portrait else 32, serif=True, sample_text=lead_txt)
                     lb = draw.textbbox((0, 0), lead_txt, font=f_lead)
                     lw, lh = lb[2] - lb[0], lb[3] - lb[1]
-                    draw.text((cx - lw // 2, by1 - lh - 22), lead_txt, font=f_lead, fill=_scale_alpha((235, 238, 244, 240), op))
+                    draw.text((cx - lw // 2, by1 - lh - 22), lead_txt, font=f_lead, fill=_scale_alpha((244, 246, 250, 245), op))
             else:
                 stroke_col = _scale_alpha(_parse_rgba_tuple(st.get("stroke_color") or "#0A0D24"), op)
                 stroke_w = max(3, int(round(float(st.get("stroke_width", 6.0)))))
@@ -3249,6 +3558,7 @@ __all__ = [
     "HyperFramesUnavailableError",
     "compile_window_to_html",
     "compute_window_sample_secs",
+    "ensure_valid_highlights",
     "export_preview_html",
     "find_chrome_binary",
     "find_hyperframes_cli",

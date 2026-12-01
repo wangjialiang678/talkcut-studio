@@ -57,6 +57,67 @@ _TRANSITION_WHOOSH_SCOPES: frozenset[str] = frozenset(
 _PAUSE_RETENTIONS: frozenset[str] = frozenset({"tight", "balanced", "reflective"})
 _BROLL_DENSITIES: frozenset[str] = frozenset({"none", "sparse", "balanced", "dense"})
 _BROLL_PLACEMENTS: frozenset[str] = frozenset({"letterbox_blur", "cover", "overlay", "split"})
+_EMPHASIS_EVENT_KINDS: frozenset[str] = frozenset({"popIn", "slam", "stamp", "highlightPill"})
+
+# 2 套内置可复用声明式重点强调动效形态模板（可在风格包 overlay.emphasis_presets 中覆写或扩展）
+BUILTIN_EMPHASIS_PRESETS: dict[str, dict[str, Any]] = {
+    "liuqin-hook-burst": {
+        "preset_id": "liuqin-hook-burst",
+        "display_name": "刘擎冲击大花字",
+        "event_kind": "popIn",
+        "craft_style": "liuqin_hook_burst",
+        "font_family": "Songti SC",
+        "font_weight": 900,
+        "font_scale_ratio": 1.6,
+        "font_size_9_16": 144,
+        "font_size_9_16_range": [136, 152],
+        "font_size_16_9": 112,
+        "font_size_16_9_range": [104, 118],
+        "y_9_16": 1080,
+        "y_16_9": 600,
+        "staggered_diagonal": True,
+        "stagger_min_chars": 7,
+        "stagger_max_chars": 14,
+        "stagger_offset_x_9_16": 44,
+        "stagger_offset_x_16_9": 56,
+        "color": "#FFFFFF",
+        "accent_color": "#2EC9F3",
+        "accent_glow": "0 0 28px rgba(46,201,243,0.48)",
+        "text_shadow": "0 8px 26px rgba(0,0,0,0.88)",
+        "stroke_width": 0,
+        "start_scale": 1.35,
+        "overshoot_scale": 0.97,
+        "end_scale": 1.0,
+        "in_ms": 150,
+        "shimmer_sweep": True,
+        "suppress_ass": True,
+    },
+    "gold-seal-slam": {
+        "preset_id": "gold-seal-slam",
+        "display_name": "博物馆级双金框盖章",
+        "event_kind": "slam",
+        "craft_style": "s3_gold_stamp",
+        "font_family": "Songti SC",
+        "font_weight": 900,
+        "double_gold_frame": True,
+        "tilt_deg": -2.0,
+        "color": "#F5D67B",
+        "border_color": "#E7C86F",
+        "lead_in_enabled": True,
+        "lead_in_color": "rgba(250,246,238,0.95)",
+        "y_9_16": 1136,
+        "y_16_9": 660,
+        "start_scale": 1.72,
+        "overshoot_scale": 0.95,
+        "end_scale": 1.0,
+        "stop_ms": 170,
+        "duration_s": 2.4,
+        "micro_shake": True,
+        "shockwave": True,
+        "gold_sheen": True,
+        "suppress_ass": False,
+    },
+}
 
 # 严禁出现在风格包中的继承键（零继承铁律）
 _FORBIDDEN_INHERITANCE_KEYS: frozenset[str] = frozenset(
@@ -492,6 +553,42 @@ def _validate_defaults_block(
         extra_val = block.get(extra_sec)
         if extra_val is not None and not isinstance(extra_val, Mapping):
             errors.append(f"{prefix}.{extra_sec}: 必须为对象 (dict)")
+
+    overlay_blk = block.get("overlay")
+    if isinstance(overlay_blk, Mapping):
+        presets = overlay_blk.get("emphasis_presets")
+        if presets is not None:
+            if not isinstance(presets, Mapping):
+                errors.append(f"{prefix}.overlay.emphasis_presets: 必须为对象 (dict)")
+            else:
+                for preset_name, preset_cfg in presets.items():
+                    if not isinstance(preset_name, str) or not _PACK_ID_RE.match(preset_name):
+                        errors.append(
+                            f"{prefix}.overlay.emphasis_presets.{preset_name}: 形态模板名必须为小写连字符 slug"
+                        )
+                    if not isinstance(preset_cfg, Mapping):
+                        errors.append(
+                            f"{prefix}.overlay.emphasis_presets.{preset_name}: 必须为对象 (dict)"
+                        )
+                        continue
+                    ev_kind = preset_cfg.get("event_kind")
+                    if ev_kind is not None and (not isinstance(ev_kind, str) or ev_kind not in _EMPHASIS_EVENT_KINDS):
+                        errors.append(
+                            f"{prefix}.overlay.emphasis_presets.{preset_name}.event_kind: "
+                            f"值 {ev_kind!r} 非法，允许 {sorted(_EMPHASIS_EVENT_KINDS)}"
+                        )
+                    for num_k in ("font_scale_ratio", "start_scale", "overshoot_scale", "end_scale", "duration_s"):
+                        if num_k in preset_cfg and preset_cfg[num_k] is not None:
+                            if not _is_number(preset_cfg[num_k]) or float(preset_cfg[num_k]) <= 0.0:
+                                errors.append(
+                                    f"{prefix}.overlay.emphasis_presets.{preset_name}.{num_k}: 必须为正有限数值"
+                                )
+        hook_presets = overlay_blk.get("opening_hook_presets")
+        if hook_presets is not None:
+            if not isinstance(hook_presets, list) or not all(
+                isinstance(item, str) and bool(item.strip()) for item in hook_presets
+            ):
+                errors.append(f"{prefix}.overlay.opening_hook_presets: 必须为非空字符串数组")
 
 
 def validate_style_pack(payload: Any) -> list[str]:
@@ -1165,6 +1262,34 @@ def resolve_effective_plan(
     return plan
 
 
+def get_emphasis_presets(
+    plan_or_pack: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """提取风格包或 effective_plan 中的声明式 `overlay.emphasis_presets`（自动合入内置两套基准模板）。"""
+
+    merged: dict[str, dict[str, Any]] = copy.deepcopy(BUILTIN_EMPHASIS_PRESETS)
+    if not isinstance(plan_or_pack, Mapping):
+        return merged
+
+    sources: list[Mapping[str, Any]] = []
+    defaults_blk = plan_or_pack.get("defaults")
+    if isinstance(defaults_blk, Mapping):
+        sources.append(defaults_blk)
+    sources.append(plan_or_pack)
+
+    for src in sources:
+        ov = src.get("overlay")
+        if not isinstance(ov, Mapping):
+            continue
+        raw_presets = ov.get("emphasis_presets")
+        if isinstance(raw_presets, Mapping):
+            for pid, cfg in raw_presets.items():
+                if isinstance(cfg, Mapping):
+                    base = copy.deepcopy(merged.get(str(pid), {}))
+                    merged[str(pid)] = deep_merge(base, dict(cfg))
+    return merged
+
+
 def compute_bgm_confirm_sha256(
     bgm_config: Mapping[str, Any] | None,
     project_dir: Path | None = None,
@@ -1210,6 +1335,7 @@ def compute_bgm_confirm_sha256(
 
 
 __all__ = [
+    "BUILTIN_EMPHASIS_PRESETS",
     "DEFAULT_STYLE_PACK_ID",
     "DEFAULT_USER_STYLE_PACKS_DIR",
     "EFFECTIVE_PLAN_SCHEMA",
@@ -1221,6 +1347,7 @@ __all__ = [
     "StylePackValidationError",
     "compute_bgm_confirm_sha256",
     "discover_style_packs",
+    "get_emphasis_presets",
     "last_discovery_diagnostics",
     "list_style_packs",
     "load_style_pack",

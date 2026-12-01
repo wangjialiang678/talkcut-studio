@@ -48,6 +48,7 @@ from ..models import Transcript, TranscriptSegment, TranscriptToken
 from ..prep.probe import MediaProbeReport, probe_media, resolve_media_tool
 from ..version import get_version_info
 from .color import ColorMatchConfig, build_camera_color_filters
+from .filler_trim import trim_multicam_fillers
 
 _CUT_NAME_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
 _MUTE_ACTIONS: frozenset[str] = frozenset({"mute", "bleep", "omit"})
@@ -2193,6 +2194,8 @@ def render_multicam_video(
     package_mode: str = "trusted-edit",
     work_dir: str | Path | None = None,
     timeout_seconds: int = 1800,
+    trim_fillers: bool = True,
+    filler_trim_report_out: str | Path | None = None,
 ) -> dict[str, Any]:
     """执行完整多机位渲染：契约与隐私门禁 -> 片段一致性校验 -> 色彩滤镜 -> 锁死母带音频 -> 分段并行渲染 -> 原子封装校验。"""
 
@@ -2563,17 +2566,95 @@ def render_multicam_video(
             )
             written_handoff = handoff_out_path
 
+        # 7. 默认声道级全类别去口癖微切（当存在词级 tokens 时自动执行，无词级时间戳或关闭时 0 开销跳过）
+        final_duration_ms = int(final_probe.duration_ms)
+        filler_trim_summary: dict[str, Any] = {
+            "enabled": bool(trim_fillers),
+            "applied": False,
+            "audio_cut_count": 0,
+            "skipped_audio_cut_count": 0,
+            "trimmed_total_ms": 0,
+            "report_path": None,
+            "raw_backup": None,
+        }
+        has_word_tokens = bool(
+            projected_segments
+            and any(isinstance(seg, Mapping) and bool(seg.get("tokens")) for seg in projected_segments)
+        )
+        if trim_fillers and has_word_tokens:
+            trim_work_dir = active_work_dir / "filler_trim"
+            trim_work_dir.mkdir(parents=True, exist_ok=True)
+            inline_handoff_path: Path | None = None
+            target_handoff_path = written_handoff
+            if target_handoff_path is None:
+                inline_handoff_path = trim_work_dir / "_inline_handoff.json"
+                _build_compat_handoff(
+                    sync_manifest=sync_manifest,
+                    multicam_plan=multicam_plan,
+                    output_video=out_video_path,
+                    output_srt=written_srt,
+                    handoff_out=inline_handoff_path,
+                    final_probe=final_probe,
+                    source_spans=source_spans,
+                    audio_master_pcm_sha256=audio_master_pcm_sha256,
+                    audio_master_result=audio_master_result,
+                    package_mode=eff_package_mode,
+                    purpose=eff_purpose,
+                    transcript=coerced_transcript,
+                    projected_segments=projected_segments,
+                    redaction_zones=redaction_zones,
+                    active_redaction_zones=active_redaction_zones,
+                )
+                target_handoff_path = inline_handoff_path
+
+            # 仅当 multicam_plan 与 handoff 位于同目录时联动重映射，避免改写外部只读源计划文件
+            same_dir_mc_plan = target_handoff_path.parent / "multicam_plan.json"
+            mc_plan_for_trim: Path | None = same_dir_mc_plan if (written_handoff is not None and same_dir_mc_plan.is_file()) else None
+            cam_plans_for_trim: Sequence[Path] | None = None if written_handoff is not None else []
+            resolved_report_out = (
+                Path(filler_trim_report_out).expanduser().resolve()
+                if filler_trim_report_out is not None
+                else (out_video_path.parent / "filler_trim_report.json")
+            )
+            trim_report = trim_multicam_fillers(
+                handoff_path=target_handoff_path,
+                video_path=out_video_path,
+                srt_path=written_srt,
+                multicam_plan_path=mc_plan_for_trim,
+                camera_plan_paths=cam_plans_for_trim,
+                report_path=resolved_report_out,
+                dry_run=False,
+                encoder=encoder,
+                work_dir=trim_work_dir,
+                timeout_seconds=timeout_seconds,
+            )
+            if trim_report.get("warnings"):
+                warnings.extend(str(w) for w in trim_report["warnings"] if str(w).strip())
+            if trim_report.get("applied"):
+                final_duration_ms = int(trim_report.get("final_duration_ms") or final_duration_ms)
+            filler_trim_summary = {
+                "enabled": True,
+                "applied": bool(trim_report.get("applied", False)),
+                "audio_cut_count": int(trim_report.get("audio_cut_count", 0)),
+                "skipped_audio_cut_count": int(trim_report.get("skipped_audio_cut_count", 0)),
+                "trimmed_total_ms": int(trim_report.get("trimmed_total_ms", 0)),
+                "report_path": (trim_report.get("outputs") or {}).get("report"),
+                "raw_backup": (trim_report.get("outputs") or {}).get("raw_backup"),
+            }
+
         return {
             "output_video": str(out_video_path),
             "output_srt": str(written_srt) if written_srt is not None else None,
             "handoff_path": str(written_handoff) if written_handoff is not None else None,
-            "duration_ms": int(final_probe.duration_ms),
+            "duration_ms": final_duration_ms,
             "piece_count": len(rendered_pieces),
             "cache_hits": cache_hits,
             "cache_misses": cache_misses,
             "audio_master_pcm_sha256": audio_master_pcm_sha256,
             "color_report": color_report,
             "encoder_used": encoder_used,
+            "filler_trim": filler_trim_summary,
+            "filler_trim_report_path": filler_trim_summary.get("report_path"),
             "warnings": warnings,
         }
     finally:

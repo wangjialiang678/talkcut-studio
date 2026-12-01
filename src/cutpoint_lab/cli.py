@@ -163,6 +163,7 @@ from cutpoint_lab.engine import (
     write_retimed_srt,
     write_srt,
 )
+from cutpoint_lab.multicam.filler_trim import trim_multicam_fillers
 from cutpoint_lab.version import get_version_info
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -2097,8 +2098,29 @@ def _build_parser() -> argparse.ArgumentParser:
     mc_render.add_argument("--cache-dir", default=None, metavar="DIR", help="SHA-256 分段与母带增量缓存目录")
     mc_render.add_argument("--purpose", choices=("preview", "publish"), default="preview")
     mc_render.add_argument("--package-mode", choices=("trusted-edit", "sanitized"), default="trusted-edit")
+    mc_render.add_argument(
+        "--trim-fillers",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="当存在词级时间戳时默认执行声道级全类别去口癖微切（使用 --no-trim-fillers 关闭）",
+    )
     mc_render.add_argument("--work-dir", default=None, metavar="DIR", help="渲染临时工作目录")
     _add_shared_arguments(mc_render)
+
+    mc_trim = mc_sub.add_parser(
+        "trim-fillers",
+        help="对已有缓存多机位 edited.mp4 执行声道级全类别去口癖微切、RMS 谷底吸附与全链时间轴重映射",
+    )
+    mc_trim.add_argument("target", metavar="PROJECT_OR_DIR", help="项目 ID、cut 目录或 handoff.json 路径")
+    mc_trim.add_argument("--cut", default="default", help="源切口名称（默认 default）")
+    mc_trim.add_argument("--out-cut", default=None, metavar="NEW_CUT", help="可选输出新切口名（不改原 cut 目录）")
+    mc_trim.add_argument("--dry-run", action="store_true", help="仅检测口癖与执行 RMS 谷底吸附预览，不修改视频与契约")
+    mc_trim.add_argument("--min-audio-cut-ms", type=int, default=140, metavar="MS", help="允许音频微切的最小口癖时长（默认 140ms）")
+    mc_trim.add_argument("--merge-gap-ms", type=int, default=80, metavar="MS", help="自动合并相邻连发口癖的最大间隙（默认 80ms）")
+    mc_trim.add_argument("--crossfade-ms", type=float, default=8.0, metavar="MS", help="切点音频交叉淡化时长（默认 8.0ms）")
+    mc_trim.add_argument("--encoder", default="auto", help="视频编码器（auto / libx264 / h264_videotoolbox 等）")
+    mc_trim.add_argument("--report-out", default=None, metavar="JSON", help="可选显式指定 filler_trim_report.json 输出路径")
+    _add_shared_arguments(mc_trim)
 
     mc_nle = mc_sub.add_parser("export-nle", aliases=["nle"], help="导出堆叠多机位 OTIO / FCPXML / Premiere XML / EDL / 剪映草稿")
     mc_nle.add_argument("plan_json", metavar="PLAN_JSON", help="multicam_plan.json 路径或所在目录")
@@ -2152,6 +2174,12 @@ def _build_parser() -> argparse.ArgumentParser:
     mc_run.add_argument("--cache-dir", default=None, metavar="DIR")
     mc_run.add_argument("--purpose", choices=("preview", "publish"), default="preview")
     mc_run.add_argument("--package-mode", choices=("trusted-edit", "sanitized"), default="trusted-edit")
+    mc_run.add_argument(
+        "--trim-fillers",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="当存在词级时间戳时默认执行声道级全类别去口癖微切（使用 --no-trim-fillers 关闭）",
+    )
     mc_run.add_argument("--export-nle", default="", metavar="FORMATS", help="可选导出 NLE 格式（如 otio,xmeml,jianying 或 all）")
     mc_run.add_argument("--nle-layout", choices=("stacked", "flat"), default="stacked")
     mc_run.add_argument("--drift-mode", choices=("portable-reanchor", "native-retime"), default="portable-reanchor")
@@ -5350,6 +5378,62 @@ def _resolve_multicam_plan_target(target: str, workspace: Workspace) -> Path:
     raise FileNotFoundError(f"未找到 multicam_plan.json：{target}")
 
 
+def _resolve_multicam_trim_target(
+    target: str,
+    cut_name: str,
+    workspace: Workspace,
+) -> tuple[Path, Path | None, str]:
+    """解析 `pe multicam trim-fillers` 目标为 `(handoff_path, project_dir, resolved_cut)`。"""
+    raw = Path(target).expanduser()
+    if raw.is_file():
+        resolved = raw.resolve()
+        parent = resolved.parent
+        proj_dir = parent.parent.parent if parent.parent.name == "cuts" else None
+        inferred_cut = parent.name if proj_dir is not None else cut_name
+        return resolved, proj_dir, inferred_cut
+
+    if raw.is_dir():
+        resolved_dir = raw.resolve()
+        # 直接传 cut 目录（含 handoff.json）
+        direct = resolved_dir / "handoff.json"
+        if direct.is_file():
+            proj_dir = resolved_dir.parent.parent if resolved_dir.parent.name == "cuts" else None
+            inferred_cut = resolved_dir.name if proj_dir is not None else cut_name
+            return direct, proj_dir, inferred_cut
+        # 传项目根目录
+        for cand_cut in (cut_name, "default", "multicam"):
+            cand = resolved_dir / "cuts" / cand_cut / "handoff.json"
+            if cand.is_file():
+                return cand, resolved_dir, cand_cut
+            cand_exp = resolved_dir / "cuts" / cand_cut / "exports" / "handoff.json"
+            if cand_exp.is_file():
+                return cand_exp, resolved_dir, cand_cut
+        raise FileNotFoundError(f"目录中未找到 handoff.json（cut={cut_name}）：{resolved_dir}")
+
+    # 按 project_id 在 workspace 中查找
+    candidates_base: list[Path] = [workspace.root / target]
+    project = workspace.get(target)
+    if project is not None and project.dir not in candidates_base:
+        candidates_base.insert(0, project.dir)
+
+    seen_cuts: list[str] = []
+    for c in (cut_name, "default", "multicam"):
+        if c not in seen_cuts:
+            seen_cuts.append(c)
+
+    for base in candidates_base:
+        if not base.is_dir():
+            continue
+        for cand_cut in seen_cuts:
+            for cand in (
+                base / "cuts" / cand_cut / "handoff.json",
+                base / "cuts" / cand_cut / "exports" / "handoff.json",
+            ):
+                if cand.is_file():
+                    return cand.resolve(), base.resolve(), cand_cut
+    raise FileNotFoundError(f"未在工作区 {workspace.root} 中找到项目 {target!r} (cut={cut_name}) 的 handoff.json")
+
+
 def _resolve_sync_for_plan(plan: Mapping[str, Any], plan_path: Path, explicit_sync: str | None) -> Path:
     if explicit_sync:
         p = Path(explicit_sync).expanduser()
@@ -5934,18 +6018,60 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
             purpose=args.purpose,
             package_mode=args.package_mode,
             work_dir=Path(args.work_dir).expanduser().resolve() if args.work_dir else None,
+            trim_fillers=bool(getattr(args, "trim_fillers", True)),
         )
         outputs_map: dict[str, Any] = {"output_video": render_res["output_video"]}
         if render_res.get("output_srt"):
             outputs_map["output_srt"] = render_res["output_srt"]
         if render_res.get("handoff_path"):
             outputs_map["handoff"] = render_res["handoff_path"]
+        if render_res.get("filler_trim_report_path"):
+            outputs_map["filler_trim_report"] = render_res["filler_trim_report_path"]
 
         result["project_id"] = plan["project_id"]
         result["source"] = str(plan_path)
         result.update(render_res)
         result["warnings"] = list(render_res.get("warnings") or [])
         result["outputs"] = outputs_map
+        return [result]
+
+    if cmd == "trim-fillers":
+        handoff_path, project_dir, resolved_cut = _resolve_multicam_trim_target(
+            args.target,
+            str(args.cut or "default").strip() or "default",
+            workspace,
+        )
+        out_cut_name = str(args.out_cut).strip() if args.out_cut else None
+        out_cut_dir: Path | None = None
+        if out_cut_name:
+            if project_dir is not None:
+                out_cut_dir = (project_dir / "cuts" / out_cut_name).resolve()
+            else:
+                out_cut_dir = (handoff_path.parent.parent / out_cut_name).resolve()
+
+        report_out = Path(args.report_out).expanduser().resolve() if args.report_out else None
+        trim_res = trim_multicam_fillers(
+            handoff_path=handoff_path,
+            out_cut_dir=out_cut_dir,
+            out_cut_name=out_cut_name,
+            report_path=report_out,
+            dry_run=bool(args.dry_run),
+            min_audio_cut_ms=int(args.min_audio_cut_ms),
+            merge_gap_ms=int(args.merge_gap_ms),
+            crossfade_ms=float(args.crossfade_ms),
+            encoder=args.encoder,
+        )
+        handoff_meta = read_json(handoff_path)
+        result["project_id"] = (
+            str(handoff_meta.get("project_id"))
+            if isinstance(handoff_meta, Mapping) and handoff_meta.get("project_id")
+            else str(args.target)
+        )
+        result["source"] = str(handoff_path)
+        result["cut_name"] = out_cut_name or resolved_cut
+        result.update(trim_res)
+        result["warnings"] = list(trim_res.get("warnings") or [])
+        result["outputs"] = dict(trim_res.get("outputs") or {})
         return [result]
 
     if cmd in {"export-nle", "nle"}:
@@ -6103,12 +6229,15 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
             purpose=args.purpose,
             package_mode=args.package_mode,
             work_dir=work_dir / "render_work",
+            trim_fillers=bool(getattr(args, "trim_fillers", True)),
         )
         outputs_map["output_video"] = render_res["output_video"]
         if render_res.get("output_srt"):
             outputs_map["output_srt"] = render_res["output_srt"]
         if render_res.get("handoff_path"):
             outputs_map["handoff"] = render_res["handoff_path"]
+        if render_res.get("filler_trim_report_path"):
+            outputs_map["filler_trim_report"] = render_res["filler_trim_report_path"]
 
         all_warnings = list(sync_manifest.get("warnings") or []) + list(render_res.get("warnings") or [])
 

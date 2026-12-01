@@ -92,14 +92,41 @@ OVERLAY_KIND_TO_SFX: dict[str, tuple[str, int, float]] = {
     "transition": ("whoosh_fast", 0, -18.0),
 }
 
-# 模板自然联动默认映射（Sprint 3 旗舰节奏：开场钩子 whoosh_soft、金框 slam 重击 -12dB、胸口名牌轻柔 -22dB、章节切换 -18dB）
+# 模板自然联动默认映射（Sprint 4 刘擎标尺：开场 liuqin-hook-burst whoosh_fast -160ms @ -9.5dB + impact_sub -11.5dB；
+# gold-seal-slam stamp_thud -9.0dB + impact_sub -11.0dB；章节切换 -13.5dB；胸口 S4 名牌 -16.5dB）
 STYLE_OVERLAY_SFX_DEFAULTS: dict[str, tuple[str, int, float]] = {
-    "slam": ("stamp_thud", 140, -12.0),
-    "opening_hook": ("whoosh_soft", 0, -18.0),
-    "popIn": ("pop_soft", 0, -18.0),
-    "frostedTitleCard": ("whoosh_soft", 0, -18.0),
-    "lowerThird": ("pop_soft", 0, -22.0),
-    "chapter_start": ("chapter_chime", 0, -18.0),
+    "slam": ("stamp_thud", 140, -9.0),
+    "gold-seal-slam": ("stamp_thud", 140, -9.0),
+    "opening_hook": ("whoosh_fast", -160, -9.5),
+    "liuqin-hook-burst": ("whoosh_fast", -160, -9.5),
+    "popIn": ("pop_soft", 0, -16.5),
+    "frostedTitleCard": ("whoosh_soft", 0, -16.0),
+    "lowerThird": ("pop_soft", 0, -16.5),
+    "chapter_start": ("chapter_chime", 0, -13.5),
+}
+
+# 震撼叠层辅音配置（主音 + 低频托底同步触发，不因最小冷却互相淘汰，且全部豁免 VAD 压低）
+LAYERED_SFX_COMPANIONS: dict[str, tuple[dict[str, Any], ...]] = {
+    "liuqin-hook-burst": (
+        {
+            "suffix": "__sub",
+            "category": "impact_sub",
+            "trigger_offset_ms": 0,
+            "explicit_offset_ms": 0,
+            "gain_db": -11.5,
+            "vad_exempt": True,
+        },
+    ),
+    "gold-seal-slam": (
+        {
+            "suffix": "__sub",
+            "category": "impact_sub",
+            "trigger_offset_ms": 140,
+            "explicit_offset_ms": None,
+            "gain_db": -11.0,
+            "vad_exempt": True,
+        },
+    ),
 }
 
 
@@ -265,19 +292,25 @@ def _resolve_overlay_event_sfx(
     sec_name: str,
     sfx_event_map: Mapping[str, Any] | None,
     use_style_defaults: bool,
-) -> tuple[str, int, float] | None:
-    """按 显式 sfx_cue_hint > 模板 sfx_event_map > 风格默认映射 > 历史 OVERLAY_KIND_TO_SFX 匹配内置 WAV。"""
+) -> dict[str, Any] | None:
+    """按 显式 sfx_cue_hint > 声明式 emphasis_preset / 模板 sfx_event_map > 风格默认映射 > 历史 OVERLAY_KIND_TO_SFX 匹配内置 WAV。"""
 
     kind = str(ev.get("kind") or "")
     payload = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+    preset_id = str(payload.get("emphasis_preset") or "").strip()
 
     hint = ev.get("sfx_cue_hint") if isinstance(ev.get("sfx_cue_hint"), Mapping) else None
     if hint and hint.get("sfx_category"):
-        return (
-            resolve_category(str(hint["sfx_category"])),
-            int(hint.get("offset_ms", 0)),
-            float(hint.get("gain_db", -16.0)),
-        )
+        cat = resolve_category(str(hint["sfx_category"]))
+        return {
+            "category": cat,
+            "trigger_offset_ms": int(hint.get("offset_ms", 0)),
+            "explicit_offset_ms": None,
+            "gain_db": float(hint.get("gain_db", -16.0)),
+            "vad_exempt": bool(hint.get("vad_exempt", cat in IMPACT_CATEGORIES)),
+            "priority": PRIORITY_MAP.get(kind, 50),
+            "companion_layers": [],
+        }
 
     is_frosted_title = kind == "frostedTitleCard" or (
         kind == "chapterCard"
@@ -290,10 +323,17 @@ def _resolve_overlay_event_sfx(
     is_opening_hook = kind == "popIn" and (
         sec_name == "opening"
         or payload.get("role") == "opening_hook"
-        or payload.get("craft_style") == "editorial_hook"
+        or preset_id == "liuqin-hook-burst"
+        or payload.get("craft_style") in ("editorial_hook", "liuqin_hook_burst")
     )
     is_craft_lower_third = kind == "lowerThird" and (
         bool(payload.get("frosted_backdrop")) or payload.get("craft_style") == "s4_glass"
+    )
+    is_gold_seal_slam = kind == "slam" and (
+        preset_id == "gold-seal-slam"
+        or bool(payload.get("double_gold_frame"))
+        or payload.get("craft_style") == "s3_gold_stamp"
+        or use_style_defaults
     )
 
     if is_frosted_title:
@@ -301,59 +341,135 @@ def _resolve_overlay_event_sfx(
             sfx_event_map,
             ("frostedTitleCard", "frosted_title", "opening_frosted_title", "chapterCard"),
             default_offset=0,
-            default_gain=-18.0,
+            default_gain=-16.0,
         )
-        if mapped is not None:
-            return mapped
-        return STYLE_OVERLAY_SFX_DEFAULTS["frostedTitleCard"]
+        cat, off, gain = mapped if mapped is not None else STYLE_OVERLAY_SFX_DEFAULTS["frostedTitleCard"]
+        return {
+            "category": cat,
+            "trigger_offset_ms": off,
+            "explicit_offset_ms": None,
+            "gain_db": gain,
+            "vad_exempt": cat in IMPACT_CATEGORIES,
+            "priority": PRIORITY_MAP["frostedTitleCard"],
+            "companion_layers": [],
+        }
 
     if is_opening_hook:
         mapped = _lookup_sfx_map_entry(
             sfx_event_map,
-            ("opening_hook", "opening_hook_pop", "popIn"),
-            default_offset=0,
-            default_gain=-18.0,
+            ("liuqin-hook-burst", "opening_hook", "opening_hook_pop", "editorialHook", "editorial_hook", "popIn"),
+            default_offset=-160,
+            default_gain=-9.5,
         )
         if mapped is not None:
-            return mapped
-        if use_style_defaults or payload.get("role") == "opening_hook" or payload.get("craft_style") == "editorial_hook":
-            return STYLE_OVERLAY_SFX_DEFAULTS["opening_hook"]
+            cat, off, gain = mapped
+        else:
+            cat, off, gain = STYLE_OVERLAY_SFX_DEFAULTS["liuqin-hook-burst"]
+        # 负偏移（如 -160ms）直接作为起音前置偏移，同步在视觉峰值点 offset_ms=0 叠一记 impact_sub (-11.5 dB)
+        return {
+            "category": cat,
+            "trigger_offset_ms": 0 if off < 0 else off,
+            "explicit_offset_ms": off if off < 0 else None,
+            "gain_db": gain,
+            "vad_exempt": True,
+            "priority": 92,
+            "companion_layers": [dict(layer) for layer in LAYERED_SFX_COMPANIONS["liuqin-hook-burst"]],
+        }
 
     if kind == "slam":
-        slam_default_off = 140 if (payload.get("double_gold_frame") or payload.get("craft_style") == "s3_gold_stamp") else 100
-        mapped = _lookup_sfx_map_entry(
-            sfx_event_map,
-            ("slam", "body_keypoint_slam"),
-            default_offset=slam_default_off,
-            default_gain=-12.0,
-        )
-        if mapped is not None:
-            return mapped
-        return ("stamp_thud", slam_default_off, -12.0)
+        if is_gold_seal_slam:
+            slam_default_off = 140
+            mapped = _lookup_sfx_map_entry(
+                sfx_event_map,
+                ("gold-seal-slam", "slam", "body_keypoint_slam"),
+                default_offset=slam_default_off,
+                default_gain=-9.0,
+            )
+            cat, off, gain = mapped if mapped is not None else STYLE_OVERLAY_SFX_DEFAULTS["gold-seal-slam"]
+            companions = [
+                {**dict(layer), "trigger_offset_ms": off}
+                for layer in LAYERED_SFX_COMPANIONS["gold-seal-slam"]
+            ]
+            return {
+                "category": cat,
+                "trigger_offset_ms": off,
+                "explicit_offset_ms": None,
+                "gain_db": gain,
+                "vad_exempt": True,
+                "priority": PRIORITY_MAP["slam"],
+                "companion_layers": companions,
+            }
+        # 兼容无模板纯 v1 历史 slam（单层 stamp_thud @ -12dB）
+        def_cat, def_off, def_gain = OVERLAY_KIND_TO_SFX["slam"]
+        return {
+            "category": def_cat,
+            "trigger_offset_ms": def_off,
+            "explicit_offset_ms": None,
+            "gain_db": def_gain,
+            "vad_exempt": True,
+            "priority": PRIORITY_MAP["slam"],
+            "companion_layers": [],
+        }
 
     if kind == "lowerThird":
         mapped = _lookup_sfx_map_entry(
             sfx_event_map,
             ("lowerThird", "lower_third"),
             default_offset=0,
-            default_gain=-22.0,
+            default_gain=-16.5,
         )
         if mapped is not None:
-            return mapped
+            cat, off, gain = mapped
+            return {
+                "category": cat,
+                "trigger_offset_ms": off,
+                "explicit_offset_ms": None,
+                "gain_db": gain,
+                "vad_exempt": cat in IMPACT_CATEGORIES,
+                "priority": PRIORITY_MAP["lowerThird"],
+                "companion_layers": [],
+            }
         if use_style_defaults or is_craft_lower_third:
-            return STYLE_OVERLAY_SFX_DEFAULTS["lowerThird"]
+            cat, off, gain = STYLE_OVERLAY_SFX_DEFAULTS["lowerThird"]
+            return {
+                "category": cat,
+                "trigger_offset_ms": off,
+                "explicit_offset_ms": None,
+                "gain_db": gain,
+                "vad_exempt": False,
+                "priority": PRIORITY_MAP["lowerThird"],
+                "companion_layers": [],
+            }
 
     if kind == "popIn":
         mapped = _lookup_sfx_map_entry(
             sfx_event_map,
             ("popIn",),
             default_offset=0,
-            default_gain=-18.0,
+            default_gain=-16.5,
         )
         if mapped is not None:
-            return mapped
+            cat, off, gain = mapped
+            return {
+                "category": cat,
+                "trigger_offset_ms": off,
+                "explicit_offset_ms": None,
+                "gain_db": gain,
+                "vad_exempt": cat in IMPACT_CATEGORIES,
+                "priority": PRIORITY_MAP["popIn"],
+                "companion_layers": [],
+            }
         if use_style_defaults:
-            return STYLE_OVERLAY_SFX_DEFAULTS["popIn"]
+            cat, off, gain = STYLE_OVERLAY_SFX_DEFAULTS["popIn"]
+            return {
+                "category": cat,
+                "trigger_offset_ms": off,
+                "explicit_offset_ms": None,
+                "gain_db": gain,
+                "vad_exempt": False,
+                "priority": PRIORITY_MAP["popIn"],
+                "companion_layers": [],
+            }
 
     if kind in OVERLAY_KIND_TO_SFX:
         def_cat, def_off, def_gain = OVERLAY_KIND_TO_SFX[kind]
@@ -363,9 +479,16 @@ def _resolve_overlay_event_sfx(
             default_offset=def_off,
             default_gain=def_gain,
         )
-        if mapped is not None:
-            return mapped
-        return def_cat, def_off, def_gain
+        cat, off, gain = mapped if mapped is not None else (def_cat, def_off, def_gain)
+        return {
+            "category": cat,
+            "trigger_offset_ms": off,
+            "explicit_offset_ms": None,
+            "gain_db": gain,
+            "vad_exempt": cat in IMPACT_CATEGORIES,
+            "priority": PRIORITY_MAP.get(kind, 50),
+            "companion_layers": [],
+        }
 
     return None
 
@@ -432,7 +555,13 @@ def _collect_candidates(
             )
             if resolved_sfx is None:
                 continue
-            cat, hint_offset, base_gain = resolved_sfx
+            cat = str(resolved_sfx["category"])
+            hint_offset = int(resolved_sfx["trigger_offset_ms"])
+            explicit_offset_ms = resolved_sfx.get("explicit_offset_ms")
+            base_gain = float(resolved_sfx["gain_db"])
+            vad_exempt = bool(resolved_sfx.get("vad_exempt", False))
+            prio = int(resolved_sfx.get("priority", PRIORITY_MAP.get(kind, 50)))
+            companions = list(resolved_sfx.get("companion_layers") or [])
 
             # 先计算最终触发时刻并过滤越出片长的候选，再按最终时间做范围与段落开关判定
             trigger_ms = max(0, start_ms + hint_offset)
@@ -468,16 +597,35 @@ def _collect_candidates(
                 if density == "minimal" and kind not in MINIMAL_ALLOWED_KINDS:
                     continue
 
+            resolved_companions: list[dict[str, Any]] = []
+            for layer in companions:
+                comp_trig = max(0, start_ms + int(layer.get("trigger_offset_ms", 0)))
+                if duration_ms > 0 and comp_trig >= duration_ms:
+                    continue
+                resolved_companions.append(
+                    {
+                        "suffix": str(layer.get("suffix") or "__sub"),
+                        "category": resolve_category(str(layer["category"])),
+                        "trigger_ms": comp_trig,
+                        "explicit_offset_ms": layer.get("explicit_offset_ms"),
+                        "gain_db": float(layer["gain_db"]),
+                        "vad_exempt": bool(layer.get("vad_exempt", True)),
+                    }
+                )
+
             candidates.append(
                 {
                     "origin": "polish",
                     "trigger_source": "overlay_event",
                     "trigger_ref_id": str(ev.get("event_id") or f"ov_{start_ms}"),
                     "trigger_ms": trigger_ms,
+                    "explicit_offset_ms": explicit_offset_ms,
                     "event_kind": kind,
                     "category": cat,
                     "gain_db": base_gain,
-                    "priority": PRIORITY_MAP.get(kind, 50),
+                    "vad_exempt": vad_exempt,
+                    "priority": prio,
+                    "companion_layers": resolved_companions,
                 }
             )
 
@@ -497,7 +645,7 @@ def _collect_candidates(
             sfx_event_map,
             ("chapter_start", "chapter"),
             default_offset=0,
-            default_gain=-18.0,
+            default_gain=-13.5,
         )
         if mapped_ch is not None:
             cat, ch_offset, ch_gain = mapped_ch
@@ -864,47 +1012,95 @@ def build_sfx_plan(
     ]
     selected = _apply_anti_noise_rules(scoped_candidates, density=density, duration_ms=duration_ms)
 
-    # 组装新事件（含 t_hit_ms 峰点对齐与 VAD 人声 -3dB 退让）
-    new_events: list[dict[str, Any]] = []
-    for cand in selected:
-        asset_obj, meta = _build_asset_ref(cand["category"], manifest, resolved_assets_dir)
+    # 组装新事件（含 t_hit_ms 峰点对齐 / 显式起音前置偏移 + vad_exempt 豁免 + 双层冲击辅音展开）
+    def _materialize_sfx_event(
+        *,
+        origin: str,
+        trigger_source: str,
+        trigger_ref_id: str,
+        trigger_ms: int,
+        category: str,
+        base_gain_db: float,
+        vad_exempt: bool,
+        explicit_offset_ms: int | None = None,
+        parent_ref_id: str | None = None,
+        layer_role: str = "primary",
+    ) -> dict[str, Any]:
+        asset_obj, meta = _build_asset_ref(category, manifest, resolved_assets_dir)
         t_hit_ms = int(meta["t_hit_ms"])
-        offset_ms = -t_hit_ms
-        play_at_ms = max(0, int(cand["trigger_ms"]) + offset_ms)
+        offset_ms = int(explicit_offset_ms) if explicit_offset_ms is not None else -t_hit_ms
+        play_at_ms = max(0, int(trigger_ms) + offset_ms)
 
-        gain_db = float(cand["gain_db"])
+        eff_vad_exempt = bool(vad_exempt) or (category in IMPACT_CATEGORIES)
+        gain_db = float(base_gain_db)
         vad_ducked = False
-        if cand["category"] not in IMPACT_CATEGORIES and _is_in_active_speech(cand["trigger_ms"], speech_intervals):
+        if not eff_vad_exempt and _is_in_active_speech(int(trigger_ms), speech_intervals):
             gain_db = round(gain_db - 3.0, 2)
             vad_ducked = True
 
+        ev_obj: dict[str, Any] = {
+            "sfx_id": "",  # 合并后统一分配唯一 ID
+            "enabled": True,
+            "origin": origin,
+            "trigger_source": trigger_source,
+            "trigger_ref_id": trigger_ref_id,
+            "trigger_ms": int(trigger_ms),
+            "offset_ms": offset_ms,
+            "play_at_ms": play_at_ms,
+            "category": category,
+            "vad_exempt": eff_vad_exempt,
+            "vad_ducked": vad_ducked,
+            "layer_role": layer_role,
+            "asset": asset_obj,
+            "envelope": {
+                "gain_db": gain_db,
+                "rate": 1.0,
+                "t_hit_ms": t_hit_ms,
+                "trim_start_ms": 0,
+                "trim_end_ms": int(meta["duration_ms"]),
+                "raw_duration_ms": int(meta["duration_ms"]),
+                "effective_tail_ms": int(meta["effective_tail_ms"]),
+                "fade_in_ms": 0,
+                "fade_out_ms": 35,
+                "pan": 0.0,
+            },
+        }
+        if parent_ref_id is not None:
+            ev_obj["parent_ref_id"] = parent_ref_id
+        return ev_obj
+
+    new_events: list[dict[str, Any]] = []
+    for cand in selected:
+        base_ref = str(cand["trigger_ref_id"])
         new_events.append(
-            {
-                "sfx_id": "",  # 合并后统一分配唯一 ID
-                "enabled": True,
-                "origin": cand["origin"],
-                "trigger_source": cand["trigger_source"],
-                "trigger_ref_id": cand["trigger_ref_id"],
-                "trigger_ms": int(cand["trigger_ms"]),
-                "offset_ms": offset_ms,
-                "play_at_ms": play_at_ms,
-                "category": cand["category"],
-                "vad_ducked": vad_ducked,
-                "asset": asset_obj,
-                "envelope": {
-                    "gain_db": gain_db,
-                    "rate": 1.0,
-                    "t_hit_ms": t_hit_ms,
-                    "trim_start_ms": 0,
-                    "trim_end_ms": int(meta["duration_ms"]),
-                    "raw_duration_ms": int(meta["duration_ms"]),
-                    "effective_tail_ms": int(meta["effective_tail_ms"]),
-                    "fade_in_ms": 0,
-                    "fade_out_ms": 35,
-                    "pan": 0.0,
-                },
-            }
+            _materialize_sfx_event(
+                origin=str(cand["origin"]),
+                trigger_source=str(cand["trigger_source"]),
+                trigger_ref_id=base_ref,
+                trigger_ms=int(cand["trigger_ms"]),
+                category=str(cand["category"]),
+                base_gain_db=float(cand["gain_db"]),
+                vad_exempt=bool(cand.get("vad_exempt", False)),
+                explicit_offset_ms=cand.get("explicit_offset_ms"),
+                layer_role="primary",
+            )
         )
+        for comp in cand.get("companion_layers") or []:
+            suffix = str(comp.get("suffix") or "__sub")
+            new_events.append(
+                _materialize_sfx_event(
+                    origin=str(cand["origin"]),
+                    trigger_source=str(cand["trigger_source"]),
+                    trigger_ref_id=f"{base_ref}{suffix}",
+                    trigger_ms=int(comp["trigger_ms"]),
+                    category=str(comp["category"]),
+                    base_gain_db=float(comp["gain_db"]),
+                    vad_exempt=bool(comp.get("vad_exempt", True)),
+                    explicit_offset_ms=comp.get("explicit_offset_ms"),
+                    parent_ref_id=base_ref,
+                    layer_role="sub_layer",
+                )
+            )
 
     # 按 origin 幂等合并：保留 existing_plan 中不属于 active_origins 的事件（如 manual / 未重跑的 video-broll）
     preserved_events: list[dict[str, Any]] = []

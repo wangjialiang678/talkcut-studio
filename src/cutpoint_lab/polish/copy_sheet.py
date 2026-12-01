@@ -51,7 +51,7 @@ _FONT_SIZE_KEY_RE = re.compile(r"^font_sizes\.([a-zA-Z0-9_]+)$")
 # 不同动效 kind 抽取进编订表的文案字段及可选字数上限
 _OVERLAY_TEXT_FIELDS: dict[str, tuple[tuple[str, str, int | None], ...]] = {
     "frostedTitleCard": (("title", "开场毛玻璃主标题", 36), ("subtitle", "开场毛玻璃副标题", 48), ("badge", "开场毛玻璃标签", 16)),
-    "slam": (("text", "冲击大字", 8), ("subtext", "冲击副文", 24)),
+    "slam": (("text", "冲击大字", 8), ("lead_in_text", "银白引导句", 16), ("subtext", "冲击副文", 24)),
     "stamp": (("label", "盖章印文", 10), ("text", "盖章印文", 10)),
     "qaCard": (("question", "提问卡问题", 42), ("badge", "提问卡角标", 12)),
     "lowerThird": (("name", "人名条姓名", 16), ("title", "人名条职务", 28), ("org", "人名条机构", 24)),
@@ -63,6 +63,98 @@ _OVERLAY_TEXT_FIELDS: dict[str, tuple[tuple[str, str, int | None], ...]] = {
     "typewriter": (("text", "打字机文案", 36),),
     "equation": (("result", "公式结论", 24),),
 }
+
+# 与 overlay_bridge 同构的高能关键词抽取规则（Layer 1 纯 stdlib，用于 Gate 2 改字后自动重算高亮防纯白回归）
+_HOOK_HIGHLIGHT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # 1) 强否定/结论短语（如 孩子不用读大学了 -> 不用读大学）
+    re.compile(r"不(?:用|要|能|再|必|需要)(?:是)?[\u4e00-\u9fff]{1,3}"),
+    # 2) 年份+时间节点（如 23年初、2023年初）
+    re.compile(r"\d{2,4}年(?:初|底|中|前|后)?"),
+    # 3) 数字+单位（如 90%、10倍、3年前）
+    re.compile(r"\d+(?:\.\d+)?[%％倍万亿条个次年天小时月]"),
+    # 4) 中文数词+核心名词（如 两条预言、三条铁律）
+    re.compile(r"[一两二三四五六七八九十百千万][条个项次种件步大][\u4e00-\u9fff]{1,2}"),
+    # 5) 英文/AI+中文核心动词/名词（如 AI重构、AI时代）
+    re.compile(r"[A-Za-z]{2,8}[\u4e00-\u9fff]{1,2}"),
+    # 6) 高能母题词
+    re.compile(
+        r"护城河|底层逻辑|分水岭|时代课题|认知升级|核心能力|独立审美|创造力|"
+        r"破局|真相|颠覆|重构|跃迁|红利|淘汰|孤独|觉醒|破茧|效率翻倍|算力暴跌"
+    ),
+)
+
+
+def extract_hook_highlight_term(text: str) -> str:
+    """从重点强调句中提取最具冲击力的 2–5 字核心关键词（绝不整句同色）。"""
+
+    raw = re.sub(r"[\r\n\t]+", "", str(text or "")).strip()
+    cleaned = raw.strip("，,。！？!?;；：:、\"'“”‘’()（）[]【】")
+    if len(cleaned) < 4:
+        return ""
+
+    for pat in _HOOK_HIGHLIGHT_PATTERNS:
+        m = pat.search(cleaned)
+        if m:
+            cand = m.group(0).strip()
+            while len(cand) > 3 and cand[-1] in frozenset("的了呢吗啊吧呀"):
+                cand = cand[:-1]
+            vis_units = sum(0.55 if ch.isascii() else 1.0 for ch in cand)
+            if 2 <= len(cand) <= 7 and vis_units <= 5.5 and len(cand) < len(cleaned):
+                return cand
+
+    subj = re.match(
+        r"^([\u4e00-\u9fffA-Za-z0-9]{2,4}?)(?:也是|就是|不是|才是|已经|正在|真的|其实|的|是|也|都|不)",
+        cleaned,
+    )
+    if subj:
+        cand = subj.group(1)
+        if 2 <= len(cand) <= 4 and len(cand) < len(cleaned):
+            return cand
+
+    # 兜底：取结尾非虚词 2–3 字或句首 2 字，确保 >=4 字文案永不落空
+    trimmed_tail = cleaned.rstrip("的了呢吗啊吧呀")
+    if len(trimmed_tail) >= 4:
+        return trimmed_tail[-2:]
+    return cleaned[:2]
+
+
+def ensure_valid_highlights(
+    text: str,
+    highlights: Sequence[Any] | None = None,
+    accent_color: str = "#2EC9F3",
+) -> list[dict[str, str]]:
+    """校验并自愈双色高亮词：若 highlights 为空或全部旧词已不在当前 text 中，自动提取 2–5 字核心词重新高亮。"""
+
+    raw_text = str(text or "").strip()
+    compact_text = re.sub(r"[\r\n]+", "", raw_text)
+    if not compact_text:
+        return []
+
+    accent = str(accent_color or "#2EC9F3").strip() or "#2EC9F3"
+    valid: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    if isinstance(highlights, Sequence) and not isinstance(highlights, (str, bytes)):
+        for item in highlights:
+            if isinstance(item, Mapping):
+                term = str(item.get("text") or "").strip()
+                col = str(item.get("color") or accent).strip() or accent
+            else:
+                term = str(item or "").strip()
+                col = accent
+            if not term or term in seen:
+                continue
+            if (term in raw_text or term in compact_text) and len(term) < len(compact_text):
+                valid.append({"text": term, "color": col})
+                seen.add(term)
+
+    if valid:
+        return valid
+
+    auto_kw = extract_hook_highlight_term(compact_text)
+    if auto_kw and (auto_kw in raw_text or auto_kw in compact_text) and len(auto_kw) < len(compact_text):
+        return [{"text": auto_kw, "color": accent}]
+    return []
 
 
 class CopySheetError(ValueError):
@@ -163,6 +255,8 @@ def compute_overlay_copy_sha256(overlay_spec: Mapping[str, Any] | None) -> str |
         fields: dict[str, str] = {}
         for field_name, _label, _max_chars in _OVERLAY_TEXT_FIELDS.get(kind, ()):
             raw_v = payload.get(field_name)
+            if (raw_v is None or not str(raw_v).strip()) and kind == "slam" and field_name == "lead_in_text":
+                raw_v = payload.get("lead_text")
             if raw_v is not None and str(raw_v).strip():
                 fields[field_name] = str(raw_v).strip()
         if fields:
@@ -270,13 +364,16 @@ def _extract_rows_for_clip(
                 continue
             field_specs = _OVERLAY_TEXT_FIELDS.get(kind, ())
             for field_name, zh_label, max_chars in field_specs:
-                if field_name in payload and payload[field_name] is not None and str(payload[field_name]).strip():
+                raw_val = payload.get(field_name)
+                if (raw_val is None or not str(raw_val).strip()) and kind == "slam" and field_name == "lead_in_text":
+                    raw_val = payload.get("lead_text")
+                if raw_val is not None and str(raw_val).strip():
                     limit_note = f"（≤{max_chars}字）" if max_chars else ""
                     rows.append(
                         (
                             f"overlay.{eid}.{field_name}",
                             f"动效 {kind} · {zh_label}{limit_note}",
-                            str(payload[field_name]),
+                            str(raw_val),
                         )
                     )
 
@@ -662,7 +759,31 @@ def _apply_clip_edits(
                         errors.append(
                             f"[{clip_label}] {key}: {kind}.{field_name} 单行长度 {max_line_len} 超过上限 {max_chars} 字"
                         )
-            ev.setdefault("payload", {})[field_name] = cleaned
+            payload = ev.setdefault("payload", {})
+            payload[field_name] = cleaned
+            if kind == "slam" and field_name in ("lead_in_text", "lead_text"):
+                payload["lead_in_text"] = cleaned
+                payload["lead_text"] = cleaned
+            elif kind == "popIn" and field_name == "text":
+                # Gate 2 改字后自动重算并校验 highlights，杜绝残留旧词导致整句纯白无撞色
+                is_emphasis_pop = (
+                    payload.get("role") == "opening_hook"
+                    or payload.get("craft_style") in {"editorial_hook", "liuqin_hook_burst"}
+                    or payload.get("emphasis_preset") == "liuqin-hook-burst"
+                    or "highlights" in payload
+                )
+                if is_emphasis_pop:
+                    ev_style = ev.get("style") if isinstance(ev.get("style"), Mapping) else {}
+                    accent_col = str(
+                        payload.get("accent_color")
+                        or ev_style.get("accent_color")
+                        or "#2EC9F3"
+                    )
+                    payload["highlights"] = ensure_valid_highlights(
+                        cleaned,
+                        payload.get("highlights"),
+                        accent_color=accent_col,
+                    )
 
     # 6. 封面文案
     cover = dict(compiled.get("cover") or {}) if isinstance(compiled.get("cover"), Mapping) else {}
@@ -1081,8 +1202,10 @@ __all__ = [
     "audit_copy_against_brand_policy",
     "compute_base_spec_sha256",
     "compute_overlay_copy_sha256",
+    "ensure_valid_highlights",
     "escape_md_cell",
     "export_copy_sheet",
+    "extract_hook_highlight_term",
     "format_ms_mmss",
     "generate_copy_sheet_markdown",
     "parse_copy_sheet",

@@ -140,12 +140,14 @@ def spec_requires_museum_craft_html(
         if kind == "slam" and (
             bool(payload.get("double_gold_frame"))
             or payload.get("craft_style") == "s3_gold_stamp"
+            or payload.get("emphasis_preset") == "gold-seal-slam"
             or is_auto_plan
         ):
             return True
         if kind == "popIn" and (
             payload.get("role") == "opening_hook"
-            or payload.get("craft_style") == "editorial_hook"
+            or payload.get("craft_style") in {"editorial_hook", "liuqin_hook_burst"}
+            or payload.get("emphasis_preset") == "liuqin-hook-burst"
         ):
             return True
     return False

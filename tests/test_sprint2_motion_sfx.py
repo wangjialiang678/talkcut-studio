@@ -608,18 +608,28 @@ class Sprint2SfxPlannerLinkageTests(unittest.TestCase):
         self.assertIn("ov_frosted_title_01", ev_by_ref)
         self.assertEqual(ev_by_ref["ov_frosted_title_01"]["category"], "whoosh_soft")
 
-        # 3. 人物名牌 lowerThird -> pop_soft（轻柔低音量：基础 -22dB，若命中人声 VAD 再退 3dB 至 -25dB）
+        # 3. 人物名牌 lowerThird -> pop_soft（Sprint 4 轻巧清晰：基础 -16.5dB，若命中人声 VAD 再退 3dB 至 -19.5dB）
         self.assertIn("ov_lt_01", ev_by_ref)
         self.assertEqual(ev_by_ref["ov_lt_01"]["category"], "pop_soft")
-        self.assertLessEqual(ev_by_ref["ov_lt_01"]["envelope"]["gain_db"], -22.0)
+        self.assertLessEqual(ev_by_ref["ov_lt_01"]["envelope"]["gain_db"], -16.5)
 
-        # 4. 正文 slam -> stamp_thud（咚一下重击，不因人声被 VAD 退让）
-        slam_refs = [ref for ref in ev_by_ref if ref.startswith("ov_slam_")]
-        self.assertGreaterEqual(len(slam_refs), 2)
-        for sref in slam_refs:
+        # 4. 正文 slam -> stamp_thud @ -9.0dB + 叠层 impact_sub @ -11.0dB（不因人声被 VAD 退让）
+        slam_primary_refs = [
+            ref for ref in ev_by_ref if ref.startswith("ov_slam_") and not ref.endswith("__sub")
+        ]
+        slam_sub_refs = [
+            ref for ref in ev_by_ref if ref.startswith("ov_slam_") and ref.endswith("__sub")
+        ]
+        self.assertGreaterEqual(len(slam_primary_refs), 2)
+        self.assertEqual(len(slam_sub_refs), len(slam_primary_refs))
+        for sref in slam_primary_refs:
             self.assertEqual(ev_by_ref[sref]["category"], "stamp_thud")
             self.assertFalse(ev_by_ref[sref]["vad_ducked"])
-            self.assertAlmostEqual(ev_by_ref[sref]["envelope"]["gain_db"], -12.0, places=2)
+            self.assertAlmostEqual(ev_by_ref[sref]["envelope"]["gain_db"], -9.0, places=2)
+        for sub_ref in slam_sub_refs:
+            self.assertEqual(ev_by_ref[sub_ref]["category"], "impact_sub")
+            self.assertFalse(ev_by_ref[sub_ref]["vad_ducked"])
+            self.assertAlmostEqual(ev_by_ref[sub_ref]["envelope"]["gain_db"], -11.0, places=2)
 
         # 5. 正文普通 popIn -> pop_soft
         self.assertIn("ov_body_pop_extra", ev_by_ref)

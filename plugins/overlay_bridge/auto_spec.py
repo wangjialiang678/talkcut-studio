@@ -61,6 +61,66 @@ _LOW_VALUE_TRANSITION_RE = re.compile(
     r"^(?:我记得|那个时候|然后|其实|我觉得|也就是说|怎么说呢|换句话说|当时是|后来就|接下来|那对于|我们来看|今天我们|我的第一个反应)"
 )
 
+# 2 套可复用声明式重点强调动效形态模板（与 style_pack.BUILTIN_EMPHASIS_PRESETS 保持 1:1 契约一致）
+DEFAULT_EMPHASIS_PRESETS: dict[str, dict[str, Any]] = {
+    "liuqin-hook-burst": {
+        "preset_id": "liuqin-hook-burst",
+        "display_name": "刘擎冲击大花字",
+        "event_kind": "popIn",
+        "craft_style": "liuqin_hook_burst",
+        "font_family": "Songti SC",
+        "font_weight": 900,
+        "font_scale_ratio": 1.6,
+        "font_size_9_16": 144,
+        "font_size_9_16_range": [136, 152],
+        "font_size_16_9": 112,
+        "font_size_16_9_range": [104, 118],
+        "y_9_16": 1080,
+        "y_16_9": 600,
+        "staggered_diagonal": True,
+        "stagger_min_chars": 7,
+        "stagger_max_chars": 14,
+        "stagger_offset_x_9_16": 44,
+        "stagger_offset_x_16_9": 56,
+        "color": "#FFFFFF",
+        "accent_color": "#2EC9F3",
+        "accent_glow": "0 0 28px rgba(46,201,243,0.48)",
+        "text_shadow": "0 8px 26px rgba(0,0,0,0.88)",
+        "stroke_width": 0,
+        "start_scale": 1.35,
+        "overshoot_scale": 0.97,
+        "end_scale": 1.0,
+        "in_ms": 150,
+        "shimmer_sweep": True,
+        "suppress_ass": True,
+    },
+    "gold-seal-slam": {
+        "preset_id": "gold-seal-slam",
+        "display_name": "博物馆级双金框盖章",
+        "event_kind": "slam",
+        "craft_style": "s3_gold_stamp",
+        "font_family": "Songti SC",
+        "font_weight": 900,
+        "double_gold_frame": True,
+        "tilt_deg": -2.0,
+        "color": "#F5D67B",
+        "border_color": "#E7C86F",
+        "lead_in_enabled": True,
+        "lead_in_color": "rgba(250,246,238,0.95)",
+        "y_9_16": 1136,
+        "y_16_9": 660,
+        "start_scale": 1.72,
+        "overshoot_scale": 0.95,
+        "end_scale": 1.0,
+        "stop_ms": 170,
+        "duration_s": 2.4,
+        "micro_shake": True,
+        "shockwave": True,
+        "gold_sheen": True,
+        "suppress_ass": False,
+    },
+}
+
 # 默认旗舰自动动效规则（未传 effective_plan.overlay 时使用）
 DEFAULT_AUTO_OVERLAY_RULES: dict[str, dict[str, Any]] = {
     "opening_frosted_title": {
@@ -77,6 +137,9 @@ DEFAULT_AUTO_OVERLAY_RULES: dict[str, dict[str, Any]] = {
         "frosted_backdrop": True,
         "y_ratio": 0.60,
         "duration_s": 5.5,
+        "min_first_shot_s": 2.6,
+        "entry_settle_ms": 250,
+        "cut_margin_ms": 250,
         "max_per_speaker": 1,
         "blur_sigma": 14.0,
         "tint_rgba": "rgba(18,22,30,0.28)",
@@ -84,12 +147,14 @@ DEFAULT_AUTO_OVERLAY_RULES: dict[str, dict[str, Any]] = {
     "opening_hook_pop": {
         "enabled": True,
         "event_type": "popIn",
+        "preset": "liuqin-hook-burst",
         "accent_color": "#2EC9F3",
         "max_count": 2,
     },
     "body_keypoint_slam": {
         "enabled": True,
         "event_type": "slam",
+        "preset": "gold-seal-slam",
         "accent_color": "#F5D67B",
         "border_color": "#E7C86F",
         "min_gap_s": 45.0,
@@ -102,17 +167,20 @@ _HOST_ROLE_KEYWORDS = ("主持", "主播", "主理人", "访谈主持", "host", 
 _GUEST_ROLE_KEYWORDS = ("嘉宾", "特邀", "教授", "创始人", "ceo", "博士", "合伙人", "学者", "专家", "guest", "老师")
 _HOOK_KW_PATTERNS: tuple[re.Pattern[str], ...] = (
     # 强否定/断言核心短语（如 孩子不用读大学了 -> 不用读大学）
-    re.compile(r"不(?:用|要|能|再|必|需要)[\u4e00-\u9fff]{1,4}"),
-    # 年份+时间节点（如 2023年初）
+    re.compile(r"不(?:用|要|能|再|必|需要)(?:是)?[\u4e00-\u9fff]{1,3}"),
+    # 年份+时间节点（如 23年初、2023年初）
     re.compile(r"\d{2,4}年(?:初|底|中|前|后)?"),
     # 数字+单位（如 90%、10倍、3年前）
     re.compile(r"\d+(?:\.\d+)?[%％倍万亿条个次年天小时月]"),
     # 中文数词+核心名词（如 两条预言、三条铁律）
-    re.compile(r"[一两二三四五六七八九十百千万][条个项次种件步大][\u4e00-\u9fff]{1,3}"),
+    re.compile(r"[一两二三四五六七八九十百千万][条个项次种件步大][\u4e00-\u9fff]{1,2}"),
     # 英文/AI+中文核心动词/名词（如 AI重构、AI时代）
-    re.compile(r"[A-Za-z]{2,8}[\u4e00-\u9fff]{1,3}"),
+    re.compile(r"[A-Za-z]{2,8}[\u4e00-\u9fff]{1,2}"),
     # 高能母题词
-    re.compile(r"护城河|底层逻辑|分水岭|时代课题|认知升级|破局|真相|颠覆|重构|跃迁|红利|淘汰|孤独|觉醒|破茧|效率翻倍|算力暴跌"),
+    re.compile(
+        r"护城河|底层逻辑|分水岭|时代课题|认知升级|核心能力|独立审美|创造力|"
+        r"破局|真相|颠覆|重构|跃迁|红利|淘汰|孤独|觉醒|破茧|效率翻倍|算力暴跌"
+    ),
 )
 _CREDENTIAL_SPLIT_RE = re.compile(r"\s*[·•|/｜；;]\s*")
 _SPEAKER_ID_NUM_RE = re.compile(r"^(?:spk|speaker|s)[_-]?(\d+)$", re.IGNORECASE)
@@ -215,12 +283,36 @@ def _extract_overlay_config(effective_plan: Mapping[str, Any] | None) -> dict[st
                 base.update(dict(rcfg))
                 rules[str(rname)] = base
 
+    # 合并声明式重点动效形态模板（emphasis_presets）与开场组合序列（opening_hook_presets）
+    emphasis_presets: dict[str, dict[str, Any]] = {
+        pid: dict(cfg) for pid, cfg in DEFAULT_EMPHASIS_PRESETS.items()
+    }
+    raw_presets = overlay_block.get("emphasis_presets")
+    if isinstance(raw_presets, Mapping):
+        for pid, pcfg in raw_presets.items():
+            if isinstance(pcfg, Mapping):
+                base_p = dict(emphasis_presets.get(str(pid), {}))
+                base_p.update(dict(pcfg))
+                base_p.setdefault("preset_id", str(pid))
+                emphasis_presets[str(pid)] = base_p
+
+    raw_hook_presets = overlay_block.get("opening_hook_presets")
+    if not isinstance(raw_hook_presets, Sequence) or isinstance(raw_hook_presets, (str, bytes)):
+        raw_hook_presets = rules.get("opening_hook_pop", {}).get("presets")
+    opening_hook_presets: list[str] | None = None
+    if isinstance(raw_hook_presets, Sequence) and not isinstance(raw_hook_presets, (str, bytes)):
+        cleaned_hp = [str(p).strip() for p in raw_hook_presets if str(p).strip()]
+        if cleaned_hp:
+            opening_hook_presets = cleaned_hp
+
     return {
         "auto_overlay_enabled": bool(auto_enabled),
         "backend": str(overlay_block.get("backend") or "").strip().lower(),
         "forbidden_raw": sorted(set(forbidden_raw)),
         "forbidden_norm": forbidden_norm,
         "rules": rules,
+        "emphasis_presets": emphasis_presets,
+        "opening_hook_presets": opening_hook_presets,
         "typography": typography_block,
         "pacing": pacing_block,
     }
@@ -567,7 +659,49 @@ def extract_hook_highlight_term(text: str) -> str:
         if 2 <= len(cand) <= 4 and len(cand) < len(cleaned):
             return cand
 
-    return cleaned[:2] if len(cleaned) >= 5 else ""
+    trimmed_tail = cleaned.rstrip("的了呢吗啊吧呀")
+    if len(trimmed_tail) >= 4:
+        return trimmed_tail[-2:]
+    return cleaned[:2]
+
+
+def ensure_valid_highlights(
+    text: str,
+    highlights: Sequence[Any] | None = None,
+    accent_color: str = "#2EC9F3",
+) -> list[dict[str, str]]:
+    """校验并自愈重点强调高亮词：若 highlights 为空或旧词均不在当前 text 内，自动重算 2–5 字核心词。"""
+
+    raw_text = str(text or "").strip()
+    compact_text = re.sub(r"[\r\n]+", "", raw_text)
+    if not compact_text:
+        return []
+
+    accent = str(accent_color or "#2EC9F3").strip() or "#2EC9F3"
+    valid: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    if isinstance(highlights, Sequence) and not isinstance(highlights, (str, bytes)):
+        for item in highlights:
+            if isinstance(item, Mapping):
+                term = str(item.get("text") or "").strip()
+                col = str(item.get("color") or accent).strip() or accent
+            else:
+                term = str(item or "").strip()
+                col = accent
+            if not term or term in seen:
+                continue
+            if (term in raw_text or term in compact_text) and len(term) < len(compact_text):
+                valid.append({"text": term, "color": col})
+                seen.add(term)
+
+    if valid:
+        return valid
+
+    auto_kw = extract_hook_highlight_term(compact_text)
+    if auto_kw and (auto_kw in raw_text or auto_kw in compact_text) and len(auto_kw) < len(compact_text):
+        return [{"text": auto_kw, "color": accent}]
+    return []
 
 
 def _split_speaker_title_lines(
@@ -793,6 +927,7 @@ def _load_multicam_shots_and_map(
         cam_id = str(sh.get("camera_id") or sh.get("angle") or sh.get("camera") or "").strip()
         sp_label = str(sh.get("speaker") or sh.get("speaker_name") or "").strip()
         sp_id = str(sh.get("speaker_id") or "").strip()
+        active_sp_id = str(sh.get("active_speaker_id") or sh.get("speaker_id") or "").strip()
         cut_type = str(sh.get("cut_type") or "").strip().lower()
         parsed.append(
             {
@@ -801,6 +936,7 @@ def _load_multicam_shots_and_map(
                 "camera_id": cam_id,
                 "speaker": sp_label,
                 "speaker_id": sp_id,
+                "active_speaker_id": active_sp_id,
                 "cut_type": cut_type,
             }
         )
@@ -886,10 +1022,17 @@ def _pick_speaker_oncamera_window(
     hold_ms: int,
     duration_ms: int,
     blocked_windows: Sequence[tuple[int, int]],
-    cut_margin_ms: int = 300,
-    entry_settle_ms: int = 350,
+    cut_margin_ms: int = 250,
+    entry_settle_ms: int = 250,
+    min_first_shot_ms: int = 2600,
 ) -> tuple[int, int, str | None] | None:
-    """在真实出镜机位的单个连续镜头内安排人物名牌（避开切镜前 ≥300ms 余量，绝不张冠李戴）。"""
+    """在真实出镜机位的单个连续镜头内安排人物名牌（首镜自适应优先，严守单镜不跨切、绝不张冠李戴）。
+
+    策略：
+    - 优先匹配该发言人真实出镜且正在发言的单人镜头（避开反打倾听镜头）；
+    - 首镜自适应优先：只要正片首个真实出镜镜头扣除起止缓冲（默认 250ms / 250ms）后可用时长 >= 2.6s，
+      立即在该首镜弹出名牌（时长自适应取 `min(hold_ms, avail_ms)`），不再为硬凑 5.5s 跳过首秀推迟到 30 秒后。
+    """
 
     if not shots:
         return None
@@ -922,57 +1065,81 @@ def _pick_speaker_oncamera_window(
         sh_sid = _normalize_speaker_id_keys(str(sh.get("speaker_id") or ""))
         return bool((sp_name_l and sh_sp == sp_name_l) or (sp_id_keys and (sh_sid & sp_id_keys)))
 
-    # 合并同机位连续相邻镜头，得到完整无切镜出镜区间
-    merged_spans: list[tuple[int, int]] = []
-    for sh in shots:
-        if not _shot_matches(sh):
-            continue
-        s_ms = int(sh["start_ms"])
-        e_ms = min(duration_ms, int(sh["end_ms"]))
-        if e_ms <= s_ms:
-            continue
-        if merged_spans and s_ms <= merged_spans[-1][1] + 40:
-            merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e_ms))
-        else:
-            merged_spans.append((s_ms, e_ms))
+    def _is_own_speaking_shot(sh: Mapping[str, Any]) -> bool:
+        cut_type = str(sh.get("cut_type") or "").lower()
+        if "reaction" in cut_type or "wide" in cut_type:
+            return False
+        active_sp = str(sh.get("active_speaker_id") or "").strip()
+        if active_sp and sp_id_keys:
+            active_keys = _normalize_speaker_id_keys(active_sp)
+            if not (active_keys & sp_id_keys):
+                return False
+        sh_sp = str(sh.get("speaker") or "").strip().lower()
+        if sh_sp and sp_name_l and sh_sp != sp_name_l and not (
+            _normalize_speaker_id_keys(sh_sp) & sp_id_keys
+        ):
+            return False
+        return True
 
-    if not merged_spans:
+    def _merge_spans(filtered_shots: Sequence[Mapping[str, Any]]) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        for sh in filtered_shots:
+            s_ms = int(sh["start_ms"])
+            e_ms = min(duration_ms, int(sh["end_ms"]))
+            if e_ms <= s_ms:
+                continue
+            if spans and s_ms <= spans[-1][1] + 40:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], e_ms))
+            else:
+                spans.append((s_ms, e_ms))
+        return spans
+
+    matching_shots = [sh for sh in shots if _shot_matches(sh)]
+    if not matching_shots:
         return None
 
-    full_candidates: list[tuple[int, int]] = []
-    clamped_candidates: list[tuple[int, int]] = []
+    own_shots = [sh for sh in matching_shots if _is_own_speaking_shot(sh)]
+    candidate_span_lists: list[list[tuple[int, int]]] = []
+    if own_shots:
+        candidate_span_lists.append(_merge_spans(own_shots))
+    all_spans = _merge_spans(matching_shots)
+    if not own_shots or len(all_spans) != len(candidate_span_lists[0]):
+        candidate_span_lists.append(all_spans)
 
-    for sp_s, sp_e in merged_spans:
-        safe_end = min(duration_ms - 300, sp_e - cut_margin_ms)
-        safe_start = max(min_start_ms, sp_s + entry_settle_ms)
-        if safe_end - safe_start < 1500:
-            continue
+    eff_min_first = max(1500, int(min_first_shot_ms))
 
-        # 在该镜头内避开已占用窗口（标题卡/其他名牌/空镜）
-        cand_start = safe_start
-        for bs, be in sorted(blocked_windows):
-            if cand_start < be + 400 and cand_start + min(hold_ms, safe_end - cand_start) > bs - 300:
-                cand_start = max(cand_start, be + 500)
-        if safe_end - cand_start < 1500:
-            continue
+    for merged_spans in candidate_span_lists:
+        short_fallback: list[tuple[int, int]] = []
+        for sp_s, sp_e in merged_spans:
+            safe_end = min(duration_ms - cut_margin_ms, sp_e - cut_margin_ms)
+            safe_start = max(min_start_ms, sp_s + entry_settle_ms)
+            if safe_end - safe_start < 1500:
+                continue
 
-        if safe_end - cand_start >= hold_ms:
-            cand_end = cand_start + hold_ms
-            if not _overlaps_any(cand_start, cand_end, blocked_windows, pad_ms=250):
-                full_candidates.append((cand_start, cand_end))
-                break
-        else:
-            cand_end = safe_end
-            if not _overlaps_any(cand_start, cand_end, blocked_windows, pad_ms=200):
-                clamped_candidates.append((cand_start, cand_end))
+            # 在该镜头内避开已占用窗口（标题卡/其他名牌/空镜）
+            cand_start = safe_start
+            for bs, be in sorted(blocked_windows):
+                avail_probe = max(0, safe_end - cand_start)
+                if cand_start < be + 300 and cand_start + min(hold_ms, avail_probe) > bs - 250:
+                    cand_start = max(cand_start, be + 350)
+            avail_ms = safe_end - cand_start
+            if avail_ms < 1500:
+                continue
 
-    if full_candidates:
-        s0, e0 = full_candidates[0]
-        return s0, e0, target_cam
-    if clamped_candidates:
-        # 若单镜均略短于 hold_ms，挑该人物最长单镜并严格锁死在切镜前 300ms 结束
-        best = max(clamped_candidates, key=lambda pair: (pair[1] - pair[0], -pair[0]))
-        return best[0], best[1], target_cam
+            # 首镜自适应优先：首个可用时长 >= 2.6s 的正片真实出镜镜头立即弹出，时长自适应取 min(hold_ms, avail_ms)
+            if avail_ms >= eff_min_first:
+                cand_end = cand_start + min(hold_ms, avail_ms)
+                if not _overlaps_any(cand_start, cand_end, blocked_windows, pad_ms=200):
+                    return cand_start, cand_end, target_cam
+            else:
+                cand_end = safe_end
+                if not _overlaps_any(cand_start, cand_end, blocked_windows, pad_ms=180):
+                    short_fallback.append((cand_start, cand_end))
+
+        if short_fallback:
+            best = max(short_fallback, key=lambda pair: (pair[1] - pair[0], -pair[0]))
+            return best[0], best[1], target_cam
+
     return None
 
 
@@ -1060,6 +1227,101 @@ def _score_phrase(text: str, *, ideal_min: int, ideal_max: int) -> float:
     return score
 
 
+def _extract_lead_in_text(
+    target_text: str,
+    target_start_ms: int,
+    segments: Sequence[Mapping[str, Any]],
+    *,
+    explicit_lead: str | None = None,
+    current_seg_text: str | None = None,
+) -> str | None:
+    """为 `gold-seal-slam` 提取上方 6–12 字银白衬线引导半句（优先显式配置，次选当前句前半句或前一小句，绝不杜撰原话）。"""
+
+    if isinstance(explicit_lead, str) and explicit_lead.strip():
+        return _trim_chars(explicit_lead.strip(), 16)
+
+    clean_target = _clean_phrase(target_text)
+    if not clean_target:
+        return None
+
+    def _clean_lead_candidate(raw: str) -> str | None:
+        s = _strip_leading_fillers(raw)
+        s = _clean_phrase(s)
+        if not s or s == clean_target or clean_target in s or s in clean_target:
+            return None
+        if 6 <= len(s) <= 12 and not _has_dangling_tail(s):
+            return s
+        # 若略长，尝试在子句中提取 6–12 字干净半句
+        phrase = _extract_clean_punch_phrase(s, min_chars=6, max_chars=12, allow_verbatim=True)
+        if phrase and phrase != clean_target and clean_target not in phrase and 6 <= len(phrase) <= 12:
+            return phrase
+        return None
+
+    # 1. 优先从同一 segment 的前半句抽取（例如「23年初我的第一个判断，孩子不用读大学了」）
+    seg_text = str(current_seg_text or "").strip()
+    if not seg_text:
+        for seg in segments:
+            ss = int(seg.get("start_ms") or 0)
+            se = int(seg.get("end_ms") or 0)
+            if ss - 400 <= target_start_ms <= se + 400:
+                seg_text = str(seg.get("text") or "").strip()
+                break
+    if seg_text and clean_target in seg_text:
+        prefix = seg_text.split(clean_target, 1)[0].strip()
+        cand = _clean_lead_candidate(prefix)
+        if cand:
+            return cand
+
+    # 2. 次选紧邻前一小句（间距 <= 8s），提取 6–12 字银白引导句
+    prev_seg: Mapping[str, Any] | None = None
+    for seg in segments:
+        se = int(seg.get("end_ms") or 0)
+        ss = int(seg.get("start_ms") or 0)
+        if se <= target_start_ms + 300 and ss < target_start_ms and (target_start_ms - se) <= 8000:
+            if prev_seg is None or se > int(prev_seg.get("end_ms") or 0):
+                prev_seg = seg
+    if prev_seg is not None:
+        cand = _clean_lead_candidate(str(prev_seg.get("text") or ""))
+        if cand:
+            return cand
+    return None
+
+
+def _calc_burst_font_size(
+    text: str,
+    *,
+    is_portrait: bool,
+    preset: Mapping[str, Any],
+    typography: Mapping[str, Any] | None = None,
+) -> int:
+    """按声明式 `liuqin-hook-burst` 模板与 1.6× 常规字幕比例计算实渲大花字字号（9:16 136–152px / 16:9 104–118px）。"""
+
+    typo = typography if isinstance(typography, Mapping) else {}
+    raw_range = preset.get("font_size_9_16_range" if is_portrait else "font_size_16_9_range")
+    if isinstance(raw_range, Sequence) and not isinstance(raw_range, (str, bytes)) and len(raw_range) >= 2:
+        lo_fs, hi_fs = int(raw_range[0]), int(raw_range[1])
+    else:
+        lo_fs, hi_fs = (136, 152) if is_portrait else (104, 118)
+
+    default_fs = int(preset.get("font_size_9_16" if is_portrait else "font_size_16_9") or (144 if is_portrait else 112))
+    sub_key = "subtitle_size_9_16" if is_portrait else "subtitle_size_16_9"
+    sub_fs = typo.get(sub_key)
+    ratio = float(preset.get("font_scale_ratio") or 1.6)
+    if isinstance(sub_fs, (int, float)) and not isinstance(sub_fs, bool) and float(sub_fs) > 0:
+        scaled = int(round(float(sub_fs) * ratio))
+        # 以 1.6× 常规字幕与模板默认字号共同锚定，锁死在目标区间内
+        base_fs = max(lo_fs, min(hi_fs, max(scaled, default_fs)))
+    else:
+        base_fs = max(lo_fs, min(hi_fs, default_fs))
+
+    n = len(_clean_phrase(text))
+    if n <= 5:
+        return min(hi_fs, max(base_fs, hi_fs - 4))
+    if n <= 10:
+        return max(lo_fs, min(hi_fs, default_fs))
+    return max(lo_fs, min(hi_fs, lo_fs + 4))
+
+
 def _pick_opening_pop_candidates(
     handoff: Mapping[str, Any],
     copy_sheet: Mapping[str, Any] | None,
@@ -1083,10 +1345,16 @@ def _pick_opening_pop_candidates(
             for idx, item in enumerate(raw):
                 if len(picked) >= max_count:
                     break
+                lead_in: str | None = None
+                explicit_hl: Any = None
+                explicit_preset: str | None = None
                 if isinstance(item, Mapping):
                     raw_t = str(item.get("text") or item.get("title") or "")
                     s_ms = item.get("start_ms")
                     e_ms = item.get("end_ms")
+                    lead_in = str(item.get("lead_in_text") or item.get("lead_text") or "").strip() or None
+                    explicit_hl = item.get("highlights")
+                    explicit_preset = str(item.get("preset") or item.get("emphasis_preset") or "").strip() or None
                 else:
                     raw_t = str(item)
                     s_ms = None
@@ -1100,7 +1368,18 @@ def _pick_opening_pop_candidates(
                 s_ms = max(300, int(s_ms))
                 e_ms = int(e_ms) if isinstance(e_ms, int) and e_ms > s_ms else min(body_start_ms - 150, s_ms + 2200)
                 if e_ms > s_ms + 400 and s_ms < body_start_ms:
-                    picked.append({"text": txt, "start_ms": s_ms, "end_ms": e_ms, "score": 10.0})
+                    picked.append(
+                        {
+                            "text": txt,
+                            "start_ms": s_ms,
+                            "end_ms": e_ms,
+                            "score": 10.0,
+                            "lead_in_text": lead_in,
+                            "highlights": explicit_hl,
+                            "preset": explicit_preset,
+                            "source_text": raw_t,
+                        }
+                    )
 
     # 2. 次选 handoff.quotes 落在冷开场区间内的条目
     if len(picked) < max_count:
@@ -1117,7 +1396,18 @@ def _pick_opening_pop_candidates(
             qe = int(q.get("end_ms") or (qs + 2200))
             qe = min(body_start_ms - 150, max(qs + 1000, min(qe, qs + 2600)))
             if qe > qs + 400:
-                picked.append({"text": txt, "start_ms": qs, "end_ms": qe, "score": 8.0})
+                picked.append(
+                    {
+                        "text": txt,
+                        "start_ms": qs,
+                        "end_ms": qe,
+                        "score": 8.0,
+                        "lead_in_text": str(q.get("lead_in_text") or q.get("lead_text") or "").strip() or None,
+                        "highlights": q.get("highlights"),
+                        "preset": str(q.get("preset") or q.get("emphasis_preset") or "").strip() or None,
+                        "source_text": str(q.get("text") or raw_t),
+                    }
+                )
 
     # 3. 回退从冷开场 segments 中抽取高能完整短语（优先 6–10 字，去开头口语废话、禁虚词结尾）
     if len(picked) < max_count:
@@ -1142,7 +1432,18 @@ def _pick_opening_pop_candidates(
             if end_cand - start_cand < 1400:
                 end_cand = min(body_start_ms - 150, start_cand + 1800)
             if end_cand > start_cand + 500:
-                seg_cands.append({"text": phrase, "start_ms": start_cand, "end_ms": end_cand, "score": sc})
+                seg_cands.append(
+                    {
+                        "text": phrase,
+                        "start_ms": start_cand,
+                        "end_ms": end_cand,
+                        "score": sc,
+                        "lead_in_text": None,
+                        "highlights": None,
+                        "preset": None,
+                        "source_text": raw_text,
+                    }
+                )
 
         seg_cands.sort(key=lambda c: (-c["score"], c["start_ms"]))
         picked.extend(seg_cands)
@@ -1237,6 +1538,7 @@ def _pick_body_slam_candidates(
         subtext: str | None = None,
         *,
         lead_text: str | None = None,
+        source_text: str | None = None,
         allow_verbatim: bool = False,
     ) -> None:
         cleaned = _extract_clean_punch_phrase(
@@ -1253,10 +1555,18 @@ def _pick_body_slam_candidates(
             return
         if _overlaps_any(s, e, busy_windows, pad_ms=600):
             return
+        resolved_lead = _extract_lead_in_text(
+            cleaned,
+            s,
+            segments,
+            explicit_lead=lead_text,
+            current_seg_text=source_text,
+        )
         pool.append(
             {
                 "text": cleaned,
-                "lead_text": _trim_chars(lead_text, 16) if lead_text else None,
+                "lead_in_text": resolved_lead,
+                "lead_text": resolved_lead,
                 "subtext": _trim_chars(subtext, 18) if subtext else None,
                 "start_ms": s,
                 "end_ms": e,
@@ -1281,7 +1591,7 @@ def _pick_body_slam_candidates(
                         int(s_ms),
                         12.0,
                         str(item.get("subtext") or "") or None,
-                        lead_text=str(item.get("lead_text") or "") or None,
+                        lead_text=str(item.get("lead_in_text") or item.get("lead_text") or "") or None,
                         allow_verbatim=True,
                     )
                 elif isinstance(item, str) and item.strip():
@@ -1299,7 +1609,8 @@ def _pick_body_slam_candidates(
                 raw_t,
                 qs,
                 10.0,
-                lead_text=str(q.get("lead_text") or "") or None,
+                lead_text=str(q.get("lead_in_text") or q.get("lead_text") or "") or None,
+                source_text=str(q.get("text") or "") or None,
                 allow_verbatim=bool(short_t),
             )
 
@@ -1322,7 +1633,13 @@ def _pick_body_slam_candidates(
                 continue
             sc = _score_phrase(phrase, ideal_min=4, ideal_max=8)
             if sc > 0:
-                _push(phrase, int(seg.get("start_ms") or ch_s), sc + 1.0, allow_verbatim=False)
+                _push(
+                    phrase,
+                    int(seg.get("start_ms") or ch_s),
+                    sc + 1.0,
+                    source_text=raw_text,
+                    allow_verbatim=False,
+                )
 
     if not pool:
         return []
@@ -1423,6 +1740,8 @@ def compute_auto_plan_fingerprint(
         "copy_hash": str(copy_hash) if copy_hash is not None else None,
         "copy_sheet": copy_sheet if (copy_hash is None and isinstance(copy_sheet, Mapping)) else None,
         "overlay_rules": ov_cfg.get("rules"),
+        "emphasis_presets": ov_cfg.get("emphasis_presets"),
+        "opening_hook_presets": ov_cfg.get("opening_hook_presets"),
         "forbidden_overlay_types": ov_cfg.get("forbidden_raw"),
         "auto_overlay_enabled": bool(ov_cfg.get("auto_overlay_enabled", True)),
         "typography": ov_cfg.get("typography"),
@@ -1531,6 +1850,8 @@ def auto_plan_overlay_spec(
 
     ov_cfg = _extract_overlay_config(effective_plan)
     rules = ov_cfg["rules"]
+    emphasis_presets: dict[str, dict[str, Any]] = ov_cfg["emphasis_presets"]
+    opening_hook_presets: list[str] | None = ov_cfg["opening_hook_presets"]
     forbidden_norm: set[str] = ov_cfg["forbidden_norm"]
     typography = ov_cfg["typography"]
     pacing = ov_cfg["pacing"]
@@ -1800,7 +2121,14 @@ def auto_plan_overlay_spec(
         placed_lt_windows: list[tuple[int, int]] = []
         used_cameras: set[str] = set()
         lt_seq = 0
-        min_lt_start = (title_window[1] + 600) if title_window is not None else (resolved_body_start + 350)
+        lt_entry_settle_ms = max(0, int(lt_rule.get("entry_settle_ms", 250)))
+        lt_cut_margin_ms = max(0, int(lt_rule.get("cut_margin_ms", 250)))
+        lt_min_first_shot_ms = max(1500, int(round(float(lt_rule.get("min_first_shot_s", 2.6)) * 1000)))
+        min_lt_start = (
+            (title_window[1] + 600)
+            if title_window is not None
+            else (resolved_body_start + lt_entry_settle_ms)
+        )
 
         for sp_idx, sp in enumerate(speakers[:3]):
             if max_per_speaker <= 0:
@@ -1819,8 +2147,9 @@ def auto_plan_overlay_spec(
                     hold_ms=hold_ms,
                     duration_ms=dur_ms,
                     blocked_windows=blocked,
-                    cut_margin_ms=300,
-                    entry_settle_ms=350,
+                    cut_margin_ms=lt_cut_margin_ms,
+                    entry_settle_ms=lt_entry_settle_ms,
+                    min_first_shot_ms=lt_min_first_shot_ms,
                 )
                 if picked_win is None:
                     # 有多机位表但未找到该人物安全单镜时绝不张冠李戴挂到别人画面上
@@ -1925,12 +2254,184 @@ def auto_plan_overlay_spec(
             placed_lt_windows.append((raw_start, lt_end))
             busy_for_slam.append((raw_start, lt_end))
 
-    # ===== 3. 格 1 冷开场双色粗衬线大金句（popIn / editorialHook，纯白为主 + 2–5 字清透青蓝 #2EC9F3 关键词） =====
+    def _build_liuqin_hook_burst_event(
+        ev_id: str,
+        cand: Mapping[str, Any],
+        *,
+        preset_id: str,
+        preset_cfg: Mapping[str, Any],
+        accent_override: str,
+    ) -> dict[str, Any]:
+        eff_accent = str(accent_override or preset_cfg.get("accent_color") or "#2EC9F3")
+        px = 540 if is_portrait else (cw // 2)
+        py = int(preset_cfg.get("y_9_16", 1080) if is_portrait else preset_cfg.get("y_16_9", 600))
+        pw = 756 if is_portrait else 1240
+        ph = 340 if is_portrait else 280
+        burst_fs = _calc_burst_font_size(
+            str(cand["text"]),
+            is_portrait=is_portrait,
+            preset=preset_cfg,
+            typography=typography,
+        )
+        highlights = ensure_valid_highlights(
+            str(cand["text"]),
+            cand.get("highlights"),
+            accent_color=eff_accent,
+        )
+        in_ms = int(preset_cfg.get("in_ms", 150))
+        stagger_offset = int(
+            preset_cfg.get("stagger_offset_x_9_16", 44)
+            if is_portrait
+            else preset_cfg.get("stagger_offset_x_16_9", 56)
+        )
+        fs_range = list(
+            preset_cfg.get("font_size_9_16_range", [136, 152])
+            if is_portrait
+            else preset_cfg.get("font_size_16_9_range", [104, 118])
+        )
+        return {
+            "event_id": ev_id,
+            "kind": "popIn",
+            "origin": "video-polish",
+            "renderer_track": "overlay_alpha",
+            "section": "opening",
+            "start_ms": int(cand["start_ms"]),
+            "end_ms": int(cand["end_ms"]),
+            "z_index": 26,
+            "suppress_ass": bool(preset_cfg.get("suppress_ass", True)),
+            "position": {"x": px, "y": py, "anchor": "center", "safe_zone_clamped": True},
+            "size": {"width": pw, "height": ph},
+            "motion": {
+                "in_preset": "popIn",
+                "out_preset": "fade",
+                "in_ms": in_ms,
+                "out_ms": 110,
+                "easing": "spring",
+                "spring_config": {"damping": 16, "stiffness": 320, "mass": 0.7},
+            },
+            "style": {
+                "color": str(preset_cfg.get("color") or "#FFFFFF"),
+                "accent_color": eff_accent,
+                "font_family": str(preset_cfg.get("font_family") or title_font),
+                "font_weight": int(preset_cfg.get("font_weight", 900)),
+                "stroke_width": int(preset_cfg.get("stroke_width", 0)),
+                "font_size": burst_fs,
+            },
+            "payload": {
+                "text": str(cand["text"]),
+                "highlights": highlights,
+                "role": "opening_hook",
+                "emphasis_preset": preset_id,
+                "craft_style": str(preset_cfg.get("craft_style") or "liuqin_hook_burst"),
+                "staggered_diagonal": bool(preset_cfg.get("staggered_diagonal", True)),
+                "stagger_min_chars": int(preset_cfg.get("stagger_min_chars", 7)),
+                "stagger_max_chars": int(preset_cfg.get("stagger_max_chars", 14)),
+                "stagger_offset_x": stagger_offset,
+                "font_size_range": fs_range,
+                "color": str(preset_cfg.get("color") or "#FFFFFF"),
+                "accent_color": eff_accent,
+                "accent_glow": str(preset_cfg.get("accent_glow") or "0 0 28px rgba(46,201,243,0.48)"),
+                "text_shadow": str(preset_cfg.get("text_shadow") or "0 8px 26px rgba(0,0,0,0.88)"),
+                "start_scale": float(preset_cfg.get("start_scale", 1.35)),
+                "overshoot_scale": float(preset_cfg.get("overshoot_scale", 0.97)),
+                "end_scale": float(preset_cfg.get("end_scale", 1.0)),
+                "in_ms": in_ms,
+                "shimmer_sweep": bool(preset_cfg.get("shimmer_sweep", True)),
+            },
+        }
+
+    def _build_gold_seal_slam_event(
+        ev_id: str,
+        *,
+        text: str,
+        start_ms: int,
+        end_ms: int,
+        section: str,
+        preset_id: str,
+        preset_cfg: Mapping[str, Any],
+        text_color: str,
+        border_color: str,
+        lead_in_text: str | None = None,
+        subtext: str | None = None,
+        suppress_ass: bool = False,
+        role: str | None = None,
+    ) -> dict[str, Any]:
+        sx = 540 if is_portrait else (cw // 2)
+        sy = int(preset_cfg.get("y_9_16", 1136) if is_portrait else preset_cfg.get("y_16_9", 660))
+        sw = 756 if is_portrait else 880
+        sh = 250 if (is_portrait and lead_in_text) else (212 if is_portrait else 220)
+        slam_fs = _calc_slam_font_size(text, is_portrait=is_portrait)
+        stop_ms = int(preset_cfg.get("stop_ms", 170))
+        payload_obj: dict[str, Any] = {
+            "text": text,
+            "lead_in_text": lead_in_text,
+            "lead_text": lead_in_text,
+            "subtext": subtext,
+            "emphasis_preset": preset_id,
+            "craft_style": str(preset_cfg.get("craft_style") or "s3_gold_stamp"),
+            "double_gold_frame": bool(preset_cfg.get("double_gold_frame", True)),
+            "tilt_deg": float(preset_cfg.get("tilt_deg", -2.0)),
+            "entrance": "sweep",
+            "orientation": "horizontal",
+            "start_scale": float(preset_cfg.get("start_scale", 1.72)),
+            "overshoot_scale": float(preset_cfg.get("overshoot_scale", 0.95)),
+            "end_scale": float(preset_cfg.get("end_scale", 1.0)),
+            "stop_ms": stop_ms,
+            "motion_blur_px": 3.0,
+            "gold_sheen": bool(preset_cfg.get("gold_sheen", True)),
+            "shockwave": bool(preset_cfg.get("shockwave", True)),
+            "micro_shake": bool(preset_cfg.get("micro_shake", True)),
+            "color": text_color,
+            "border_color": border_color,
+            "lead_in_color": str(preset_cfg.get("lead_in_color") or "rgba(250,246,238,0.95)"),
+        }
+        if role:
+            payload_obj["role"] = role
+        return {
+            "event_id": ev_id,
+            "kind": "slam",
+            "origin": "video-polish",
+            "renderer_track": "overlay_alpha",
+            "section": section,
+            "start_ms": int(start_ms),
+            "end_ms": int(end_ms),
+            "z_index": 28,
+            "suppress_ass": bool(suppress_ass),
+            "position": {"x": sx, "y": sy, "anchor": "center", "safe_zone_clamped": True},
+            "size": {"width": sw, "height": sh},
+            "motion": {
+                "in_preset": "slam",
+                "out_preset": "fade",
+                "in_ms": stop_ms,
+                "out_ms": 260,
+                "easing": "slam_stop",
+                "spring_config": None,
+            },
+            "style": {
+                "color": text_color,
+                "accent_color": border_color,
+                "font_family": str(preset_cfg.get("font_family") or title_font),
+                "font_size": slam_fs,
+            },
+            "payload": payload_obj,
+        }
+
+    # ===== 3. 冷开场重点强调动效（支持声明式 opening_hook_presets 组合：如第 1 句 liuqin-hook-burst + 第 2 句 gold-seal-slam） =====
     pop_rule = rules.get("opening_hook_pop") or {}
     pop_kind = str(pop_rule.get("event_type") or "popIn")
+    slam_rule = rules.get("body_keypoint_slam") or {}
+    raw_slam_col = str(slam_rule.get("accent_color") or "").strip()
+    slam_preset_id_default = str(slam_rule.get("preset") or "gold-seal-slam")
+    gold_preset_default = emphasis_presets.get(slam_preset_id_default, DEFAULT_EMPHASIS_PRESETS["gold-seal-slam"])
+    slam_text_color = (
+        str(gold_preset_default.get("color") or "#F5D67B")
+        if raw_slam_col.upper() in {"", "#F5C451"}
+        else raw_slam_col
+    )
+    slam_border_color = str(slam_rule.get("border_color") or gold_preset_default.get("border_color") or "#E7C86F")
+
     if pop_rule.get("enabled", True) and not _is_kind_forbidden(pop_kind, forbidden_norm, aliases=("opening_hook_pop",)):
         raw_pop_accent = str(pop_rule.get("accent_color") or "").strip()
-        # 升级旧高饱和荧光青 #24CDFB 为格 1 克制清透青蓝 #2EC9F3
         hook_accent = "#2EC9F3" if raw_pop_accent.upper() in {"", "#24CDFB"} else raw_pop_accent
         pop_max = max(0, int(pop_rule.get("max_count", 2)))
         pop_cands = _pick_opening_pop_candidates(
@@ -1940,66 +2441,73 @@ def auto_plan_overlay_spec(
             max_count=pop_max,
             max_chars=14,
         )
+        default_hook_preset_id = str(pop_rule.get("preset") or "liuqin-hook-burst")
         for idx, cand in enumerate(pop_cands, start=1):
-            ev_id = f"ov_hook_pop_{idx:02d}"
-            # 1:1 复刻 ref_liuqin 格 1 中下方位（9:16 y=0.667 位于 0.62–0.72；16:9 y=0.741 位于 0.68–0.80），并写入 suppress_ranges 让普通字幕自动让位
-            px = 540 if is_portrait else (cw // 2)
-            py = 1280 if is_portrait else 800
-            pw = 756 if is_portrait else 1120
-            ph = 220 if is_portrait else 180
-            kw = extract_hook_highlight_term(cand["text"])
-            highlights = [{"text": kw, "color": hook_accent}] if kw else []
-            events.append(
-                {
-                    "event_id": ev_id,
-                    "kind": "popIn",
-                    "origin": "video-polish",
-                    "renderer_track": "overlay_alpha",
-                    "section": "opening",
-                    "start_ms": cand["start_ms"],
-                    "end_ms": cand["end_ms"],
-                    "z_index": 26,
-                    "suppress_ass": True,
-                    "position": {"x": px, "y": py, "anchor": "center", "safe_zone_clamped": True},
-                    "size": {"width": pw, "height": ph},
-                    "motion": {
-                        "in_preset": "popIn",
-                        "out_preset": "fade",
-                        "in_ms": 120,
-                        "out_ms": 100,
-                        "easing": "spring",
-                        "spring_config": {"damping": 16, "stiffness": 320, "mass": 0.7},
-                    },
-                    "style": {
-                        "color": "#FFFFFF",
-                        "accent_color": hook_accent,
-                        "font_family": title_font,
-                        "stroke_width": 0,
-                        "font_size": 96 if is_portrait else 92,
-                    },
-                    "payload": {
-                        "text": cand["text"],
-                        "highlights": highlights,
-                        "role": "opening_hook",
-                        "craft_style": "editorial_hook",
-                        "color": "#FFFFFF",
-                        "accent_color": hook_accent,
-                        "start_scale": 0.92,
-                        "end_scale": 1.0,
-                        "in_ms": 120,
-                    },
-                }
+            # 按候选显式 preset > overlay.opening_hook_presets[idx-1] > pop_rule.preset 决定形态模板
+            chosen_preset_id = str(cand.get("preset") or "").strip()
+            if not chosen_preset_id:
+                if opening_hook_presets:
+                    chosen_preset_id = opening_hook_presets[min(idx - 1, len(opening_hook_presets) - 1)]
+                else:
+                    chosen_preset_id = default_hook_preset_id
+            preset_cfg = emphasis_presets.get(chosen_preset_id) or DEFAULT_EMPHASIS_PRESETS.get(
+                chosen_preset_id, DEFAULT_EMPHASIS_PRESETS["liuqin-hook-burst"]
             )
+            preset_event_kind = str(preset_cfg.get("event_kind") or "popIn")
 
-    # ===== 4. S3 正文核心金句「咚一下」双层倾斜金框盖章（slam，跨 3 章分布，停留 2.4s，避开空镜与名牌） =====
-    slam_rule = rules.get("body_keypoint_slam") or {}
+            if preset_event_kind == "slam" and not _is_kind_forbidden("slam", forbidden_norm, aliases=("gold-seal-slam",)):
+                # 开场重磅核心结论使用 gold-seal-slam（严格单行 ≤8 字 + 上方银白引导句 lead_in_text + 静默下方字幕）
+                raw_hook_text = str(cand["text"])
+                slam_text = (
+                    raw_hook_text
+                    if len(raw_hook_text) <= 8
+                    else (_extract_clean_punch_phrase(raw_hook_text, min_chars=3, max_chars=8, allow_verbatim=True) or _trim_chars(raw_hook_text, 8))
+                )
+                lead_in = _extract_lead_in_text(
+                    slam_text,
+                    int(cand["start_ms"]),
+                    segments,
+                    explicit_lead=cand.get("lead_in_text"),
+                    current_seg_text=cand.get("source_text") or raw_hook_text,
+                )
+                hold_open_ms = int(round(float(preset_cfg.get("duration_s", 2.4)) * 1000))
+                s_open = int(cand["start_ms"])
+                e_open = min(max(int(cand["end_ms"]), s_open + hold_open_ms), max(s_open + 900, resolved_body_start - 120))
+                events.append(
+                    _build_gold_seal_slam_event(
+                        f"ov_hook_slam_{idx:02d}",
+                        text=slam_text,
+                        start_ms=s_open,
+                        end_ms=e_open,
+                        section="opening",
+                        preset_id=chosen_preset_id,
+                        preset_cfg=preset_cfg,
+                        text_color=str(preset_cfg.get("color") or slam_text_color),
+                        border_color=str(preset_cfg.get("border_color") or slam_border_color),
+                        lead_in_text=lead_in,
+                        suppress_ass=True,
+                        role="opening_hook",
+                    )
+                )
+            else:
+                events.append(
+                    _build_liuqin_hook_burst_event(
+                        f"ov_hook_pop_{idx:02d}",
+                        cand,
+                        preset_id=chosen_preset_id,
+                        preset_cfg=preset_cfg,
+                        accent_override=hook_accent,
+                    )
+                )
+
+    # ===== 4. S3 正文核心金句「咚一下」双层倾斜金框盖章（沿用声明式 gold-seal-slam，跨 3 章分布，停留 2.4s） =====
     slam_kind = str(slam_rule.get("event_type") or "slam")
     if slam_rule.get("enabled", True) and not _is_kind_forbidden(slam_kind, forbidden_norm, aliases=("body_keypoint_slam",)):
-        raw_slam_col = str(slam_rule.get("accent_color") or "").strip()
-        slam_text_color = "#F5D67B" if raw_slam_col.upper() in {"", "#F5C451"} else raw_slam_col
-        slam_border_color = str(slam_rule.get("border_color") or "#E7C86F")
         min_gap_ms = max(1000, int(round(float(slam_rule.get("min_gap_s", 45.0)) * 1000)))
-        slam_hold_ms = max(1400, int(round(float(slam_rule.get("duration_s", 2.4)) * 1000)))
+        slam_hold_ms = max(
+            1400,
+            int(round(float(slam_rule.get("duration_s", gold_preset_default.get("duration_s", 2.4))) * 1000)),
+        )
         slam_max = max(0, int(slam_rule.get("max_count", 3)))
         slam_cands = _pick_body_slam_candidates(
             handoff,
@@ -2012,60 +2520,24 @@ def auto_plan_overlay_spec(
             hold_ms=slam_hold_ms,
         )
         for idx, cand in enumerate(slam_cands, start=1):
-            ev_id = f"ov_slam_{idx:02d}"
-            sx = 540 if is_portrait else (cw // 2)
-            sy = 1136 if is_portrait else 660
-            sw = 756 if is_portrait else 880
-            sh = 212 if is_portrait else 210
-            slam_fs = _calc_slam_font_size(cand["text"], is_portrait=is_portrait)
+            lead_in = cand.get("lead_in_text") or cand.get("lead_text")
+            if not gold_preset_default.get("lead_in_enabled", True):
+                lead_in = None
             events.append(
-                {
-                    "event_id": ev_id,
-                    "kind": "slam",
-                    "origin": "video-polish",
-                    "renderer_track": "overlay_alpha",
-                    "section": "body",
-                    "start_ms": cand["start_ms"],
-                    "end_ms": cand["end_ms"],
-                    "z_index": 28,
-                    "suppress_ass": False,
-                    "position": {"x": sx, "y": sy, "anchor": "center", "safe_zone_clamped": True},
-                    "size": {"width": sw, "height": sh},
-                    "motion": {
-                        "in_preset": "slam",
-                        "out_preset": "fade",
-                        "in_ms": 180,
-                        "out_ms": 260,
-                        "easing": "slam_stop",
-                        "spring_config": None,
-                    },
-                    "style": {
-                        "color": slam_text_color,
-                        "accent_color": slam_border_color,
-                        "font_family": title_font,
-                        "font_size": slam_fs,
-                    },
-                    "payload": {
-                        "text": cand["text"],
-                        "lead_text": cand.get("lead_text"),
-                        "subtext": cand.get("subtext"),
-                        "craft_style": "s3_gold_stamp",
-                        "double_gold_frame": True,
-                        "tilt_deg": -2.0,
-                        "entrance": "sweep",
-                        "orientation": "horizontal",
-                        "start_scale": 1.65,
-                        "overshoot_scale": 0.96,
-                        "end_scale": 1.0,
-                        "stop_ms": 180,
-                        "motion_blur_px": 3.0,
-                        "gold_sheen": True,
-                        "shockwave": True,
-                        "micro_shake": True,
-                        "color": slam_text_color,
-                        "border_color": slam_border_color,
-                    },
-                }
+                _build_gold_seal_slam_event(
+                    f"ov_slam_{idx:02d}",
+                    text=str(cand["text"]),
+                    start_ms=int(cand["start_ms"]),
+                    end_ms=int(cand["end_ms"]),
+                    section="body",
+                    preset_id=slam_preset_id_default,
+                    preset_cfg=gold_preset_default,
+                    text_color=slam_text_color,
+                    border_color=slam_border_color,
+                    lead_in_text=lead_in,
+                    subtext=cand.get("subtext"),
+                    suppress_ass=bool(gold_preset_default.get("suppress_ass", False)),
+                )
             )
 
     # 双重硬守卫：按 forbidden_overlay_types 终审过滤，并按时间排序
@@ -2092,9 +2564,11 @@ __all__ = [
     "CHAPTER_NAV_CLEARANCE_Y_LANDSCAPE",
     "CHAPTER_NAV_CLEARANCE_Y_PORTRAIT",
     "DEFAULT_AUTO_OVERLAY_RULES",
+    "DEFAULT_EMPHASIS_PRESETS",
     "SCHEMA_OVERLAY_SPEC",
     "auto_plan_overlay_spec",
     "compute_auto_plan_fingerprint",
+    "ensure_valid_highlights",
     "extract_hook_highlight_term",
     "parse_tint_color",
 ]

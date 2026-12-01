@@ -367,9 +367,9 @@ class TestSprint3FxCraft(unittest.TestCase):
             self.assertEqual(p["craft_style"], "s3_gold_stamp")
             self.assertTrue(p["double_gold_frame"])
             self.assertEqual(p["tilt_deg"], -2.0)
-            self.assertEqual(p["start_scale"], 1.65)
-            self.assertEqual(p["overshoot_scale"], 0.96)
-            self.assertEqual(p["stop_ms"], 180)
+            self.assertEqual(p["start_scale"], 1.72)
+            self.assertEqual(p["overshoot_scale"], 0.95)
+            self.assertEqual(p["stop_ms"], 170)
             self.assertEqual(sev["style"]["color"], "#F5D67B")
             self.assertLessEqual(len(p["text"]), 8)
             # 避开空镜 [40000, 44000]
@@ -417,12 +417,13 @@ class TestSprint3FxCraft(unittest.TestCase):
         self.assertEqual(len(pops), 1)
         pev = pops[0]
         self.assertEqual(pev["position"]["x"], 540)
-        self.assertEqual(pev["position"]["y"], 1280)
+        self.assertEqual(pev["position"]["y"], 1080)
         self.assertTrue(pev["suppress_ass"])
         self.assertEqual(pev["style"]["color"], "#FFFFFF")
         self.assertEqual(pev["style"]["accent_color"], "#2EC9F3")
         self.assertEqual(pev["style"]["stroke_width"], 0.0)
-        self.assertEqual(pev["payload"]["craft_style"], "editorial_hook")
+        self.assertEqual(pev["payload"]["craft_style"], "liuqin_hook_burst")
+        self.assertEqual(pev["payload"]["emphasis_preset"], "liuqin-hook-burst")
         self.assertEqual(
             pev["payload"]["highlights"],
             [{"text": "不用读大学", "color": "#2EC9F3"}],
@@ -481,32 +482,65 @@ class TestSprint3FxCraft(unittest.TestCase):
         events = sfx_plan["events"]
         by_ref = {str(e.get("trigger_ref_id") or ""): e for e in events}
 
-        # 1) 开场钩子 popIn -> whoosh_soft
-        hook_ev = [e for e in events if e.get("trigger_source") == "overlay_event" and "hook" in str(e.get("trigger_ref_id", ""))]
-        self.assertTrue(hook_ev, "开场钩子应配克制 whoosh_soft")
-        self.assertEqual(hook_ev[0]["category"], "whoosh_soft")
+        # 1) 开场钩子 popIn（Sprint 4 liuqin-hook-burst）-> whoosh_fast (-9.5dB) + impact_sub (-11.5dB)，均豁免 VAD
+        hook_ev = [
+            e for e in events
+            if e.get("trigger_source") == "overlay_event"
+            and "hook" in str(e.get("trigger_ref_id", ""))
+            and not str(e.get("trigger_ref_id", "")).endswith("__sub")
+        ]
+        hook_sub = [
+            e for e in events
+            if e.get("trigger_source") == "overlay_event"
+            and "hook" in str(e.get("trigger_ref_id", ""))
+            and str(e.get("trigger_ref_id", "")).endswith("__sub")
+        ]
+        self.assertTrue(hook_ev, "开场钩子应配 whoosh_fast 冲击音效")
+        self.assertEqual(hook_ev[0]["category"], "whoosh_fast")
+        self.assertFalse(hook_ev[0]["vad_ducked"])
+        self.assertAlmostEqual(float(hook_ev[0]["envelope"]["gain_db"]), -9.5, delta=0.5)
+        self.assertTrue(hook_sub, "开场钩子峰值点应叠加 impact_sub 托底")
+        self.assertEqual(hook_sub[0]["category"], "impact_sub")
+        self.assertFalse(hook_sub[0]["vad_ducked"])
+        self.assertAlmostEqual(float(hook_sub[0]["envelope"]["gain_db"]), -11.5, delta=0.5)
 
-        # 2) 3 处 S3 双金框 slam 盖章 -> stamp_thud @ -12dB（不受 VAD 压低，爽感清晰）
-        slam_sfx = [e for e in events if e.get("trigger_source") == "overlay_event" and "slam" in str(e.get("trigger_ref_id", ""))]
-        self.assertEqual(len(slam_sfx), 3, f"3 处金框盖章应各配 1 声 stamp_thud，实际 refs={list(by_ref.keys())}")
-        for se in slam_sfx:
-            self.assertIn(se["category"], ("stamp_thud", "impact_sub"))
+        # 2) 3 处 S3/Sprint 4 gold-seal-slam 双金框盖章 -> stamp_thud @ -9.0dB + impact_sub @ -11.0dB（不受 VAD 压低）
+        slam_primary = [
+            e for e in events
+            if e.get("trigger_source") == "overlay_event"
+            and "slam" in str(e.get("trigger_ref_id", ""))
+            and not str(e.get("trigger_ref_id", "")).endswith("__sub")
+        ]
+        slam_sub = [
+            e for e in events
+            if e.get("trigger_source") == "overlay_event"
+            and "slam" in str(e.get("trigger_ref_id", ""))
+            and str(e.get("trigger_ref_id", "")).endswith("__sub")
+        ]
+        self.assertEqual(len(slam_primary), 3, f"3 处金框盖章应各配 1 声 stamp_thud，实际 refs={list(by_ref.keys())}")
+        self.assertEqual(len(slam_sub), 3, f"3 处金框盖章应各叠 1 声 impact_sub，实际 refs={list(by_ref.keys())}")
+        for se in slam_primary:
+            self.assertEqual(se["category"], "stamp_thud")
             self.assertFalse(se["vad_ducked"])
-            self.assertAlmostEqual(float(se["envelope"]["gain_db"]), -12.0, delta=0.5)
+            self.assertAlmostEqual(float(se["envelope"]["gain_db"]), -9.0, delta=0.5)
+        for se in slam_sub:
+            self.assertEqual(se["category"], "impact_sub")
+            self.assertFalse(se["vad_ducked"])
+            self.assertAlmostEqual(float(se["envelope"]["gain_db"]), -11.0, delta=0.5)
 
-        # 3) S4 毛玻璃名牌 -> pop_soft @ -22dB
+        # 3) S4 毛玻璃名牌 -> pop_soft @ -16.5dB（若撞 VAD 再退 3dB 至 -19.5dB）
         lt_sfx = [e for e in events if e.get("trigger_source") == "overlay_event" and "lt_" in str(e.get("trigger_ref_id", ""))]
         self.assertGreaterEqual(len(lt_sfx), 1)
         for le in lt_sfx:
             self.assertEqual(le["category"], "pop_soft")
-            self.assertLessEqual(float(le["envelope"]["gain_db"]), -21.5)
+            self.assertLessEqual(float(le["envelope"]["gain_db"]), -16.0)
 
-        # 4) 章节切换 -> chapter_chime @ -18dB
+        # 4) 章节切换 -> chapter_chime @ -13.5dB（若撞 VAD 再退 3dB 至 -16.5dB）
         ch_sfx = [e for e in events if e.get("trigger_source") == "chapter_start"]
         self.assertGreaterEqual(len(ch_sfx), 1)
         for ce in ch_sfx:
             self.assertEqual(ce["category"], "chapter_chime")
-            self.assertLessEqual(float(ce["envelope"]["gain_db"]), -17.5)
+            self.assertLessEqual(float(ce["envelope"]["gain_db"]), -13.0)
 
     # ------------------------------------------------------------------
     # 6. Chrome CDP 实跑 ProRes 4444 Alpha 冒烟验证

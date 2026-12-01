@@ -7,6 +7,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+try:
+    from .auto_spec import ensure_valid_highlights
+except ImportError:
+    from auto_spec import ensure_valid_highlights  # type: ignore[no-redef]
+
 
 SCHEMA_OVERLAY_SPEC = "talkcut.overlay_spec/v1"
 SCHEMA_OVERLAY_ALIASES: frozenset[str] = frozenset(
@@ -247,10 +252,36 @@ def _normalize_event_payload(kind: str, payload: Mapping[str, Any]) -> dict[str,
             p["highlights"] = [{"text": str(w)} for w in p["emphasis_words"]]
         p.setdefault("text", "")
         p.setdefault("highlights", [])
-        if p.get("role") == "opening_hook" or p.get("craft_style") == "editorial_hook":
-            p.setdefault("craft_style", "editorial_hook")
+        is_burst = (
+            p.get("emphasis_preset") == "liuqin-hook-burst"
+            or p.get("craft_style") == "liuqin_hook_burst"
+        )
+        is_editorial = (
+            is_burst
+            or p.get("role") == "opening_hook"
+            or p.get("craft_style") == "editorial_hook"
+        )
+        if is_editorial:
+            p.setdefault("craft_style", "liuqin_hook_burst" if is_burst else "editorial_hook")
             p.setdefault("color", "#FFFFFF")
             p.setdefault("accent_color", "#2EC9F3")
+            if is_burst:
+                p.setdefault("emphasis_preset", "liuqin-hook-burst")
+                p.setdefault("staggered_diagonal", True)
+                p.setdefault("stagger_min_chars", 7)
+                p.setdefault("stagger_max_chars", 14)
+                p.setdefault("start_scale", 1.35)
+                p.setdefault("overshoot_scale", 0.97)
+                p.setdefault("end_scale", 1.0)
+                p.setdefault("in_ms", 150)
+                p.setdefault("shimmer_sweep", True)
+                p.setdefault("accent_glow", "0 0 28px rgba(46,201,243,0.48)")
+                p.setdefault("text_shadow", "0 8px 26px rgba(0,0,0,0.88)")
+            p["highlights"] = ensure_valid_highlights(
+                str(p.get("text") or ""),
+                p.get("highlights"),
+                accent_color=str(p.get("accent_color") or "#2EC9F3"),
+            )
 
     elif kind == "wordKaraoke":
         p.setdefault("style", "glow")
@@ -278,20 +309,27 @@ def _normalize_event_payload(kind: str, payload: Mapping[str, Any]) -> dict[str,
     elif kind == "slam":
         p.setdefault("text", "")
         p.setdefault("subtext", None)
-        p.setdefault("lead_text", None)
-        is_s3 = bool(p.get("double_gold_frame")) or p.get("craft_style") == "s3_gold_stamp"
+        lead_val = p.get("lead_in_text") if p.get("lead_in_text") not in (None, "") else p.get("lead_text")
+        p["lead_in_text"] = str(lead_val).strip() if isinstance(lead_val, str) and lead_val.strip() else None
+        p["lead_text"] = p["lead_in_text"]
+        is_s3 = (
+            p.get("emphasis_preset") == "gold-seal-slam"
+            or bool(p.get("double_gold_frame"))
+            or p.get("craft_style") == "s3_gold_stamp"
+        )
         p.setdefault("entrance", "sweep" if p.get("gold_sheen", False) else "slam")
         p.setdefault("orientation", "horizontal")
-        p.setdefault("start_scale", 1.65 if is_s3 else 1.35)
+        p.setdefault("start_scale", 1.72 if is_s3 else 1.35)
         p.setdefault("end_scale", 1.0)
-        p.setdefault("stop_ms", 180 if is_s3 else 125)
+        p.setdefault("stop_ms", 170 if is_s3 else 125)
         p.setdefault("motion_blur_px", 3.0)
         p.setdefault("gold_sheen", p.get("entrance") == "sweep")
         if is_s3:
+            p.setdefault("emphasis_preset", "gold-seal-slam")
             p.setdefault("craft_style", "s3_gold_stamp")
             p.setdefault("double_gold_frame", True)
             p.setdefault("tilt_deg", -2.0)
-            p.setdefault("overshoot_scale", 0.96)
+            p.setdefault("overshoot_scale", 0.95)
             p.setdefault("shockwave", True)
             p.setdefault("micro_shake", True)
 
