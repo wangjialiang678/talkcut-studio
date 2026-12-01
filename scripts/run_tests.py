@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,9 @@ SLOW_TEST_FILES: frozenset[str] = frozenset(
         "test_sprint2_template_vlm_g1.py",
         "test_sprint3_fx_craft.py",
         "test_sprint3_visual_alignment.py",
+        "test_sprint4_audio_filler.py",
+        "test_sprint4_emphasis_and_lt.py",
+        "test_sprint5_roi3_clock_atomic_nle.py",
         "test_studio_gate2_bgm.py",
         "test_v2_cli_wiring.py",
         "test_v2_studio_api.py",
@@ -64,6 +68,16 @@ SLOW_TEST_FILES: frozenset[str] = frozenset(
         "test_visual_ass_v3.py",
     }
 )
+
+# 位于慢速 E2E 文件内、但自身纯逻辑/AST 无重媒体依赖的必跑门禁目标；
+# `--fast` 模式精准纳入这些目标，确保 CLI 顶层导入 AST、字幕精校 AST 与口癖核心规则不随慢测漏检。
+FAST_EXTRA_TARGETS: tuple[str, ...] = (
+    "tests.test_cli_flow.CliSourceGuardTests",
+    "tests.test_sprint2_subtitle_visual.SubtitlePolisherTests",
+    "tests.test_sprint4_audio_filler.FiveCategoryFillerDetectTests",
+)
+
+_UNITTEST_RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\b", re.MULTILINE)
 
 
 def _ensure_supported_python() -> None:
@@ -88,6 +102,38 @@ def _discover_test_files(tests_dir: Path, *, fast: bool) -> tuple[list[Path], li
         else:
             selected.append(path)
     return selected, skipped
+
+
+def _parse_tests_run(stderr_text: str) -> int | None:
+    matches = _UNITTEST_RAN_RE.findall(stderr_text or "")
+    if not matches:
+        return None
+    return sum(int(m) for m in matches)
+
+
+def _run_unittest_streaming(
+    cmd: list[str],
+    *,
+    root: Path,
+    env: dict[str, str],
+) -> tuple[int, int | None]:
+    """实时透传 stderr 并解析 unittest 实际执行测试数，防零收集假绿。"""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=root,
+        env=env,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stderr_lines: list[str] = []
+    assert proc.stderr is not None
+    for line in proc.stderr:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        stderr_lines.append(line)
+    returncode = proc.wait()
+    ran = _parse_tests_run("".join(stderr_lines))
+    return returncode, ran
 
 
 def _run_unittest_shard(
@@ -141,42 +187,60 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.fast:
         cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", *extra_args]
-        result = subprocess.run(cmd, cwd=root, env=env)
-        return result.returncode
+        returncode, ran = _run_unittest_streaming(cmd, root=root, env=env)
+        if returncode == 0 and (ran is None or ran == 0):
+            print(
+                "[run_tests] ERROR: Ran 0 tests — zero-collection guard triggered (refusing false green).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        return returncode
 
     env["TALKCUT_FAST_TESTS"] = "1"
     selected, skipped = _discover_test_files(tests_dir, fast=True)
-    if not selected:
+    if not selected and not FAST_EXTRA_TARGETS:
         print("No fast test files discovered under tests/.", file=sys.stderr)
         return 1
 
+    targets = [f"tests.{path.stem}" for path in selected] + list(FAST_EXTRA_TARGETS)
     default_jobs = max(1, min(4, os.cpu_count() or 2))
     workers = max(1, min(8, int(args.jobs))) if args.jobs is not None else default_jobs
-    workers = min(workers, len(selected))
+    workers = min(workers, len(targets))
 
     print(
-        f"[run_tests --fast] running {len(selected)} core/contract/AST test files "
+        f"[run_tests --fast] running {len(selected)} core/contract/AST test files + "
+        f"{len(FAST_EXTRA_TARGETS)} pinned AST/core gates "
         f"(skipped {len(skipped)} slow video/Chrome/plugin E2E files, workers={workers})",
         file=sys.stderr,
         flush=True,
     )
-    targets = [f"tests.{path.stem}" for path in selected]
     t0 = time.monotonic()
 
     if workers == 1:
         cmd = [sys.executable, "-m", "unittest", *extra_args, *targets]
-        result = subprocess.run(cmd, cwd=root, env=env)
+        returncode, ran = _run_unittest_streaming(cmd, root=root, env=env)
+        if returncode == 0 and (ran is None or ran == 0):
+            print(
+                "[run_tests --fast] ERROR: Ran 0 tests — zero-collection guard triggered (refusing false green).",
+                file=sys.stderr,
+                flush=True,
+            )
+            returncode = 1
         elapsed = time.monotonic() - t0
-        print(f"[run_tests --fast] finished in {elapsed:.2f}s (exit={result.returncode})", file=sys.stderr, flush=True)
-        return result.returncode
+        print(f"[run_tests --fast] finished in {elapsed:.2f}s (ran={ran or 0}, exit={returncode})", file=sys.stderr, flush=True)
+        return returncode
 
-    # 按文件大小降序轮转分桶，让各并发分片耗时更均衡
+    # 按文件大小降序轮转分桶，让各并发分片耗时更均衡；补充 AST 门禁均摊到各分片
     weighted = sorted(selected, key=lambda p: p.stat().st_size, reverse=True)
     shards: list[list[str]] = [[] for _ in range(workers)]
     for idx, path in enumerate(weighted):
         shards[idx % workers].append(f"tests.{path.stem}")
+    for idx, extra_target in enumerate(FAST_EXTRA_TARGETS):
+        shards[idx % workers].append(extra_target)
 
     exit_code = 0
+    total_ran = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
             pool.submit(_run_unittest_shard, shard, root=root, env=env, extra_args=extra_args)
@@ -185,6 +249,9 @@ def main(argv: list[str] | None = None) -> int:
         ]
         for shard_idx, fut in enumerate(futures, start=1):
             proc = fut.result()
+            shard_ran = _parse_tests_run(proc.stderr or "")
+            if shard_ran is not None:
+                total_ran += shard_ran
             if proc.returncode != 0:
                 exit_code = proc.returncode
                 print(f"\n--- [shard {shard_idx} FAILED (exit={proc.returncode})] ---", file=sys.stderr)
@@ -200,9 +267,17 @@ def main(argv: list[str] | None = None) -> int:
                 tail = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()][-2:]
                 print(f"  [shard {shard_idx}] {' | '.join(tail)}", file=sys.stderr)
 
+    if exit_code == 0 and total_ran == 0:
+        print(
+            "[run_tests --fast] ERROR: Ran 0 tests across all shards — zero-collection guard triggered (refusing false green).",
+            file=sys.stderr,
+            flush=True,
+        )
+        exit_code = 1
+
     elapsed = time.monotonic() - t0
     status = "OK" if exit_code == 0 else f"FAILED (exit={exit_code})"
-    print(f"[run_tests --fast] {status} in {elapsed:.2f}s", file=sys.stderr, flush=True)
+    print(f"[run_tests --fast] {status} in {elapsed:.2f}s (total_ran={total_ran})", file=sys.stderr, flush=True)
     return exit_code
 
 

@@ -11,7 +11,7 @@
    - `--vlm cloud`（默认）：阿里云百炼 **`qwen3.7-flash`**（强制 `enable_thinking=False`，只发 Base64 拼图绝不上传原视频），遇 HTTP `403/404` 自动按 **`qwen3.7-flash → qwen3.5-flash → qwen3-vl-plus`** 3 级降级；
    - `--vlm mlx`：Apple Silicon 零上传离线 `mlx-vlm`（`Qwen2.5-VL-7B-Instruct-4bit`，自动注 `HF_ENDPOINT` 国内镜像）；
    - `--vlm ollama`：直连本机 `127.0.0.1:11434`（适合 Intel Mac）；
-   - `--vlm none`：仅用路径与文件名分词入库，事后可随时 `$PE broll-lib tag --missing` 补打。
+   - `--vlm none`：仅用路径与文件名分词入库，事后可随时通过 `$PE broll-lib scan <dir> --vlm cloud --rescan --json` 补打标签。
 
 ## 2. 中文零依赖 Bigram FTS5 与防重复打分
 
@@ -22,7 +22,7 @@
 ## 3. 团队共享零锁死架构（NAS / SMB / 同步盘）
 
 **铁律：严禁多台电脑直接并发读写网络盘上的同一个 `library.db`。**
-- 管理员扫描并打标后执行：`$PE broll-lib export-manifest --mount <name>`，将元数据与缩略图原子导出至 `<shared_dir>/.broll-index/manifest.jsonl`；
+- 管理员扫描并打标后执行：`$PE broll-lib sync --mount-id <name> --export-manifest --json`，将元数据与缩略图原子导出至 `<shared_dir>/.broll-index/manifest.jsonl`；
 - 同事挂载并增量同步：
   ```bash
   $PE broll-lib mount "/Volumes/TeamNAS/Broll" --name team --readonly
@@ -32,6 +32,6 @@
 
 ## 4. 常用维护命令
 
-- `$PE broll-lib stats [--mount <name>]`：查看素材总数、横竖屏分布、飞轮沉淀占比与空间占用。
-- `$PE broll-lib prune [--dry-run] [--clean-cache]`：清理失效路径映射与过期 API 缓存。
-- `$PE broll-lib unmount <name> --purge-index`：卸载团队挂载源并清理对应索引记录。
+- `$PE broll-lib stats [--mount-id <name>] --json`：查看素材总数、横竖屏分布、飞轮沉淀占比与空间占用。
+- `$PE broll-lib sync [--mount-id <name>] --force --json`：强制全量重新同步挂载源索引与 sidecar。
+- `$PE broll-lib unmount <mount_id> --purge --json`：卸载团队挂载源并清理对应索引记录。

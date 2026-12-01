@@ -109,6 +109,21 @@ _SUFFIX_STUTTER_PRONOUN_PREFIXES: frozenset[str] = frozenset(
 # 合法后缀否定/副词结构（如 都没|没、也没|没、还没|没、全没|没、并没|没、从没|没）
 _SUFFIX_STUTTER_NON_PRONOUN_CHARS: frozenset[str] = frozenset({"没", "就", "都", "这", "那"})
 
+# 句末/感叹/疑问/分号强边界标点：携带此类标点的连续重复多为独立呼语或有意强调（如「谢谢！｜谢谢！」）
+_SENTENCE_END_EMPHASIS_PUNCT: frozenset[str] = frozenset("！!？?。；;")
+
+# 礼貌/呼语/有意强调高频表达：连续重复多属有意强调或礼貌回应，绝不自动标为 safe_audio_cut=True
+_EMPHATIC_OR_POLITE_REPEAT_PHRASES: frozenset[str] = frozenset(
+    {
+        "谢谢", "感谢", "多谢", "辛苦", "辛苦了", "太好了", "太棒了", "非常好", "非常",
+        "真的", "一定", "务必", "加油", "欢迎", "抱歉", "不好意思", "对不起", "再见",
+        "没错", "是的", "对的", "当然", "好的", "可以", "拜拜", "你好", "您好", "大家好",
+        "各位", "恭喜", "祝贺", "绝对", "完全", "特别", "超级", "极其", "千万", "必须",
+        "重要", "关键", "注意", "小心", "等等", "不用谢", "不客气", "没关系", "不要紧",
+        "太感谢了", "非常感谢",
+    }
+)
+
 # 允许双字前缀口吃的口语高频词（如 那个+那个时候、这个+这个时候、已经+已经开始）
 _TWO_CHAR_PREFIX_STUTTER_WORDS: frozenset[str] = frozenset(
     {
@@ -164,6 +179,30 @@ _LITERAL_SPEECH_PREDECESSORS: frozenset[str] = frozenset(
         "心里的", "内心的", "刚才的", "前面的", "上面的", "下面的", "真正的", "好听的",
         "难听的", "多余的", "客气的", "实在的", "真实的", "虚假的", "这样", "那样",
     }
+)
+
+# 中文数字/序数/日期编号保护字符集（防「二｜二｜三｜号」「十｜点｜十｜分」「幺｜幺｜零」误判为重复口吃）
+_CHINESE_NUMERAL_CHARS: frozenset[str] = frozenset(
+    "零〇一二三四五六七八九十百千万亿两壹贰叁肆伍陆柒捌玖拾佰仟幺"
+)
+_NUMERAL_DATE_SUFFIX_CHARS: frozenset[str] = frozenset(
+    "号点分秒年月日楼层室排座栋期届次位级班组"
+)
+
+# 常见称谓/人名后缀与实义“话语”评述谓语（防「小王｜的话｜很有道理」等实义结构被当成条件垫词硬切）
+_PERSON_TITLE_SUFFIXES: tuple[str, ...] = (
+    "总", "哥", "姐", "叔", "姨", "师", "长", "董", "导",
+    "教授", "博士", "经理", "老板", "医生", "律师", "专家", "嘉宾", "主持",
+    "同学", "先生", "女士", "小姐",
+)
+_LITERAL_SPEECH_EVAL_PREFIXES: tuple[str, ...] = (
+    "很有道理", "有道理", "没道理", "是对的", "没错", "不对", "很对", "挺对", "太对", "真对",
+    "很重要", "很深刻", "很中肯", "很实在", "很真实", "很扎心", "值得", "让人", "让我",
+    "要听", "别信", "不能信", "听起来", "说得", "讲得", "点醒",
+)
+_CONDITIONAL_DEHUA_FOLLOWERS: tuple[str, ...] = (
+    "就", "才", "那", "其实", "可能", "会", "应该", "一般", "基本上", "大概", "恐怕", "估计",
+    "还", "更", "也", "都", "可以", "能", "要",
 )
 
 # 句首/短距抢改重起：半截「代词 + 情态词」被全新主语打断（如 [我能够]大家都在赚钱）
@@ -224,6 +263,7 @@ def detect(
     tokens: Sequence[Any],
     *,
     detailed: bool = False,
+    include_safety: bool = False,
     include_crutch: bool = True,
     include_restarts: bool = True,
     allow_full_coverage: bool = False,
@@ -232,9 +272,12 @@ def detect(
 ) -> list[dict[str, Any]]:
     """按输入 token 原始索引返回全类别口癖/语气词/口吃/垫词/抢改建议。
 
-    - `detailed=False`（默认，100% 向后兼容既有 Studio / 单测调用）：
+    - `detailed=False, include_safety=False`（默认，100% 向后兼容既有 Studio / 单测调用）：
       返回精简 4 字段 `{"start_token", "end_token", "kind", "text"}`，自动合并相邻整 token 区间；
-      强黏连词内半字（`is_subtoken=True`）仅在 `detailed=True` 中返回，防止无子词能力的旧 UI 整词误切。
+      强黏连词内半字（`is_subtoken=True`）及低置信仅审阅项（`low_confidence=True`）不会进入默认删词建议。
+    - `detailed=False, include_safety=True`：
+      在精简区间上保留 `safe_audio_cut`、`cut_mode`、`duration_ms`、`min_audio_cut_ms`（及 `audio_skip_reason`），
+      且不跨安全等级合并，供 Studio 前端「一键剪气口」严格执行 140ms / `text_only` 安全门槛。
     - `detailed=True`：
       返回完整 5 大类结构化元数据（含 `category`, `safe_audio_cut`, `cut_mode`, `duration_ms`,
       `start_ms`, `end_ms`, `reason`, `partial_trim` 等），供多机位声道级微切与字幕净化消费。
@@ -250,7 +293,33 @@ def detect(
     if detailed:
         return rich
 
-    # 兼容模式：只保留整 token 区间，并沿用旧版相邻合并与 4 键输出格式
+    texts = [_token_text(token) for token in tokens]
+    threshold_ms = max(1, int(min_audio_cut_ms))
+
+    if include_safety:
+        whole_rich = [item for item in rich if not bool(item.get("is_subtoken", False))]
+        if not allow_full_coverage and _covers_all_tokens(whole_rich, len(texts)):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in whole_rich:
+            s_tok = int(item["start_token"])
+            e_tok = int(item["end_token"])
+            entry: dict[str, Any] = {
+                "start_token": s_tok,
+                "end_token": e_tok,
+                "kind": str(item["kind"]),
+                "text": _join_tokens(texts[s_tok : e_tok + 1]),
+                "safe_audio_cut": bool(item["safe_audio_cut"]),
+                "cut_mode": str(item["cut_mode"]),
+                "duration_ms": item.get("duration_ms"),
+                "min_audio_cut_ms": threshold_ms,
+            }
+            if item.get("audio_skip_reason") is not None:
+                entry["audio_skip_reason"] = str(item["audio_skip_reason"])
+            out.append(entry)
+        return out
+
+    # 兼容模式：只保留非子词、非低置信的整 token 区间，并沿用旧版相邻合并与 4 键输出格式
     whole_spans = [
         {
             "start_token": int(item["start_token"]),
@@ -258,9 +327,8 @@ def detect(
             "kind": str(item["kind"]),
         }
         for item in rich
-        if not bool(item.get("is_subtoken", False))
+        if not bool(item.get("is_subtoken", False)) and not bool(item.get("low_confidence", False))
     ]
-    texts = [_token_text(token) for token in tokens]
     merged = _merge_spans(whole_spans)
     if not allow_full_coverage and _covers_all_tokens(merged, len(texts)):
         return []
@@ -328,6 +396,7 @@ def detect_detailed(
         start_tok = int(item["start_token"])
         end_tok = int(item["end_token"])
         is_subtoken = bool(item.get("is_subtoken", False))
+        is_low_confidence = bool(item.get("low_confidence", False))
         start_ms, end_ms = _span_time_bounds(tokens, start_tok, end_tok)
         duration_ms = (end_ms - start_ms) if (start_ms is not None and end_ms is not None and end_ms >= start_ms) else None
 
@@ -335,6 +404,10 @@ def detect_detailed(
             safe_audio_cut = False
             cut_mode = "text_only"
             skip_reason = "subtoken_adhesion"
+        elif is_low_confidence:
+            safe_audio_cut = False
+            cut_mode = "text_only"
+            skip_reason = str(item.get("audio_skip_reason") or "low_confidence_review")
         elif duration_ms is None:
             safe_audio_cut = False
             cut_mode = "text_only"
@@ -357,9 +430,11 @@ def detect_detailed(
             "start_ms": start_ms,
             "end_ms": end_ms,
             "duration_ms": duration_ms,
+            "min_audio_cut_ms": threshold_ms,
             "safe_audio_cut": safe_audio_cut,
             "cut_mode": cut_mode,
             "is_subtoken": is_subtoken,
+            "low_confidence": is_low_confidence,
             "reason": str(item.get("reason") or ""),
         }
         if skip_reason is not None:
@@ -433,6 +508,51 @@ def _has_trailing_punctuation(text: str) -> bool:
     return bool(stripped) and unicodedata.category(stripped[-1]).startswith("P")
 
 
+def _has_sentence_end_punctuation(text: str) -> bool:
+    """判断 token 尾部是否携带句末/感叹/疑问/分号强边界标点（！!？?。；;）。"""
+    stripped = text.rstrip()
+    if not stripped:
+        return False
+    idx = len(stripped) - 1
+    while idx >= 0 and _is_boundary_character(stripped[idx]):
+        if stripped[idx] in _SENTENCE_END_EMPHASIS_PUNCT:
+            return True
+        idx -= 1
+    return False
+
+
+def _has_sentence_end_break_between_copies(
+    texts: Sequence[str],
+    normalized: list[tuple[int, str]],
+    index: int,
+    width: int,
+    copies: int,
+) -> bool:
+    """判断重复序列的非末尾拷贝内或拷贝间是否存在句末/感叹/疑问/分号标点（如「谢谢！｜谢谢！」）。"""
+    for c in range(copies - 1):
+        copy_start = index + c * width
+        copy_end = copy_start + width - 1
+        next_start = copy_end + 1
+        for norm_i in range(copy_start, copy_end + 1):
+            if _has_sentence_end_punctuation(texts[normalized[norm_i][0]]):
+                return True
+        end_raw = normalized[copy_end][0]
+        next_raw = normalized[next_start][0]
+        for raw_i in range(end_raw + 1, next_raw):
+            if any(ch in _SENTENCE_END_EMPHASIS_PUNCT for ch in texts[raw_i]):
+                return True
+    return False
+
+
+def _is_emphatic_or_polite_repeat_unit(unit: str, phrase: Sequence[str]) -> bool:
+    """识别独立呼语或礼貌/强调高频表达的有意强调重复，防止误标为可切口吃。"""
+    if unit in _EMPHATIC_OR_POLITE_REPEAT_PHRASES:
+        return True
+    if len(phrase) >= 2 and all(tok in _EMPHATIC_OR_POLITE_REPEAT_PHRASES for tok in phrase):
+        return True
+    return False
+
+
 def _has_leading_punctuation(text: str) -> bool:
     stripped = text.lstrip()
     return bool(stripped) and unicodedata.category(stripped[0]).startswith("P")
@@ -453,6 +573,51 @@ def _has_clause_break_before(texts: Sequence[str], normalized: list[tuple[int, s
 
 def _is_cjk_char(ch: str) -> bool:
     return len(ch) == 1 and "\u4e00" <= ch <= "\u9fff"
+
+
+def _is_numeral_char(ch: str) -> bool:
+    return ch.isdigit() or ch in _CHINESE_NUMERAL_CHARS
+
+
+def _is_numeric_or_date_code_token(text: str) -> bool:
+    """识别阿拉伯数字、中文数字、序数词及日期/编号词（如 二/二三/三号/十点/五月/第二/2026年），防止报号或日期被误切。"""
+    if not text:
+        return False
+    if text.isdigit():
+        return True
+    if all(_is_numeral_char(ch) for ch in text):
+        return True
+    if text.startswith("第") and len(text) >= 2 and all(_is_numeral_char(ch) for ch in text[1:]):
+        return True
+    if len(text) >= 2 and text[-1] in _NUMERAL_DATE_SUFFIX_CHARS:
+        stem = text[:-1]
+        if stem.startswith("第") and len(stem) >= 2:
+            stem = stem[1:]
+        if stem and all(_is_numeral_char(ch) for ch in stem):
+            return True
+    return False
+
+
+def _looks_like_person_or_speech_owner(word: str) -> bool:
+    """识别「X 的话」中的说话人/人名/称谓/言说修饰语（如 小王/老李/张总/王教授/他说），保护实义名词结构。"""
+    if not word:
+        return False
+    if word in _LITERAL_SPEECH_PREDECESSORS:
+        return True
+    if word.endswith(("说", "讲", "听", "写", "问", "答")):
+        return True
+    if len(word) == 2 and word[0] in {"小", "老", "大", "阿"} and _is_cjk_char(word[1]):
+        return True
+    if len(word) >= 2 and word.endswith(_PERSON_TITLE_SUFFIXES):
+        return True
+    return False
+
+
+def _looks_like_literal_speech_predicate(word: str) -> bool:
+    """识别紧跟「的话」且用于评价话语内容的实义谓语（如 很有道理/有道理/没错/不对/值得听）。"""
+    if not word:
+        return False
+    return word.startswith(_LITERAL_SPEECH_EVAL_PREFIXES)
 
 
 # ============ 第 1 类：纯语气停顿词 ============
@@ -538,8 +703,8 @@ def _is_cuttable_single_char_repeat(
     unit: str,
     copies: int,
 ) -> bool:
-    """判断单字连续重复是否属于口吃（保护数字、合法叠词与跨词边界同字）。"""
-    if not unit or unit.isdigit():
+    """判断单字连续重复是否属于口吃（保护数字/中文数字/日期编号、合法叠词与跨词边界同字）。"""
+    if not unit or _is_numeric_or_date_code_token(unit):
         return False
     if unit in STUTTER_SINGLE_CHARS:
         return True
@@ -579,8 +744,13 @@ def _repeat_spans(
                 copies += 1
 
             unit = "".join(phrase)
-            if not unit or unit.isdigit():
+            if not unit or _is_numeric_or_date_code_token(unit):
                 index += 1
+                continue
+            if _is_emphatic_or_polite_repeat_unit(unit, phrase) or _has_sentence_end_break_between_copies(
+                texts, normalized, index, width, copies
+            ):
+                index += copies * width
                 continue
             if len(unit) == 1 and not _is_cuttable_single_char_repeat(texts, normalized, index, unit, copies):
                 index += 1
@@ -618,7 +788,7 @@ def _repeat_spans(
 def _is_cuttable_repeat_unit(phrase: list[str]) -> bool:
     """保留旧版内部辅助函数签名以防外部测试直接引用。"""
     unit = "".join(phrase)
-    if not unit or unit.isdigit():
+    if not unit or _is_numeric_or_date_code_token(unit):
         return False
     if len(unit) == 1:
         return unit in STUTTER_SINGLE_CHARS
@@ -640,7 +810,11 @@ def _is_prefix_stutter_pair(
     w2 = normalized[j][1]
     if not w1 or not w2 or len(w2) <= len(w1) or not w2.startswith(w1):
         return False
-    if w1.isdigit():
+    if _is_numeric_or_date_code_token(w1):
+        return False
+    if w1 in _EMPHATIC_OR_POLITE_REPEAT_PHRASES:
+        return False
+    if _has_sentence_end_punctuation(texts[normalized[i][0]]):
         return False
     # 逗号/句号隔开且不是已知高频代词/指示词连发时保守不判（但允许如「那，那个」「就，就说」? 一般逗号断开保留更稳）
     if _has_trailing_punctuation(texts[normalized[i][0]]) and run_len < 2:
@@ -803,9 +977,15 @@ def _crutch_filler_spans(
 
         # 3b. 空洞垫词「的话」（独立 token 或粘连成 X的 + 话）
         if text == "的话":
-            if norm_idx > 0 and prev_word not in _LITERAL_SPEECH_PREDECESSORS:
-                # 排除前词本身就是某人/言说动作修饰语（如 他说/你讲）
-                if not prev_word.endswith(("说", "讲", "听", "写", "问", "答")):
+            if (
+                norm_idx > 0
+                and not _looks_like_person_or_speech_owner(prev_word)
+                and not _looks_like_literal_speech_predicate(next_word)
+            ):
+                has_cond_boundary = _has_trailing_punctuation(raw_txt) or (
+                    bool(next_word) and next_word.startswith(_CONDITIONAL_DEHUA_FOLLOWERS)
+                )
+                if has_cond_boundary:
                     spans.append(
                         {
                             "start_token": raw_idx,
@@ -814,6 +994,20 @@ def _crutch_filler_spans(
                             "category": "crutch_filler",
                             "text": raw_txt,
                             "reason": "句中条件垫词 '的话'",
+                        }
+                    )
+                else:
+                    # 缺少显式条件边界/标点时属低置信候选：仅进 text_only / 人工审阅，严禁默认物理音频硬切
+                    spans.append(
+                        {
+                            "start_token": raw_idx,
+                            "end_token": raw_idx,
+                            "kind": "crutch_filler",
+                            "category": "crutch_filler",
+                            "text": raw_txt,
+                            "low_confidence": True,
+                            "audio_skip_reason": "low_confidence_conditional_dehua",
+                            "reason": "低置信条件垫词 '的话'（缺条件边界，仅人工审阅）",
                         }
                     )
             continue
@@ -1250,7 +1444,11 @@ def _merge_detailed_spans(
             ps = int(prev["start_token"])
             pe = int(prev["end_token"])
             overlaps = s <= pe
-            adjacent_same_cat = (s == pe + 1) and (prev["category"] == item["category"])
+            adjacent_same_cat = (
+                (s == pe + 1)
+                and (prev["category"] == item["category"])
+                and (bool(prev.get("low_confidence", False)) == bool(item.get("low_confidence", False)))
+            )
             if overlaps or adjacent_same_cat:
                 new_e = max(pe, e)
                 prev["end_token"] = new_e

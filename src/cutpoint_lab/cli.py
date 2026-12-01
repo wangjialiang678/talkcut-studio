@@ -163,10 +163,12 @@ from cutpoint_lab.engine import (
     write_retimed_srt,
     write_srt,
 )
+from cutpoint_lab.cut_resolver import cut_write_lock, validate_cut_name
 from cutpoint_lab.multicam.filler_trim import trim_multicam_fillers
 from cutpoint_lab.version import get_version_info
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_CUT_LOCK_TIMEOUT_S = 15.0
 DEFAULT_PROMPTS_DIR = _REPO_ROOT / "prompts"
 FRAME_STRATEGIES = {"rms_snap", "anchored_rms", "visual_waveform", "hybrid_valley"}
 EXPORT_MODES = ("smartcut", "direct_copy", "reencode")
@@ -2112,13 +2114,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="对已有缓存多机位 edited.mp4 执行声道级全类别去口癖微切、RMS 谷底吸附与全链时间轴重映射",
     )
     mc_trim.add_argument("target", metavar="PROJECT_OR_DIR", help="项目 ID、cut 目录或 handoff.json 路径")
-    mc_trim.add_argument("--cut", default="default", help="源切口名称（默认 default）")
+    mc_trim.add_argument(
+        "--cut",
+        default=None,
+        help="源切口名称（缺省自动尝试 default/multicam；显式指定时若不存在直接报错，绝不静默回退）",
+    )
     mc_trim.add_argument("--out-cut", default=None, metavar="NEW_CUT", help="可选输出新切口名（不改原 cut 目录）")
     mc_trim.add_argument("--dry-run", action="store_true", help="仅检测口癖与执行 RMS 谷底吸附预览，不修改视频与契约")
     mc_trim.add_argument("--min-audio-cut-ms", type=int, default=140, metavar="MS", help="允许音频微切的最小口癖时长（默认 140ms）")
     mc_trim.add_argument("--merge-gap-ms", type=int, default=80, metavar="MS", help="自动合并相邻连发口癖的最大间隙（默认 80ms）")
     mc_trim.add_argument("--crossfade-ms", type=float, default=8.0, metavar="MS", help="切点音频交叉淡化时长（默认 8.0ms）")
     mc_trim.add_argument("--encoder", default="auto", help="视频编码器（auto / libx264 / h264_videotoolbox 等）")
+    mc_trim.add_argument("--multicam-plan", default=None, metavar="JSON", help="可选显式指定待联动重映射的 multicam_plan.json 路径")
     mc_trim.add_argument("--report-out", default=None, metavar="JSON", help="可选显式指定 filler_trim_report.json 输出路径")
     _add_shared_arguments(mc_trim)
 
@@ -4407,60 +4414,66 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
 
         sheet_path = Path(args.sheet).expanduser().resolve() if args.sheet else (polish_dir / "画面文字编订.md")
         compiled_path = polish_dir / "polish_spec.compiled.json"
+        copy_lock_dir = (
+            ctx.project_dir
+            if ctx is not None
+            else (polish_dir.parent if polish_dir.name == "polish" else polish_dir)
+        )
 
         if action == "export":
             if not spec_path.is_file():
                 raise CopySheetError(f"未找到 polish_spec.json：{spec_path}，请先执行 pe polish init")
-            ov_path = Path(args.overlay_spec).expanduser().resolve() if args.overlay_spec else None
-            ov_data = read_json(ov_path) if (ov_path and ov_path.is_file()) else None
-            spec_data = read_json(spec_path)
-            sub_diff_md: str | None = None
-            sub_polish_info: dict[str, Any] | None = None
-            if ctx is not None and sidecars is not None:
-                from cutpoint_lab.polish.orchestrator import (
-                    _is_picture_locked_context,
-                    _resolve_polish_style_bundle,
-                    _run_subtitle_polish_if_enabled,
-                )
+            with cut_write_lock(copy_lock_dir, timeout_s=_CUT_LOCK_TIMEOUT_S):
+                ov_path = Path(args.overlay_spec).expanduser().resolve() if args.overlay_spec else None
+                ov_data = read_json(ov_path) if (ov_path and ov_path.is_file()) else None
+                spec_data = read_json(spec_path)
+                sub_diff_md: str | None = None
+                sub_polish_info: dict[str, Any] | None = None
+                if ctx is not None and sidecars is not None:
+                    from cutpoint_lab.polish.orchestrator import (
+                        _is_picture_locked_context,
+                        _resolve_polish_style_bundle,
+                        _run_subtitle_polish_if_enabled,
+                    )
 
-                style_bundle = _resolve_polish_style_bundle(
-                    ctx,
-                    brand_profile=sidecars["brand_profile"],
-                    is_picture_locked=_is_picture_locked_context(ctx),
-                    style_arg=getattr(args, "style", None),
-                    scene_arg=getattr(args, "scene", None),
-                    style_state=sidecars.get("style_state"),
-                    spec_meta=spec_data if isinstance(spec_data, dict) else None,
-                )
-                sub_polish_info = _run_subtitle_polish_if_enabled(
-                    ctx.segments,
-                    effective_plan=style_bundle["effective_plan"],
-                    brand_profile=sidecars["brand_profile"],
-                    out_dir=polish_dir,
-                    disable_subtitle_polish=disable_sub_polish,
-                    visual_only=ctx.visual_only,
-                )
-                if sub_polish_info is not None:
-                    sub_diff_md = sub_polish_info["diff_markdown"]
-            elif not disable_sub_polish:
-                existing_diff_path = polish_dir / "subtitle_polish_diff.json"
-                if existing_diff_path.is_file():
-                    try:
-                        from cutpoint_lab.polish.subtitle_polisher import render_diff_markdown
+                    style_bundle = _resolve_polish_style_bundle(
+                        ctx,
+                        brand_profile=sidecars["brand_profile"],
+                        is_picture_locked=_is_picture_locked_context(ctx),
+                        style_arg=getattr(args, "style", None),
+                        scene_arg=getattr(args, "scene", None),
+                        style_state=sidecars.get("style_state"),
+                        spec_meta=spec_data if isinstance(spec_data, dict) else None,
+                    )
+                    sub_polish_info = _run_subtitle_polish_if_enabled(
+                        ctx.segments,
+                        effective_plan=style_bundle["effective_plan"],
+                        brand_profile=sidecars["brand_profile"],
+                        out_dir=polish_dir,
+                        disable_subtitle_polish=disable_sub_polish,
+                        visual_only=ctx.visual_only,
+                    )
+                    if sub_polish_info is not None:
+                        sub_diff_md = sub_polish_info["diff_markdown"]
+                elif not disable_sub_polish:
+                    existing_diff_path = polish_dir / "subtitle_polish_diff.json"
+                    if existing_diff_path.is_file():
+                        try:
+                            from cutpoint_lab.polish.subtitle_polisher import render_diff_markdown
 
-                        diff_doc = read_json(existing_diff_path)
-                        if isinstance(diff_doc, dict):
-                            sub_diff_md = render_diff_markdown(diff_doc)
-                    except (OSError, ValueError):
-                        pass
+                            diff_doc = read_json(existing_diff_path)
+                            if isinstance(diff_doc, dict):
+                                sub_diff_md = render_diff_markdown(diff_doc)
+                        except (OSError, ValueError):
+                            pass
 
-            info = export_copy_sheet(
-                spec_data,
-                sheet_path,
-                overlay_spec=ov_data,
-                srt_rel_path=str(ctx_srt) if ctx_srt else None,
-                subtitle_polish_diff_md=sub_diff_md,
-            )
+                info = export_copy_sheet(
+                    spec_data,
+                    sheet_path,
+                    overlay_spec=ov_data,
+                    srt_rel_path=str(ctx_srt) if ctx_srt else None,
+                    subtitle_polish_diff_md=sub_diff_md,
+                )
             result.update(info)
             if sub_polish_info is not None:
                 result["subtitle_polished_srt_path"] = str(sub_polish_info["srt_path"])
@@ -4475,21 +4488,22 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             return [result]
 
         if action == "apply":
-            brand_prof = load_brand_profile(
-                args.brand,
-                project_dir=polish_dir.parent,
-                brands_dir=args.brands_dir,
-            )
-            info = apply_copy_sheet(
-                spec_path,
-                sheet_path,
-                approval=args.approval,
-                accept_default=bool(args.accept_default),
-                overlay_spec_path=args.overlay_spec,
-                srt_path=ctx_srt,
-                brand_profile=brand_prof,
-                compiled_out_path=compiled_path,
-            )
+            with cut_write_lock(copy_lock_dir, timeout_s=_CUT_LOCK_TIMEOUT_S):
+                brand_prof = load_brand_profile(
+                    args.brand,
+                    project_dir=polish_dir.parent,
+                    brands_dir=args.brands_dir,
+                )
+                info = apply_copy_sheet(
+                    spec_path,
+                    sheet_path,
+                    approval=args.approval,
+                    accept_default=bool(args.accept_default),
+                    overlay_spec_path=args.overlay_spec,
+                    srt_path=ctx_srt,
+                    brand_profile=brand_prof,
+                    compiled_out_path=compiled_path,
+                )
             result.update(info)
             result["outputs"] = {"compiled_spec": info["compiled_path"], "copy_sheet": str(sheet_path)}
             return [result]
@@ -5380,35 +5394,92 @@ def _resolve_multicam_plan_target(target: str, workspace: Workspace) -> Path:
 
 def _resolve_multicam_trim_target(
     target: str,
-    cut_name: str,
+    cut_name: str | None,
     workspace: Workspace,
+    *,
+    explicit_cut: bool | None = None,
 ) -> tuple[Path, Path | None, str]:
-    """解析 `pe multicam trim-fillers` 目标为 `(handoff_path, project_dir, resolved_cut)`。"""
+    """解析 `pe multicam trim-fillers` 目标为 `(handoff_path, project_dir, resolved_cut)`。
+
+    当 `explicit_cut=True`（即用户显式传入 `--cut <name>`）时，严格只解析指定切口，
+    绝不静默回退到 `default` 或 `multicam`；目标切口不存在或与显式切口不一致时直接抛出 `FileNotFoundError`。
+    """
+    normalized_cut = str(cut_name).strip() if cut_name is not None else None
+    is_explicit = (normalized_cut is not None) if explicit_cut is None else bool(explicit_cut)
+    if is_explicit:
+        if not normalized_cut:
+            raise ValueError("--cut 不能为空")
+        validate_cut_name(normalized_cut)
+        candidate_cuts: tuple[str, ...] = (normalized_cut,)
+    else:
+        seen_defaults: list[str] = []
+        for c in (normalized_cut or "default", "default", "multicam"):
+            if c and c not in seen_defaults:
+                seen_defaults.append(c)
+        candidate_cuts = tuple(seen_defaults)
+
     raw = Path(target).expanduser()
     if raw.is_file():
         resolved = raw.resolve()
         parent = resolved.parent
-        proj_dir = parent.parent.parent if parent.parent.name == "cuts" else None
-        inferred_cut = parent.name if proj_dir is not None else cut_name
+        if parent.parent.name == "cuts":
+            proj_dir: Path | None = parent.parent.parent
+            inferred_cut = parent.name
+        elif parent.name == "exports" and parent.parent.parent.name == "cuts":
+            proj_dir = parent.parent.parent.parent
+            inferred_cut = parent.parent.name
+        else:
+            proj_dir = None
+            inferred_cut = normalized_cut or "default"
+        if is_explicit and proj_dir is not None and inferred_cut != normalized_cut:
+            raise FileNotFoundError(
+                f"显式指定的 --cut {normalized_cut!r} 与目标 handoff 所属切口 {inferred_cut!r} 不一致，拒绝静默回退：{resolved}"
+            )
         return resolved, proj_dir, inferred_cut
 
     if raw.is_dir():
         resolved_dir = raw.resolve()
+        # 显式指定 --cut 且传入的是包含 cuts/ 的项目根目录：严格只在 cuts/<cut_name> 下查找，绝不落到根目录或 default
+        if is_explicit and (resolved_dir / "cuts").is_dir():
+            assert normalized_cut is not None
+            for cand in (
+                resolved_dir / "cuts" / normalized_cut / "handoff.json",
+                resolved_dir / "cuts" / normalized_cut / "exports" / "handoff.json",
+            ):
+                if cand.is_file():
+                    return cand.resolve(), resolved_dir, normalized_cut
+            raise FileNotFoundError(
+                f"显式指定的切口 cut={normalized_cut!r} 不存在或缺少 handoff.json（拒绝静默回退）：{resolved_dir / 'cuts' / normalized_cut}"
+            )
+
         # 直接传 cut 目录（含 handoff.json）
         direct = resolved_dir / "handoff.json"
         if direct.is_file():
-            proj_dir = resolved_dir.parent.parent if resolved_dir.parent.name == "cuts" else None
-            inferred_cut = resolved_dir.name if proj_dir is not None else cut_name
+            if resolved_dir.parent.name == "cuts":
+                proj_dir = resolved_dir.parent.parent
+                inferred_cut = resolved_dir.name
+            elif resolved_dir.name == "exports" and resolved_dir.parent.parent.name == "cuts":
+                proj_dir = resolved_dir.parent.parent.parent
+                inferred_cut = resolved_dir.parent.name
+            else:
+                proj_dir = None
+                inferred_cut = normalized_cut or "default"
+            if is_explicit and proj_dir is not None and inferred_cut != normalized_cut:
+                raise FileNotFoundError(
+                    f"显式指定的 --cut {normalized_cut!r} 与目标目录所属切口 {inferred_cut!r} 不一致，拒绝静默回退：{resolved_dir}"
+                )
             return direct, proj_dir, inferred_cut
+
         # 传项目根目录
-        for cand_cut in (cut_name, "default", "multicam"):
+        for cand_cut in candidate_cuts:
             cand = resolved_dir / "cuts" / cand_cut / "handoff.json"
             if cand.is_file():
                 return cand, resolved_dir, cand_cut
             cand_exp = resolved_dir / "cuts" / cand_cut / "exports" / "handoff.json"
             if cand_exp.is_file():
                 return cand_exp, resolved_dir, cand_cut
-        raise FileNotFoundError(f"目录中未找到 handoff.json（cut={cut_name}）：{resolved_dir}")
+        label_cut = normalized_cut if is_explicit else candidate_cuts[0]
+        raise FileNotFoundError(f"目录中未找到 handoff.json（cut={label_cut}）：{resolved_dir}")
 
     # 按 project_id 在 workspace 中查找
     candidates_base: list[Path] = [workspace.root / target]
@@ -5416,22 +5487,21 @@ def _resolve_multicam_trim_target(
     if project is not None and project.dir not in candidates_base:
         candidates_base.insert(0, project.dir)
 
-    seen_cuts: list[str] = []
-    for c in (cut_name, "default", "multicam"):
-        if c not in seen_cuts:
-            seen_cuts.append(c)
-
     for base in candidates_base:
         if not base.is_dir():
             continue
-        for cand_cut in seen_cuts:
+        for cand_cut in candidate_cuts:
             for cand in (
                 base / "cuts" / cand_cut / "handoff.json",
                 base / "cuts" / cand_cut / "exports" / "handoff.json",
             ):
                 if cand.is_file():
                     return cand.resolve(), base.resolve(), cand_cut
-    raise FileNotFoundError(f"未在工作区 {workspace.root} 中找到项目 {target!r} (cut={cut_name}) 的 handoff.json")
+    label_cut = normalized_cut if is_explicit else candidate_cuts[0]
+    raise FileNotFoundError(
+        f"未在工作区 {workspace.root} 中找到项目 {target!r} (cut={label_cut}) 的 handoff.json"
+        + ("（显式指定 --cut 时拒绝静默回退至 default）" if is_explicit else "")
+    )
 
 
 def _resolve_sync_for_plan(plan: Mapping[str, Any], plan_path: Path, explicit_sync: str | None) -> Path:
@@ -6019,12 +6089,15 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
             package_mode=args.package_mode,
             work_dir=Path(args.work_dir).expanduser().resolve() if args.work_dir else None,
             trim_fillers=bool(getattr(args, "trim_fillers", True)),
+            multicam_plan_path=plan_path,
         )
         outputs_map: dict[str, Any] = {"output_video": render_res["output_video"]}
         if render_res.get("output_srt"):
             outputs_map["output_srt"] = render_res["output_srt"]
         if render_res.get("handoff_path"):
             outputs_map["handoff"] = render_res["handoff_path"]
+        if render_res.get("multicam_plan_path"):
+            outputs_map["multicam_plan"] = render_res["multicam_plan_path"]
         if render_res.get("filler_trim_report_path"):
             outputs_map["filler_trim_report"] = render_res["filler_trim_report_path"]
 
@@ -6036,22 +6109,30 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
         return [result]
 
     if cmd == "trim-fillers":
+        raw_cut = getattr(args, "cut", None)
+        explicit_cut_name = str(raw_cut).strip() if raw_cut is not None else None
+        if raw_cut is not None and not explicit_cut_name:
+            raise ValueError("--cut 不能为空字符串")
         handoff_path, project_dir, resolved_cut = _resolve_multicam_trim_target(
             args.target,
-            str(args.cut or "default").strip() or "default",
+            explicit_cut_name,
             workspace,
+            explicit_cut=(explicit_cut_name is not None),
         )
         out_cut_name = str(args.out_cut).strip() if args.out_cut else None
         out_cut_dir: Path | None = None
         if out_cut_name:
+            validate_cut_name(out_cut_name)
             if project_dir is not None:
                 out_cut_dir = (project_dir / "cuts" / out_cut_name).resolve()
             else:
                 out_cut_dir = (handoff_path.parent.parent / out_cut_name).resolve()
 
         report_out = Path(args.report_out).expanduser().resolve() if args.report_out else None
+        explicit_mc_plan = Path(args.multicam_plan).expanduser().resolve() if getattr(args, "multicam_plan", None) else None
         trim_res = trim_multicam_fillers(
             handoff_path=handoff_path,
+            multicam_plan_path=explicit_mc_plan,
             out_cut_dir=out_cut_dir,
             out_cut_name=out_cut_name,
             report_path=report_out,
@@ -6194,7 +6275,8 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
             "multicam_plan": str(plan_path),
         }
 
-        # 3) optional review HTML
+        # 3) optional review HTML（若后续微切生效将在步骤 4 后基于最新重映射计划自动刷新）
+        review_html_path: Path | None = None
         if args.review_html is not None:
             review_html_path = (
                 (work_dir / "multicam_review.html").resolve()
@@ -6204,7 +6286,7 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
             render_multicam_review_html(plan, out_path=review_html_path)
             outputs_map["review_html"] = str(review_html_path)
 
-        # 4) render
+        # 4) render（显式传入实际 plan_path，确保开启 --trim-fillers 时原位同轴重映射 multicam_plan.json）
         sync_for_render = dict(sync_manifest)
         sync_for_render["manifest_path"] = str(sync_path.resolve())
         plan_for_render = dict(plan)
@@ -6230,6 +6312,7 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
             package_mode=args.package_mode,
             work_dir=work_dir / "render_work",
             trim_fillers=bool(getattr(args, "trim_fillers", True)),
+            multicam_plan_path=plan_path,
         )
         outputs_map["output_video"] = render_res["output_video"]
         if render_res.get("output_srt"):
@@ -6239,18 +6322,42 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
         if render_res.get("filler_trim_report_path"):
             outputs_map["filler_trim_report"] = render_res["filler_trim_report_path"]
 
+        # 若声道级微切生效，重新加载已重映射落盘的最新 multicam_plan 与 handoff，确保成片/审看页/NLE 100% 同轴
+        trim_applied = bool((render_res.get("filler_trim") or {}).get("applied", False))
+        active_plan_path = (
+            Path(str(render_res["multicam_plan_path"])).expanduser().resolve()
+            if render_res.get("multicam_plan_path")
+            else plan_path
+        )
+        active_plan = plan
+        if trim_applied and active_plan_path.is_file():
+            active_plan = _load_and_validate_multicam_json(
+                active_plan_path,
+                SCHEMA_MULTICAM_PLAN,
+                "微切重映射后的 multicam_plan.json",
+            )
+            outputs_map["multicam_plan"] = str(active_plan_path)
+            if review_html_path is not None:
+                render_multicam_review_html(active_plan, out_path=review_html_path)
+
         all_warnings = list(sync_manifest.get("warnings") or []) + list(render_res.get("warnings") or [])
 
-        # 5) optional NLE export
+        # 5) optional NLE export（消费最新同轴 active_plan 与最新 handoff，绝不传入剪前旧内存计划）
         nle_res: dict[str, Any] | None = None
         if args.export_nle and str(args.export_nle).strip():
             nle_out_dir = work_dir / "nle"
-            handoff_for_nle = handoff_in
-            if handoff_for_nle is None and handoff_out.is_file():
-                handoff_for_nle = read_json(handoff_out)
+            emitted_handoff_path = (
+                Path(str(render_res["handoff_path"])).expanduser().resolve()
+                if render_res.get("handoff_path")
+                else handoff_out
+            )
+            if emitted_handoff_path.is_file() and (trim_applied or handoff_in is None):
+                handoff_for_nle = read_json(emitted_handoff_path)
+            else:
+                handoff_for_nle = handoff_in
             nle_res = _run_multicam_nle_export(
                 sync_manifest=sync_manifest,
-                plan=plan,
+                plan=active_plan,
                 handoff=handoff_for_nle,
                 formats_raw=args.export_nle,
                 layout=args.nle_layout,
@@ -6270,7 +6377,11 @@ def _handle_multicam(args: argparse.Namespace, workspace: Workspace) -> list[dic
         result["source"] = args.manifest or (angles[0].clip_paths[0] if angles else None)
         result["topology"] = sync_manifest["topology"]
         result["angles"] = _summarize_sync_manifest(sync_manifest)
-        result["plan_summary"] = plan["summary"]
+        result["plan_summary"] = active_plan["summary"]
+        result["plan_revision"] = active_plan.get("plan_revision", active_plan.get("revision"))
+        result["plan_version"] = active_plan.get("plan_version", active_plan.get("plan_revision", active_plan.get("revision")))
+        result["plan_sha256"] = active_plan.get("plan_sha256")
+        result["plan_fingerprint"] = active_plan.get("plan_fingerprint", active_plan.get("plan_sha256"))
         result["render"] = render_res
         if nle_res is not None:
             result["nle"] = {

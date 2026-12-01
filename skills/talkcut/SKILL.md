@@ -1,6 +1,6 @@
 ---
 name: talkcut
-description: "口播、专访与课程实录的文字精剪、物理多机位导播、声道级全口癖微切、前置诊断清洗与广电声学导出工作台（Paper Edit Studio CLI + Web）。支持毫秒级素材探针、iPhone HDR 转 SDR、暗光提亮、茶歇死区粗砍、外录麦音画同步与快捷压缩/抽音频/换封装；支持云端默认与本机零 PyTorch 双模词级 ASR、多遍重读择优、死气压实、5 类全口癖 RMS 谷底微切、2–4 机位自动导播、1h+ 长视频切主题、独立语义反审、48kHz PCM 6ms 微淡母带导出及接缝防吃字回检，输出 edited.mp4 + edited.srt + handoff.json (v1)。当用户要剪口播/访谈视频、物理多机位同步切镜、声道级去口癖停顿、多遍重读择优、长实录切主题、清洗 HDR/暗光/音画不同步原片，或快捷压缩/转码/提取音频时使用。关键词：剪视频、口播剪辑、多机位导播、去口癖、删口水词、去赘语、重读择优、压死气、文字剪视频、长视频切主题、HDR转SDR、音画同步、压缩视频、提取音频、talkcut、paper edit、multicam。NOT：给已剪好成片加风格模板/章节进度条/字幕精校/毛玻璃名牌/动效卡片/BGM音效/封面/离线看板或导剪映/FCPXML包装工程（用 video-polish）；给视频配空镜、搜画面素材、截网页例证或管理本地空镜库（用 video-broll）；纯语音转写会议纪要不做视频剪辑（用 audio-asr）。"
+description: "口播、专访与课程实录的文字精剪、物理多机位导播、5 类声道级口癖微切、前置清洗（HDR/暗光/音画同步/压缩）与广电声学导出工作台（云端/零密钥本地双模词级 ASR），输出 edited.mp4 + handoff.json (v1)。NOT：加视觉模板/字幕精校/动效/BGM/封面/看板或导包装 NLE（用 video-polish）；配空镜或管空镜库（用 video-broll）；纯会议转写（用 audio-asr）。"
 version: "3.1.0"
 platform: universal
 category: media
@@ -67,16 +67,17 @@ $PE multicam plan <id> --handoff handoff.json --transcript transcript.json --cut
 $PE multicam review multicam_plan.json --out multicam_review.html --open --json
 # 4) 锁死母带渲染（默认开启 5 类声道级全口癖 RMS 谷底微切 --trim-fillers，可 --no-trim-fillers 关闭）
 $PE multicam render multicam_plan.json --out final.mp4 --handoff-out handoff.json --json
-# 5) 独立快捷命令：对已有 Cut 单独执行声道级口癖微切并输出新 Cut（不破坏原 Cut）
+# 5) 独立快捷命令：先 --dry-run 预演，再输出新 Cut（不覆盖原 Cut；微切后须重验 NLE 与空镜锚点）
+$PE multicam trim-fillers <project_id> --cut <cut> --dry-run --json
 $PE multicam trim-fillers <project_id> --cut <cut> --out-cut <new_cut> --json
 ```
 
 ### 路径 C：多遍重读择优（有/无提词稿均可）
 ```bash
 $PE transcribe 视频.mp4 --asr-mode auto --json
-$PE retake-align <id> [--script 提词稿.md] --cut retake --max-gap 280 --json
+$PE retake-align <id> [--script 提词稿.md] --cut retake --apply --json
 $PE review <id> --cut retake --serve --open
-$PE export <id> --cut retake --json && $PE qa <id> --cut retake --json
+$PE export <id> --cut retake --max-gap 280 --json && $PE qa <id> --cut retake --json
 ```
 
 ### 路径 D：1 小时+ 实录切多主题 & 前置清洗运维
@@ -89,6 +90,7 @@ $PE plan <id> --duration 3-5 --intent cut_fillers,hook_first --json
 
 ## 3. 核心契约与下游交接
 
+- **当前 Cut / Gate 状态与上下游交接**：通过 `$PE studio <id> --open` 统一核对当前 Cut 版本与 Gate 1/B/2/3 状态；本阶段只负责原话精剪与声学母带定稿（Gate 1），定稿并完成 `trim-fillers` 后向下游交接 `handoff.json`。
 - **交付产物**（位于 `cuts/<cut>/exports/`）：`edited-*.mp4`、`edited-*.srt` 与 **`handoff.json` (`talkcut.handoff/v1`)**（物理多机位带 `picture_locked: true` 防下游二次虚拟裁切）。
 - **下游衔接**：
   - 加旗舰风格模板（`signature-interview-v1`）、毛玻璃人名条、金句动效、BGM/SFX、三画幅封面与离线看板 → 交接 `handoff.json` 给 **`video-polish`**。

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import html
 import json
@@ -36,6 +37,7 @@ from ..contracts import (
     read_json,
     validate_contract,
 )
+from ..cut_resolver import cut_write_lock
 from ..studio.theme_assets import SVG_ICONS, inline_tokens_style_tag, load_svg_sprite
 
 
@@ -96,9 +98,16 @@ def _normalize_clip_entry(raw: Mapping[str, Any], index: int) -> dict[str, Any]:
     sqc = dict(qc_in.get("semantic_review") or {}) if isinstance(qc_in.get("semantic_review"), Mapping) else {}
     cqc = dict(qc_in.get("copy_confirmation") or {}) if isinstance(qc_in.get("copy_confirmation"), Mapping) else {}
 
-    # 铁律：human_review 绝不由脚本预勾为 approved；仅当已有显式人类导入记录时才保留，否则强制 pending 且 4 项全 False
+    # 铁律：human_review 绝不由脚本预勾为 approved；仅当已有显式人类导入记录且成片 SHA 一致时才保留，否则强制 pending 且 4 项全 False
+    clip_final_sha = str(raw.get("final_video_sha256") or "").strip().lower()
     raw_hqc = qc_in.get("human_review") if isinstance(qc_in.get("human_review"), Mapping) else {}
-    imported_by_human = bool(raw_hqc.get("decision_json_rel_path")) and bool(raw_hqc.get("reviewed_at"))
+    raw_hqc_sha = str(raw_hqc.get("final_video_sha256") or raw_hqc.get("video_sha256") or "").strip().lower()
+    sha_compatible = (not raw_hqc_sha) or (not clip_final_sha) or (raw_hqc_sha == clip_final_sha)
+    imported_by_human = (
+        bool(raw_hqc.get("decision_json_rel_path"))
+        and bool(raw_hqc.get("reviewed_at"))
+        and sha_compatible
+    )
     if imported_by_human and raw_hqc.get("status") in {"pending", "approved", "changes_requested"}:
         h_status = str(raw_hqc["status"])
         raw_cl = raw_hqc.get("checklist") if isinstance(raw_hqc.get("checklist"), Mapping) else {}
@@ -1816,13 +1825,70 @@ def build_review_dashboard(
     }
 
 
+def _extract_decision_video_sha(decision: Mapping[str, Any]) -> str:
+    """提取审查记录绑定的成片视频 SHA（兼容 `final_video_sha256` 与 `video_sha256`）。"""
+
+    raw_final = str(decision.get("final_video_sha256") or "").strip().lower()
+    raw_video = str(decision.get("video_sha256") or "").strip().lower()
+    if raw_final and raw_video and raw_final != raw_video:
+        raise ValueError(
+            f"审查记录 {decision.get('clip_id')!r} 同时声明了不一致的 final_video_sha256 ({raw_final[:12]}) 与 video_sha256 ({raw_video[:12]})"
+        )
+    return raw_final or raw_video
+
+
+def _resolve_manifest_lock_dir(manifest_path: Path) -> Path:
+    """将 `polish_manifest.json` 映射回与 `PolishOrchestrator` 同源的 Cut 锁目录。"""
+
+    resolved = manifest_path.resolve(strict=False)
+    parent = resolved.parent
+    return parent.parent if parent.name == "polish" else parent
+
+
+def _verify_manifest_disk_final_video_sha(
+    mpath: Path,
+    final_video_blk: Mapping[str, Any],
+    manifest_video_sha: str,
+) -> str:
+    """真实计算磁盘成片文件字节 SHA-256 并核验其与清单声明一致，杜绝「清单/回执指向 A、磁盘已变成 B」误放行。"""
+
+    rel_raw = str(final_video_blk.get("rel_path") or "").strip()
+    if not rel_raw:
+        raise ValueError(
+            f"polish_manifest.json 缺少成片路径 (outputs.final_video.rel_path 为空)，"
+            f"无法核验磁盘真实成片 SHA-256，拒绝回写 {mpath}"
+        )
+    cand = Path(rel_raw).expanduser()
+    if not cand.is_absolute():
+        cand = (mpath.parent / cand).resolve(strict=False)
+    else:
+        cand = cand.resolve(strict=False)
+    if not cand.is_file():
+        raise ValueError(
+            f"磁盘成片文件不存在 ({cand})，无法核验真实成片 SHA-256，拒绝回写 {mpath}"
+        )
+    disk_sha = file_sha256(cand).strip().lower()
+    if disk_sha != manifest_video_sha:
+        raise ValueError(
+            f"磁盘真实成片文件 SHA-256 与清单不一致，拒绝回写 {mpath}: "
+            f"磁盘 {cand.name}={disk_sha[:12]}，清单声明={manifest_video_sha[:12]}"
+        )
+    return disk_sha
+
+
 def import_review_decisions(
     decisions_path: str | Path,
     manifest_paths: str | Path | Sequence[str | Path],
+    *,
+    lock_timeout_s: float = 15.0,
 ) -> dict[str, Any]:
-    """校验 `talkcut.review_decisions/v1` 并幂等回写到对应 `polish_manifest.json` 的 `qc.human_review`。
+    """校验 `talkcut.review_decisions/v1` 并强绑定成片 SHA 后幂等回写至 `polish_manifest.json` 的 `qc.human_review`。
 
-    铁律：只更新 `qc.human_review`，严禁篡改 `machine_qc` / `semantic_review` / `copy_confirmation`。
+    铁律：
+    - 全程接入 `cut_write_lock` 与渲染/锁字互斥，防止并发覆盖；
+    - 只更新 `qc.human_review`，严禁篡改 `machine_qc` / `semantic_review` / `copy_confirmation`；
+    - 强制校验审查记录的 `final_video_sha256` / `video_sha256`、清单声明 SHA 与磁盘真实成片文件字节 SHA 三方一致；
+    - 严禁忽略 SHA 的宽松 ID 匹配与「单决定兜底」，旧成片 A 的审批回执绝不可回写至新成片 B。
     """
 
     dpath = Path(decisions_path)
@@ -1839,63 +1905,170 @@ def import_review_decisions(
     else:
         targets = [Path(p) for p in manifest_paths]
 
-    decisions_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    decisions_by_clip: dict[str, dict[str, Any]] = {}
+    decisions_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    id_less_decisions: list[dict[str, Any]] = []
     for dec in payload.get("decisions", []):
-        if isinstance(dec, Mapping):
-            cid = str(dec.get("clip_id") or "")
-            pid = str(dec.get("project_id") or "")
-            cname = str(dec.get("cut_name") or "")
-            decisions_by_clip[cid] = dict(dec)
-            if pid and cname:
-                decisions_by_key[(pid, cname)] = dict(dec)
+        if not isinstance(dec, Mapping):
+            continue
+        dec_dict = dict(dec)
+        # 预校验单条记录内双 SHA 别名不自相矛盾
+        _extract_decision_video_sha(dec_dict)
+        pid = str(dec_dict.get("project_id") or "").strip()
+        cname = str(dec_dict.get("cut_name") or "").strip()
+        if pid and cname:
+            decisions_by_key.setdefault((pid, cname), []).append(dec_dict)
+        elif not pid and not cname:
+            id_less_decisions.append(dec_dict)
 
     reviewer = str(payload.get("reviewer") or "reviewer")
-    updated: list[dict[str, Any]] = []
-    skipped: list[str] = []
+    lock_dirs = sorted(
+        {_resolve_manifest_lock_dir(p) for p in targets if p.is_file()},
+        key=lambda p: str(p),
+    )
 
-    for mpath in targets:
-        if not mpath.is_file():
-            skipped.append(str(mpath))
-            continue
-        manifest = read_json(mpath)
-        if not isinstance(manifest, dict):
-            skipped.append(str(mpath))
-            continue
+    with ExitStack() as lock_stack:
+        for ldir in lock_dirs:
+            lock_stack.enter_context(cut_write_lock(ldir, timeout_s=lock_timeout_s))
 
-        pid = str(manifest.get("project_id") or "")
-        cname = str(manifest.get("cut_name") or "")
-        matched = decisions_by_key.get((pid, cname)) or decisions_by_clip.get(cname) or decisions_by_clip.get(pid)
-        if matched is None and len(targets) == 1 and len(decisions_by_clip) == 1:
-            matched = next(iter(decisions_by_clip.values()))
-        if matched is None:
-            skipped.append(str(mpath))
-            continue
+        pending_writes: list[tuple[Path, dict[str, Any], dict[str, Any], str]] = []
+        skipped: list[str] = []
 
-        qc = manifest.setdefault("qc", {})
-        h_block = dict(qc.get("human_review") or {}) if isinstance(qc.get("human_review"), Mapping) else {}
-        h_block["status"] = str(matched["human_review"])
-        h_block["reviewed_at"] = matched.get("reviewed_at") or _utc_now_iso()
-        h_block["reviewer"] = reviewer
-        h_block["decision_json_rel_path"] = dpath.name
-        h_block["notes"] = str(matched.get("notes") or "")
-        if isinstance(matched.get("checklist"), Mapping):
-            h_block["checklist"] = {str(k): bool(v) for k, v in matched["checklist"].items()}
-        qc["human_review"] = h_block
-        manifest["updated_at"] = _utc_now_iso()
+        for mpath in targets:
+            if not mpath.is_file():
+                skipped.append(str(mpath))
+                continue
+            manifest = read_json(mpath)
+            if not isinstance(manifest, dict):
+                skipped.append(str(mpath))
+                continue
 
-        m_errors = validate_contract(manifest, SCHEMA_POLISH_MANIFEST)
-        if m_errors:
-            raise ValueError(f"回写后的 {mpath} 未通过 polish_manifest 契约校验: {'; '.join(m_errors)}")
+            pid = str(manifest.get("project_id") or "").strip()
+            cname = str(manifest.get("cut_name") or "").strip()
+            outputs_blk = manifest.get("outputs") if isinstance(manifest.get("outputs"), Mapping) else {}
+            final_video_blk = (
+                outputs_blk.get("final_video")
+                if isinstance(outputs_blk.get("final_video"), Mapping)
+                else {}
+            )
+            manifest_video_sha = str(final_video_blk.get("sha256") or "").strip().lower()
+            is_dry_run_manifest = bool(final_video_blk.get("dry_run")) and not manifest_video_sha
 
-        atomic_write_json(mpath, manifest)
-        updated.append(
-            {
-                "manifest_path": str(mpath),
-                "clip_id": matched.get("clip_id"),
-                "human_review": h_block["status"],
-            }
-        )
+            key_candidates = decisions_by_key.get((pid, cname), [])
+            matched: dict[str, Any] | None = None
+
+            if key_candidates:
+                if is_dry_run_manifest:
+                    for cand in key_candidates:
+                        cand_sha = _extract_decision_video_sha(cand)
+                        if cand_sha:
+                            raise ValueError(
+                                f"成片 SHA 不一致，拒绝回写 {mpath}: 审批回执绑定 {cand_sha[:12]}，当前清单为 dry_run 且无成片 SHA"
+                            )
+                    matched = key_candidates[0]
+                else:
+                    if not manifest_video_sha:
+                        raise ValueError(
+                            f"polish_manifest.json 缺少最新成片 SHA-256（outputs.final_video.sha256 为空），拒绝回写 {mpath}"
+                        )
+                    exact_sha_matches = [
+                        cand for cand in key_candidates if _extract_decision_video_sha(cand) == manifest_video_sha
+                    ]
+                    if len(exact_sha_matches) > 1:
+                        raise ValueError(
+                            f"审查记录中存在多条冲突决定均指向 ({pid}, {cname}, sha={manifest_video_sha[:12]})，拒绝模糊回写 {mpath}"
+                        )
+                    if len(exact_sha_matches) == 1:
+                        matched = exact_sha_matches[0]
+                    else:
+                        first_sha = _extract_decision_video_sha(key_candidates[0])
+                        if not first_sha:
+                            raise ValueError(
+                                f"审批回执缺少成片视频 SHA（final_video_sha256 / video_sha256），"
+                                f"拒绝回写至当前成片 {manifest_video_sha[:12]} ({mpath})"
+                            )
+                        raise ValueError(
+                            f"成片 SHA 不一致，拒绝将旧成片审批回执回写至新成片 ({mpath}): "
+                            f"审批回执={first_sha[:12]}，当前成片={manifest_video_sha[:12]}"
+                        )
+            else:
+                # 仅当决策未声明 project_id/cut_name 时，允许在 clip_id 与成片 SHA 同时精确命中时绑定
+                allowed_clip_ids = {x for x in (cname, pid, f"{pid}/{cname}" if pid and cname else "") if x}
+                if manifest_video_sha and allowed_clip_ids:
+                    strict_clip_matches = [
+                        cand
+                        for cand in id_less_decisions
+                        if str(cand.get("clip_id") or "").strip() in allowed_clip_ids
+                        and _extract_decision_video_sha(cand) == manifest_video_sha
+                    ]
+                    if len(strict_clip_matches) == 1:
+                        matched = strict_clip_matches[0]
+                    elif len(strict_clip_matches) > 1:
+                        raise ValueError(
+                            f"审查记录中存在多条同 SHA 决定指向 {mpath} ({manifest_video_sha[:12]})，拒绝模糊回写"
+                        )
+                    else:
+                        # 若存在同 clip_id 但成片 SHA 缺失或不一致的旧回执，显式报错拒绝而非静默跳过
+                        same_clip_stale = [
+                            cand
+                            for cand in id_less_decisions
+                            if str(cand.get("clip_id") or "").strip() in allowed_clip_ids
+                        ]
+                        if same_clip_stale:
+                            stale_sha = _extract_decision_video_sha(same_clip_stale[0])
+                            if not stale_sha:
+                                raise ValueError(
+                                    f"审批回执缺少成片视频 SHA（final_video_sha256 / video_sha256），"
+                                    f"拒绝回写至当前成片 {manifest_video_sha[:12]} ({mpath})"
+                                )
+                            raise ValueError(
+                                f"成片 SHA 不一致，拒绝将旧成片审批回执回写至新成片 ({mpath}): "
+                                f"审批回执={stale_sha[:12]}，当前成片={manifest_video_sha[:12]}"
+                            )
+
+            if matched is None:
+                skipped.append(str(mpath))
+                continue
+
+            if not is_dry_run_manifest:
+                _verify_manifest_disk_final_video_sha(mpath, final_video_blk, manifest_video_sha)
+
+            qc = manifest.setdefault("qc", {})
+            h_block = dict(qc.get("human_review") or {}) if isinstance(qc.get("human_review"), Mapping) else {}
+            h_block["status"] = str(matched["human_review"])
+            h_block["reviewed_at"] = matched.get("reviewed_at") or _utc_now_iso()
+            h_block["reviewer"] = reviewer
+            h_block["decision_json_rel_path"] = dpath.name
+            h_block["notes"] = str(matched.get("notes") or "")
+            if manifest_video_sha:
+                h_block["final_video_sha256"] = manifest_video_sha
+            if isinstance(matched.get("checklist"), Mapping):
+                h_block["checklist"] = {str(k): bool(v) for k, v in matched["checklist"].items()}
+            qc["human_review"] = h_block
+            manifest["updated_at"] = _utc_now_iso()
+
+            m_errors = validate_contract(manifest, SCHEMA_POLISH_MANIFEST)
+            if m_errors:
+                raise ValueError(f"回写后的 {mpath} 未通过 polish_manifest 契约校验: {'; '.join(m_errors)}")
+
+            pending_writes.append((mpath, manifest, matched, manifest_video_sha))
+
+        if not pending_writes:
+            raise ValueError(
+                "未找到与目标 polish_manifest.json 标识及成片 SHA-256 精确匹配的审批回执，拒绝回写"
+                "（已强制校验成片 SHA 并移除宽松 ID / 单决定兜底逻辑）"
+            )
+
+        updated: list[dict[str, Any]] = []
+        for mpath, manifest, matched, manifest_video_sha in pending_writes:
+            atomic_write_json(mpath, manifest)
+            updated.append(
+                {
+                    "manifest_path": str(mpath),
+                    "clip_id": matched.get("clip_id"),
+                    "final_video_sha256": manifest_video_sha or None,
+                    "human_review": manifest["qc"]["human_review"]["status"],
+                }
+            )
 
     return {
         "ok": True,

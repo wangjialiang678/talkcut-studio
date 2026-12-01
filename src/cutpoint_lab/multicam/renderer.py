@@ -2196,6 +2196,7 @@ def render_multicam_video(
     timeout_seconds: int = 1800,
     trim_fillers: bool = True,
     filler_trim_report_out: str | Path | None = None,
+    multicam_plan_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """执行完整多机位渲染：契约与隐私门禁 -> 片段一致性校验 -> 色彩滤镜 -> 锁死母带音频 -> 分段并行渲染 -> 原子封装校验。"""
 
@@ -2545,11 +2546,29 @@ def render_multicam_video(
             _write_projected_srt(projected_segments, out_srt_path)
             written_srt = out_srt_path
 
+        # 解析显式传入或附带在 plan 中的 multicam_plan_path（确保 handoff 与微切重映射指向同一份计划文件）
+        explicit_mc_plan_path: Path | None = None
+        if multicam_plan_path is not None:
+            cand_explicit = Path(multicam_plan_path).expanduser().resolve()
+            if cand_explicit.is_file():
+                explicit_mc_plan_path = cand_explicit
+        else:
+            raw_plan_p = multicam_plan.get("plan_path") or multicam_plan.get("path")
+            if isinstance(raw_plan_p, str) and raw_plan_p.strip():
+                cand_from_plan = Path(raw_plan_p.strip()).expanduser().resolve()
+                if cand_from_plan.is_file():
+                    explicit_mc_plan_path = cand_from_plan
+
+        plan_for_handoff: Mapping[str, Any] = multicam_plan
+        if explicit_mc_plan_path is not None and not multicam_plan.get("plan_path"):
+            plan_for_handoff = dict(multicam_plan)
+            plan_for_handoff["plan_path"] = str(explicit_mc_plan_path)
+
         written_handoff: Path | None = None
         if handoff_out_path is not None:
             _build_compat_handoff(
                 sync_manifest=sync_manifest,
-                multicam_plan=multicam_plan,
+                multicam_plan=plan_for_handoff,
                 output_video=out_video_path,
                 output_srt=written_srt,
                 handoff_out=handoff_out_path,
@@ -2568,6 +2587,7 @@ def render_multicam_video(
 
         # 7. 默认声道级全类别去口癖微切（当存在词级 tokens 时自动执行，无词级时间戳或关闭时 0 开销跳过）
         final_duration_ms = int(final_probe.duration_ms)
+        active_mc_plan_path: str | None = str(explicit_mc_plan_path) if explicit_mc_plan_path is not None else None
         filler_trim_summary: dict[str, Any] = {
             "enabled": bool(trim_fillers),
             "applied": False,
@@ -2576,6 +2596,7 @@ def render_multicam_video(
             "trimmed_total_ms": 0,
             "report_path": None,
             "raw_backup": None,
+            "multicam_plan_path": active_mc_plan_path,
         }
         has_word_tokens = bool(
             projected_segments
@@ -2590,7 +2611,7 @@ def render_multicam_video(
                 inline_handoff_path = trim_work_dir / "_inline_handoff.json"
                 _build_compat_handoff(
                     sync_manifest=sync_manifest,
-                    multicam_plan=multicam_plan,
+                    multicam_plan=plan_for_handoff,
                     output_video=out_video_path,
                     output_srt=written_srt,
                     handoff_out=inline_handoff_path,
@@ -2607,9 +2628,14 @@ def render_multicam_video(
                 )
                 target_handoff_path = inline_handoff_path
 
-            # 仅当 multicam_plan 与 handoff 位于同目录时联动重映射，避免改写外部只读源计划文件
+            # 优先使用显式传入/计划声明的 multicam_plan_path，其次回退 handoff 同目录 multicam_plan.json
             same_dir_mc_plan = target_handoff_path.parent / "multicam_plan.json"
-            mc_plan_for_trim: Path | None = same_dir_mc_plan if (written_handoff is not None and same_dir_mc_plan.is_file()) else None
+            if explicit_mc_plan_path is not None:
+                mc_plan_for_trim: Path | None = explicit_mc_plan_path
+            elif written_handoff is not None and same_dir_mc_plan.is_file():
+                mc_plan_for_trim = same_dir_mc_plan
+            else:
+                mc_plan_for_trim = None
             cam_plans_for_trim: Sequence[Path] | None = None if written_handoff is not None else []
             resolved_report_out = (
                 Path(filler_trim_report_out).expanduser().resolve()
@@ -2632,20 +2658,25 @@ def render_multicam_video(
                 warnings.extend(str(w) for w in trim_report["warnings"] if str(w).strip())
             if trim_report.get("applied"):
                 final_duration_ms = int(trim_report.get("final_duration_ms") or final_duration_ms)
+            trim_outputs = trim_report.get("outputs") or {}
+            if trim_outputs.get("multicam_plan"):
+                active_mc_plan_path = str(trim_outputs["multicam_plan"])
             filler_trim_summary = {
                 "enabled": True,
                 "applied": bool(trim_report.get("applied", False)),
                 "audio_cut_count": int(trim_report.get("audio_cut_count", 0)),
                 "skipped_audio_cut_count": int(trim_report.get("skipped_audio_cut_count", 0)),
                 "trimmed_total_ms": int(trim_report.get("trimmed_total_ms", 0)),
-                "report_path": (trim_report.get("outputs") or {}).get("report"),
-                "raw_backup": (trim_report.get("outputs") or {}).get("raw_backup"),
+                "report_path": trim_outputs.get("report"),
+                "raw_backup": trim_outputs.get("raw_backup"),
+                "multicam_plan_path": active_mc_plan_path,
             }
 
         return {
             "output_video": str(out_video_path),
             "output_srt": str(written_srt) if written_srt is not None else None,
             "handoff_path": str(written_handoff) if written_handoff is not None else None,
+            "multicam_plan_path": active_mc_plan_path,
             "duration_ms": final_duration_ms,
             "piece_count": len(rendered_pieces),
             "cache_hits": cache_hits,

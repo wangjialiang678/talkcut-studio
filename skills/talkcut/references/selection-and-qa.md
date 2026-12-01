@@ -12,11 +12,11 @@
 $PE content-map <id> --analyze --json              # 提取全片大主题结构
 $PE quotes <id> --analyze --json                   # 挖掘高密度金句
 $PE cuts <id> --create topic_01 --from topic:t1    # 为单主题建独立 Cut
-$PE budget <id> --cut topic_01 --target-min 4      # 核算时长预算
+$PE budget <id> --cut topic_01 --fit keep_quotes --json  # 核算时长预算
 # 或一步到位：
 $PE plan <id> --duration 3-5 --intent cut_fillers,hook_first --json
 # 已有外部定稿文字直接对齐回视频时间戳：
-$PE compose <id> --script 定稿.md --cut final_v1 --json
+$PE compose <id> 定稿.md --cut final_v1 --json
 ```
 
 ## 3. 字幕纠错与独立语义反审（`pe semantic-review`）

@@ -247,7 +247,7 @@ def _load_json_param(params: Mapping[str, Any], key: str, path_key: str | None =
     val = params.get(key)
     if isinstance(val, Mapping):
         return dict(val)
-    if isinstance(val, str) and val.strip():
+    if isinstance(val, (str, Path)) and str(val).strip():
         p = Path(val).expanduser()
         if p.is_file():
             loaded = json.loads(p.read_text(encoding="utf-8"))
@@ -255,7 +255,7 @@ def _load_json_param(params: Mapping[str, Any], key: str, path_key: str | None =
                 return dict(loaded)
     if path_key:
         raw_p = params.get(path_key)
-        if isinstance(raw_p, str) and raw_p.strip():
+        if isinstance(raw_p, (str, Path)) and str(raw_p).strip():
             p = Path(raw_p).expanduser()
             if p.is_file():
                 loaded = json.loads(p.read_text(encoding="utf-8"))

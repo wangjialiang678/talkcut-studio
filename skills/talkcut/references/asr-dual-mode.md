@@ -6,7 +6,7 @@
 
 | 参数 | 环境变量 | 默认值 | 行为说明 |
 |---|---|---|---|
-| `--asr-mode` | `ASR_MODE` | `cloud` | `cloud` 强制云端；`local` 强制本地零外网 API；`auto` 检测到 `DASHSCOPE_API_KEY` 走云端，否则自动回落本地 |
+| `--asr-mode` | `ASR_MODE` | `cloud` | `cloud` 强制云端（默认模型 `qwen-audio-3.1-asr-flash-filetrans`）；`local` 强制本地零外网 API；`auto` 检测到 `DASHSCOPE_API_KEY` 走云端，否则自动回落本地 |
 | `--local-engine` | `ASR_LOCAL_ENGINE` | `auto` | `auto` 在 macOS arm64 选 `mlx-qwen3`，Intel Mac / Linux 自动选 `sherpa-paraformer` |
 | `--local-model` | `ASR_LOCAL_MODEL` | 按引擎自动 | `mlx-qwen3` 默认 `0.6b-8bit`（可选 `0.6b-4bit` / `1.7b-4bit` / `1.7b-8bit` / 本地目录）；`sherpa-paraformer` 默认 `paraformer-zh-2023-09-14-int8` |
 | `--diarize` / `--no-diarize` | `ASR_DIARIZATION` | 云端默认开 / 本地按需 | 本地使用 `sherpa-onnx` 3D-Speaker CAM++（ONNX 零 PyTorch），输出统一 `speaker_id`（`"0"`, `"1"`, ...） |

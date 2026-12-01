@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -29,6 +30,7 @@ DEFAULT_TARGET_DIR = Path.home() / ".agents" / "skills"
 
 SKILL_NAMES: tuple[str, ...] = ("talkcut", "video-polish", "video-broll")
 MAX_SKILL_MD_LINES = 180
+MAX_DESCRIPTION_CHARS = 260
 
 REQUIRED_FRONTMATTER_KEYS: tuple[str, ...] = (
     "name",
@@ -66,6 +68,176 @@ FORBIDDEN_EXTERNAL_SKILL_RE = re.compile(
 # 匹配 Markdown 链接 [label](target)，忽略图片或代码围栏外链接
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
+# 禁止跨 Skill 目录硬耦合引用 scripts/pe.sh
+FORBIDDEN_CROSS_SKILL_PE_RE = re.compile(
+    r"(<talkcut_skill目录>/scripts/pe\.sh|\.\./talkcut/scripts/pe\.sh)",
+    re.IGNORECASE,
+)
+
+_CLI_CMD_TREE_CACHE: dict[str, Any] | None = None
+
+
+def _build_parser_command_tree(parser: argparse.ArgumentParser) -> dict[str, Any]:
+    """递归提取 argparse.ArgumentParser 的子命令树与合法选项集合。"""
+    node: dict[str, Any] = {"options": set(), "sub": {}}
+    for action in parser._actions:
+        node["options"].update(action.option_strings)
+        if isinstance(action, argparse._SubParsersAction):
+            for name, subparser in action.choices.items():
+                node["sub"][name] = _build_parser_command_tree(subparser)
+    return node
+
+
+def get_cli_command_tree() -> dict[str, Any]:
+    """导入 cutpoint_lab.cli._build_parser 构建真实已注册的 CLI 子命令树。"""
+    global _CLI_CMD_TREE_CACHE
+    if _CLI_CMD_TREE_CACHE is not None:
+        return _CLI_CMD_TREE_CACHE
+    src_dir = str(REPO_ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from cutpoint_lab.cli import _build_parser  # noqa: PLC0415
+
+    _CLI_CMD_TREE_CACHE = _build_parser_command_tree(_build_parser())
+    return _CLI_CMD_TREE_CACHE
+
+
+def _validate_single_cli_invocation(
+    tokens: list[str],
+    tree: dict[str, Any],
+    *,
+    location: str,
+    raw_cmd: str,
+) -> list[str]:
+    """校验单条 `$PE ...` / `pe ...` 命令的子命令路径与 `--option` 是否在 CLI 中真实注册。"""
+    if not tokens:
+        return []
+    if tokens[0] in ("$PE", "pe"):
+        tokens = tokens[1:]
+    if not tokens:
+        return []
+    # 跳过纯模板占位符（例如 `pe <subcmd>`）或纯帮助标志
+    if tokens[0].startswith("<") or tokens[0] in ("-h", "--help", "--version"):
+        return []
+
+    node = tree
+    matched_path: list[str] = []
+    idx = 0
+    while idx < len(tokens) and node["sub"]:
+        tok = tokens[idx]
+        if tok.startswith("-"):
+            break
+        if tok in node["sub"]:
+            matched_path.append(tok)
+            node = node["sub"][tok]
+            idx += 1
+        else:
+            attempted = " ".join(matched_path + [tok])
+            valid = ", ".join(sorted(node["sub"].keys()))
+            return [
+                f"{location} 存在未注册的幽灵 CLI 子命令 {attempted!r}（合法子命令: {valid}）| 命令: {raw_cmd}"
+            ]
+
+    if not matched_path:
+        return []
+
+    errors: list[str] = []
+    bad_opts: list[str] = []
+    for tok in tokens[idx:]:
+        clean = tok.lstrip("[").rstrip("]")
+        if clean.startswith("--") and clean != "--":
+            opt = clean.split("=", 1)[0]
+            if opt not in node["options"]:
+                bad_opts.append(opt)
+    if bad_opts:
+        joined = " ".join(matched_path)
+        errors.append(
+            f"{location} 命令 {joined!r} 包含未注册选项 {bad_opts} | 命令: {raw_cmd}"
+        )
+    return errors
+
+
+def validate_cli_commands_in_markdown(
+    markdown_text: str,
+    *,
+    rel_label: str = "SKILL.md",
+    cmd_tree: dict[str, Any] | None = None,
+) -> list[str]:
+    """扫描 Markdown 中 shell 代码块与行内反引号内的 `$PE ...` / `pe ...` 命令并校验真实存在。"""
+    tree = cmd_tree if cmd_tree is not None else get_cli_command_tree()
+    errors: list[str] = []
+    lines = markdown_text.splitlines()
+
+    in_shell_fence = False
+    fence_marker = ""
+    buf = ""
+    buf_lineno = 0
+
+    def _flush_shell_buf() -> None:
+        nonlocal buf, buf_lineno
+        if not buf:
+            return
+        cmd_line = re.sub(r"\s+#.*$", "", buf).strip()
+        for part in re.split(r"\s*(?:&&|;)\s*", cmd_line):
+            part = part.strip()
+            if not (part.startswith("$PE ") or part.startswith('"$PE" ') or part.startswith("pe ")):
+                continue
+            try:
+                toks = shlex.split(part)
+            except ValueError:
+                toks = part.split()
+            errors.extend(
+                _validate_single_cli_invocation(
+                    toks, tree, location=f"{rel_label}:{buf_lineno}", raw_cmd=part
+                )
+            )
+        buf = ""
+        buf_lineno = 0
+
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            marker = stripped[:3]
+            lang = stripped[3:].strip().lower()
+            if not in_shell_fence:
+                if lang in ("bash", "sh", "shell", "zsh"):
+                    in_shell_fence = True
+                    fence_marker = marker
+            elif stripped.startswith(fence_marker):
+                _flush_shell_buf()
+                in_shell_fence = False
+                fence_marker = ""
+            continue
+
+        if in_shell_fence:
+            if not stripped or stripped.startswith("#"):
+                _flush_shell_buf()
+                continue
+            if buf:
+                buf += " " + stripped
+            else:
+                buf = stripped
+                buf_lineno = lineno
+            if buf.endswith("\\"):
+                buf = buf[:-1].rstrip()
+                continue
+            _flush_shell_buf()
+        else:
+            for match in re.finditer(r'`((?:"\$PE"|\$PE|pe)\s+[^`]+)`', line):
+                snippet = match.group(1).strip()
+                try:
+                    toks = shlex.split(snippet)
+                except ValueError:
+                    toks = snippet.split()
+                errors.extend(
+                    _validate_single_cli_invocation(
+                        toks, tree, location=f"{rel_label}:{lineno}", raw_cmd=snippet
+                    )
+                )
+
+    _flush_shell_buf()
+    return errors
+
 
 @dataclass
 class SkillCheckResult:
@@ -73,6 +245,7 @@ class SkillCheckResult:
     skill_md_lines: int
     frontmatter_version: str | None
     references_count: int
+    description_chars: int = 0
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -84,6 +257,7 @@ class SkillCheckResult:
             "name": self.name,
             "ok": self.ok,
             "skill_md_lines": self.skill_md_lines,
+            "description_chars": self.description_chars,
             "version": self.frontmatter_version,
             "references_count": self.references_count,
             "errors": list(self.errors),
@@ -307,8 +481,22 @@ def validate_single_skill(skill_dir: Path, expected_name: str) -> SkillCheckResu
         errors.append(f"SKILL.md name={fm['name']!r} 与目录名 {expected_name!r} 不一致")
 
     desc = str(fm.get("description", ""))
+    desc_chars = len(desc)
     if desc and not re.search(r"(NOT[：:]|NOT\s+for|不触发)", desc):
         errors.append("SKILL.md description 缺少反触发边界声明（NOT：...）")
+    if desc_chars > MAX_DESCRIPTION_CHARS:
+        errors.append(
+            f"SKILL.md description 长度为 {desc_chars} 字，超过上限 {MAX_DESCRIPTION_CHARS} 字"
+        )
+
+    cross_pe_hit = FORBIDDEN_CROSS_SKILL_PE_RE.search(md_text)
+    if cross_pe_hit:
+        errors.append(
+            f"SKILL.md 存在跨 Skill 的 scripts/pe.sh 硬耦合引用: {cross_pe_hit.group(0)!r}（应使用 <本skill目录>/scripts/pe.sh）"
+        )
+
+    # 校验 SKILL.md 中所有 $PE / pe 命令均真实注册于 cutpoint_lab.cli
+    errors.extend(validate_cli_commands_in_markdown(md_text, rel_label="SKILL.md"))
 
     meta = fm.get("metadata")
     if isinstance(meta, dict):
@@ -348,20 +536,23 @@ def validate_single_skill(skill_dir: Path, expected_name: str) -> SkillCheckResu
                     errors.append(f"{rel} 存在死链: {link_target}")
                 elif path == skill_md:
                     referenced_in_skill_md.add(resolved)
+            if path != skill_md:
+                errors.extend(validate_cli_commands_in_markdown(text, rel_label=rel))
 
     # 校验 references/*.md 全部被 SKILL.md 引用，避免孤儿参考文件
     for ref_file in ref_files:
         if ref_file.resolve() not in referenced_in_skill_md:
             errors.append(f"references/{ref_file.name} 未在 SKILL.md 中引用")
 
-    if expected_name == "talkcut":
-        errors.extend(_check_pe_sh_no_hard_key_block(skill_dir / "scripts" / "pe.sh"))
+    # 全部 3 个 Skill 均必须配备独立可执行 scripts/pe.sh 且不得硬拦无 DASHSCOPE_API_KEY
+    errors.extend(_check_pe_sh_no_hard_key_block(skill_dir / "scripts" / "pe.sh"))
 
     return SkillCheckResult(
         name=expected_name,
         skill_md_lines=line_count,
         frontmatter_version=str(fm.get("version")) if fm.get("version") is not None else None,
         references_count=len(ref_files),
+        description_chars=desc_chars,
         errors=errors,
     )
 
@@ -375,6 +566,18 @@ def validate_skills(skills_root: Path = DEFAULT_SKILLS_ROOT) -> ValidationReport
 
     for skill_name in SKILL_NAMES:
         results.append(validate_single_skill(skills_root / skill_name, skill_name))
+
+    # 校验三份 scripts/pe.sh 内容完全一致，防止薄壳漂移
+    pe_hashes: dict[str, str] = {}
+    for skill_name in SKILL_NAMES:
+        pe_path = skills_root / skill_name / "scripts" / "pe.sh"
+        if pe_path.is_file():
+            pe_hashes[skill_name] = _sha256_file(pe_path)
+    if len(pe_hashes) == len(SKILL_NAMES) and len(set(pe_hashes.values())) > 1:
+        top_errors.append(
+            "三套 Skill 的 scripts/pe.sh 内容不一致（必须保持与 skills/talkcut/scripts/pe.sh 完全一致）"
+        )
+
     return ValidationReport(skills_root=skills_root, results=results, errors=top_errors)
 
 

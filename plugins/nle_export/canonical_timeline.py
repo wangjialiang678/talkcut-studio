@@ -351,10 +351,10 @@ def build_canonical_timeline(
     source_spans = [s for s in (handoff.get("source_spans") or []) if isinstance(s, Mapping)]
     if source_spans:
         for idx, sp in enumerate(source_spans):
-            out_s = max(0, int(sp.get("out_start_ms", 0)))
-            out_e = max(out_s + 1, int(sp.get("out_end_ms", out_s + 1)))
-            src_s = max(0, int(sp.get("source_start_ms", out_s)))
-            src_e = max(src_s + 1, int(sp.get("source_end_ms", src_s + (out_e - out_s))))
+            out_s = max(0, int(sp.get("out_start_ms", sp.get("output_start_ms", 0))))
+            out_e = max(out_s + 1, int(sp.get("out_end_ms", sp.get("output_end_ms", out_s + 1))))
+            src_s = max(0, int(sp.get("source_start_ms", sp.get("session_start_ms", sp.get("start_ms", out_s)))))
+            src_e = max(src_s + 1, int(sp.get("source_end_ms", sp.get("session_end_ms", sp.get("end_ms", src_s + (out_e - out_s))))))
             speed = float(sp.get("speed") or 1.0)
             avail_ms = max(raw_available_ms, src_e)
             mid_ms = (out_s + out_e) // 2
@@ -955,22 +955,63 @@ def _build_multicam_audio_spans(
     handoff: Mapping[str, Any] | None,
     out_duration_ms: int,
 ) -> list[dict[str, Any]]:
-    """提取用于音轨裁切的 `source_spans`，缺失时退回单段覆盖全片。"""
+    """提取用于音轨裁切的 `source_spans`（兼容输出/会话双坐标；缺失时从 `shots[].pieces[]` 推导后再退回全片单段）。"""
 
     raw_spans = multicam_plan.get("source_spans")
     if not raw_spans and isinstance(handoff, Mapping):
         raw_spans = handoff.get("source_spans")
 
+    default_speed = float(multicam_plan.get("speed") or multicam_plan.get("pacing_speed") or 1.0)
+    if default_speed <= 0:
+        default_speed = 1.0
+
     spans: list[dict[str, Any]] = []
+    out_cursor = 0
     if isinstance(raw_spans, Sequence):
         for idx, sp in enumerate(raw_spans):
             if not isinstance(sp, Mapping):
                 continue
-            out_s = max(0, int(sp.get("out_start_ms", sp.get("output_start_ms", 0))))
-            out_e = max(out_s + 1, int(sp.get("out_end_ms", sp.get("output_end_ms", out_s + 1))))
-            sess_s = max(0, int(sp.get("session_start_ms", sp.get("source_start_ms", out_s))))
-            sess_e = max(sess_s + 1, int(sp.get("session_end_ms", sp.get("source_end_ms", sess_s + (out_e - out_s)))))
-            speed = float(sp.get("speed") or 1.0)
+            speed = float(sp.get("speed") or default_speed or 1.0)
+            if speed <= 0:
+                speed = 1.0
+
+            o_s_raw = sp.get("out_start_ms")
+            if o_s_raw is None:
+                o_s_raw = sp.get("output_start_ms")
+            o_e_raw = sp.get("out_end_ms")
+            if o_e_raw is None:
+                o_e_raw = sp.get("output_end_ms")
+
+            s_s_raw = sp.get("session_start_ms")
+            if s_s_raw is None:
+                s_s_raw = sp.get("source_start_ms")
+            if s_s_raw is None:
+                s_s_raw = sp.get("start_ms")
+            s_e_raw = sp.get("session_end_ms")
+            if s_e_raw is None:
+                s_e_raw = sp.get("source_end_ms")
+            if s_e_raw is None:
+                s_e_raw = sp.get("end_ms")
+
+            if o_s_raw is not None and o_e_raw is not None:
+                out_s = max(0, int(round(float(o_s_raw))))
+                out_e = max(out_s + 1, int(round(float(o_e_raw))))
+                out_cursor = out_e
+                sess_s = max(0, int(round(float(s_s_raw)))) if s_s_raw is not None else out_s
+                sess_e = (
+                    max(sess_s + 1, int(round(float(s_e_raw))))
+                    if s_e_raw is not None
+                    else (sess_s + max(1, int(round((out_e - out_s) * speed))))
+                )
+            elif s_s_raw is not None and s_e_raw is not None:
+                sess_s = max(0, int(round(float(s_s_raw))))
+                sess_e = max(sess_s + 1, int(round(float(s_e_raw))))
+                out_s = out_cursor
+                out_e = out_s + max(1, int(round((sess_e - sess_s) / speed)))
+                out_cursor = out_e
+            else:
+                continue
+
             spans.append(
                 {
                     "span_index": sp.get("span_index", idx),
@@ -981,6 +1022,48 @@ def _build_multicam_audio_spans(
                     "speed": speed,
                 }
             )
+
+    if not spans:
+        # 兜底：若 plan 未携带 source_spans，直接从 shots[].pieces[] 合并推导同轴音轨切窗
+        for sh in multicam_plan.get("shots") or []:
+            if not isinstance(sh, Mapping):
+                continue
+            for pc in sh.get("pieces") or []:
+                if not isinstance(pc, Mapping):
+                    continue
+                po_s = pc.get("output_start_ms")
+                po_e = pc.get("output_end_ms")
+                ss_s = pc.get("session_start_ms")
+                ss_e = pc.get("session_end_ms")
+                if po_s is None or po_e is None or ss_s is None or ss_e is None:
+                    continue
+                out_s = max(0, int(po_s))
+                out_e = max(0, int(po_e))
+                sess_s = max(0, int(ss_s))
+                sess_e = max(0, int(ss_e))
+                if out_e <= out_s or sess_e <= sess_s:
+                    continue
+                spd = float(pc.get("speed") or default_speed or 1.0)
+                if (
+                    spans
+                    and abs(float(spans[-1]["speed"]) - spd) <= 1e-5
+                    and int(spans[-1]["out_end_ms"]) == out_s
+                    and abs(int(spans[-1]["session_end_ms"]) - sess_s) <= 2
+                ):
+                    spans[-1]["out_end_ms"] = out_e
+                    spans[-1]["session_end_ms"] = sess_e
+                else:
+                    spans.append(
+                        {
+                            "span_index": len(spans),
+                            "out_start_ms": out_s,
+                            "out_end_ms": out_e,
+                            "session_start_ms": sess_s,
+                            "session_end_ms": sess_e,
+                            "speed": spd,
+                        }
+                    )
+
     if not spans:
         spans.append(
             {
@@ -1275,6 +1358,23 @@ def build_multicam_canonical_timeline(
                 "fps_den": fps_den,
                 "max_drift_residual_ms": round(max_drift_residual_ms, 4),
                 "sync_manifest_sha256": str(multicam_plan.get("sync_manifest_sha256") or ""),
+                "edit_sha256": str(multicam_plan.get("edit_sha256") or ""),
+                "plan_revision": int(multicam_plan.get("plan_revision", multicam_plan.get("revision", 1)) or 1),
+                "plan_version": int(
+                    multicam_plan.get(
+                        "plan_version",
+                        multicam_plan.get("plan_revision", multicam_plan.get("revision", 1)),
+                    )
+                    or 1
+                ),
+                "plan_sha256": str(multicam_plan.get("plan_sha256") or ""),
+                "plan_fingerprint": str(
+                    multicam_plan.get("plan_fingerprint") or multicam_plan.get("plan_sha256") or ""
+                ),
+                "filler_trim_applied": bool(
+                    isinstance(multicam_plan.get("x_filler_trim"), Mapping)
+                    and multicam_plan["x_filler_trim"].get("applied")
+                ),
             },
         },
     )

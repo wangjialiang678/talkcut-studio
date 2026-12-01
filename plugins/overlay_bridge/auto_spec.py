@@ -62,6 +62,8 @@ _LOW_VALUE_TRANSITION_RE = re.compile(
 )
 
 # 2 套可复用声明式重点强调动效形态模板（与 style_pack.BUILTIN_EMPHASIS_PRESETS 保持 1:1 契约一致）
+SUPPORTED_EMPHASIS_EVENT_KINDS: frozenset[str] = frozenset({"popIn", "slam"})
+
 DEFAULT_EMPHASIS_PRESETS: dict[str, dict[str, Any]] = {
     "liuqin-hook-burst": {
         "preset_id": "liuqin-hook-burst",
@@ -316,6 +318,52 @@ def _extract_overlay_config(effective_plan: Mapping[str, Any] | None) -> dict[st
         "typography": typography_block,
         "pacing": pacing_block,
     }
+
+
+def _resolve_validated_emphasis_preset(
+    preset_id: str,
+    emphasis_presets: Mapping[str, Mapping[str, Any]],
+    *,
+    field_path: str,
+    expected_event_kind: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """严格校验并解析 emphasis_preset：拒绝未定义引用、显式 null / <=0 数值、未实现或与规则不匹配的 event_kind。"""
+
+    pid = str(preset_id or "").strip()
+    if not pid or pid not in emphasis_presets:
+        raise ValueError(
+            f"{field_path}: 引用了未定义的 emphasis_preset {preset_id!r}，可用 {sorted(emphasis_presets)}"
+        )
+    raw_cfg = emphasis_presets[pid]
+    if not isinstance(raw_cfg, Mapping):
+        raise ValueError(f"{field_path} ({pid!r}): emphasis_preset 必须为对象 (dict)")
+    cfg = dict(raw_cfg)
+
+    ev_kind = cfg.get("event_kind")
+    if not isinstance(ev_kind, str) or ev_kind not in SUPPORTED_EMPHASIS_EVENT_KINDS:
+        raise ValueError(
+            f"{field_path} ({pid!r}).event_kind: 不支持的事件类型 {ev_kind!r}，"
+            f"执行器仅支持 {sorted(SUPPORTED_EMPHASIS_EVENT_KINDS)}"
+        )
+    if expected_event_kind is not None and ev_kind != expected_event_kind:
+        raise ValueError(
+            f"{field_path} ({pid!r}).event_kind: 与规则期望事件类型 {expected_event_kind!r} 不一致（实际为 {ev_kind!r}）"
+        )
+
+    for num_k in ("duration_s", "font_scale_ratio", "start_scale", "overshoot_scale", "end_scale", "stop_ms", "in_ms"):
+        if num_k in cfg:
+            raw_v = cfg[num_k]
+            if (
+                raw_v is None
+                or isinstance(raw_v, bool)
+                or not isinstance(raw_v, (int, float))
+                or float(raw_v) <= 0.0
+            ):
+                raise ValueError(
+                    f"{field_path} ({pid!r}).{num_k}: 必须为正有限数值（不允许 null 或 <= 0），实际为 {raw_v!r}"
+                )
+
+    return cfg, ev_kind
 
 
 def _is_kind_forbidden(kind: str, forbidden_norm: set[str], *, aliases: Sequence[str] = ()) -> bool:
@@ -797,8 +845,18 @@ def _extract_speakers(
     seen_keys: set[str] = set()
 
     def _add_speaker(raw: Mapping[str, Any], *, total_hint: int = 1) -> None:
-        name = str(raw.get("name") or raw.get("display_name") or raw.get("speaker_name") or "").strip()
-        if not name or name.lower() in ("unknown", "speaker", "speaker_0", "speaker_1"):
+        name = str(
+            raw.get("name")
+            or raw.get("display_name")
+            or raw.get("speaker_name")
+            or raw.get("label")
+            or ""
+        ).strip()
+        if (
+            not name
+            or name.lower() in ("unknown", "speaker", "speaker_0", "speaker_1")
+            or re.match(r"^(?:spk|speaker)[_-]?\d+$", name, re.IGNORECASE)
+        ):
             return
         sid = str(raw.get("speaker_id") or raw.get("id") or name).strip()
         dedup_key = name.lower()
@@ -879,42 +937,84 @@ def _load_multicam_shots_and_map(
     handoff: Mapping[str, Any],
     multicam_plan: Mapping[str, Any] | None = None,
     shots: Sequence[Mapping[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """提取多机位真实出镜镜头列表与 `speaker_camera_map`（自动兼容显式入参、handoff 内嵌与 x_multicam.multicam_plan_path）。"""
+) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], bool]:
+    """提取多机位真实出镜镜头列表、`speaker_camera_map`、显式 `cam_role_map` 与多机位上下文标志。
+
+    优先级：显式 `multicam_plan` > `handoff["multicam_plan"]` > `handoff["x_multicam"]["multicam_plan_path"]`。
+    """
 
     plan_obj: Mapping[str, Any] | None = None
+    is_multicam_context = False
     if isinstance(multicam_plan, Mapping):
         plan_obj = multicam_plan
+        is_multicam_context = True
     elif isinstance(handoff.get("multicam_plan"), Mapping):
         plan_obj = handoff["multicam_plan"]
+        is_multicam_context = True
     else:
-        x_mc = handoff.get("x_multicam") if isinstance(handoff.get("x_multicam"), Mapping) else {}
-        mc_path_raw = x_mc.get("multicam_plan_path")
-        if isinstance(mc_path_raw, str) and mc_path_raw.strip():
-            mc_path = Path(mc_path_raw).expanduser()
-            if mc_path.is_file():
-                try:
-                    loaded = json.loads(mc_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, Mapping):
-                        plan_obj = loaded
-                except (OSError, ValueError):
-                    plan_obj = None
+        x_mc = handoff.get("x_multicam") if isinstance(handoff.get("x_multicam"), Mapping) else None
+        if x_mc is not None:
+            is_multicam_context = True
+            mc_path_raw = x_mc.get("multicam_plan_path")
+            if isinstance(mc_path_raw, str) and mc_path_raw.strip():
+                mc_path = Path(mc_path_raw).expanduser()
+                if mc_path.is_file():
+                    try:
+                        loaded = json.loads(mc_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, Mapping):
+                            plan_obj = loaded
+                    except (OSError, ValueError):
+                        plan_obj = None
 
     speaker_cam_map: dict[str, str] = {}
-    if isinstance(plan_obj, Mapping) and isinstance(plan_obj.get("speaker_camera_map"), Mapping):
-        for k, v in plan_obj["speaker_camera_map"].items():
-            ks = str(k).strip()
-            vs = str(v).strip()
-            if ks and vs:
-                speaker_cam_map[ks] = vs
+    cam_role_map: dict[str, str] = {}
+    if isinstance(plan_obj, Mapping):
+        if isinstance(plan_obj.get("speaker_camera_map"), Mapping):
+            for k, v in plan_obj["speaker_camera_map"].items():
+                ks = str(k).strip()
+                vs = str(v).strip()
+                if ks and vs:
+                    speaker_cam_map[ks] = vs
+        for role_map_key in ("camera_roles", "angle_roles"):
+            rmap = plan_obj.get(role_map_key)
+            if isinstance(rmap, Mapping):
+                for cid, role in rmap.items():
+                    cs = str(cid).strip()
+                    rs = str(role or "").strip().lower()
+                    if cs and rs:
+                        cam_role_map[cs] = rs
+        for cams_key in ("cameras", "angles"):
+            cams_val = plan_obj.get(cams_key)
+            if isinstance(cams_val, Mapping):
+                for cid, cinfo in cams_val.items():
+                    if isinstance(cinfo, Mapping):
+                        cs = str(cinfo.get("camera_id") or cid).strip()
+                        rs = str(cinfo.get("angle_role") or cinfo.get("camera_role") or cinfo.get("role") or "").strip().lower()
+                        if cs and rs:
+                            cam_role_map[cs] = rs
+                        sp_bind = str(cinfo.get("speaker_id") or "").strip()
+                        if cs and sp_bind and sp_bind not in speaker_cam_map:
+                            speaker_cam_map[sp_bind] = cs
+            elif isinstance(cams_val, Sequence) and not isinstance(cams_val, (str, bytes)):
+                for cinfo in cams_val:
+                    if isinstance(cinfo, Mapping):
+                        cs = str(cinfo.get("camera_id") or cinfo.get("id") or cinfo.get("angle") or "").strip()
+                        rs = str(cinfo.get("angle_role") or cinfo.get("camera_role") or cinfo.get("role") or "").strip().lower()
+                        if cs and rs:
+                            cam_role_map[cs] = rs
+                        sp_bind = str(cinfo.get("speaker_id") or "").strip()
+                        if cs and sp_bind and sp_bind not in speaker_cam_map:
+                            speaker_cam_map[sp_bind] = cs
 
     raw_shots: Sequence[Any] = ()
     if isinstance(shots, Sequence) and not isinstance(shots, (str, bytes)) and len(shots) > 0:
         raw_shots = shots
+        is_multicam_context = True
     elif isinstance(plan_obj, Mapping) and isinstance(plan_obj.get("shots"), Sequence):
         raw_shots = plan_obj["shots"]
-    elif isinstance(handoff.get("shots"), Sequence):
+    elif isinstance(handoff.get("shots"), Sequence) and len(handoff["shots"]) > 0:
         raw_shots = handoff["shots"]
+        is_multicam_context = True
 
     parsed: list[dict[str, Any]] = []
     for sh in raw_shots:
@@ -929,6 +1029,9 @@ def _load_multicam_shots_and_map(
         sp_id = str(sh.get("speaker_id") or "").strip()
         active_sp_id = str(sh.get("active_speaker_id") or sh.get("speaker_id") or "").strip()
         cut_type = str(sh.get("cut_type") or "").strip().lower()
+        angle_role = str(sh.get("angle_role") or sh.get("camera_role") or sh.get("role") or "").strip().lower()
+        if cam_id and angle_role and cam_id not in cam_role_map:
+            cam_role_map[cam_id] = angle_role
         parsed.append(
             {
                 "start_ms": int(s_raw),
@@ -938,11 +1041,12 @@ def _load_multicam_shots_and_map(
                 "speaker_id": sp_id,
                 "active_speaker_id": active_sp_id,
                 "cut_type": cut_type,
+                "angle_role": angle_role,
             }
         )
 
     parsed.sort(key=lambda s: (s["start_ms"], s["end_ms"]))
-    return parsed, speaker_cam_map
+    return parsed, speaker_cam_map, cam_role_map, is_multicam_context
 
 
 def _normalize_speaker_id_keys(raw_id: str) -> set[str]:
@@ -959,14 +1063,35 @@ def _normalize_speaker_id_keys(raw_id: str) -> set[str]:
     return keys
 
 
+def _classify_speaker_role(speaker: Mapping[str, Any]) -> str | None:
+    """识别说话人的显式角色（host | guest | None），用于与显式 angle_role 对齐。"""
+
+    explicit_role = str(speaker.get("role") or "").strip().lower()
+    if explicit_role in ("host", "interviewer", "anchor"):
+        return "host"
+    if explicit_role in ("guest", "interviewee"):
+        return "guest"
+    role_text = " ".join(
+        str(speaker.get(k) or "") for k in ("role_badge", "role", "title", "org")
+    ).lower()
+    is_host = any(kw in role_text for kw in _HOST_ROLE_KEYWORDS)
+    if is_host:
+        return "host"
+    is_guest = any(kw in role_text for kw in _GUEST_ROLE_KEYWORDS)
+    if is_guest:
+        return "guest"
+    return None
+
+
 def _resolve_speaker_camera_id(
     speaker: Mapping[str, Any],
     *,
     speaker_cam_map: Mapping[str, str],
     available_cameras: Sequence[str],
     used_cameras: set[str],
+    cam_role_map: Mapping[str, str] | None = None,
 ) -> str | None:
-    """将嘉宾/主持人精准映射至其真实出镜机位 ID（绝不把大树名牌放到王佳梁机位）。"""
+    """将嘉宾/主持人精准映射至其真实出镜机位 ID（仅凭显式映射或显式 angle_role，绝不靠相机名子串瞎猜）。"""
 
     explicit_cam = str(speaker.get("camera_id") or "").strip()
     if explicit_cam:
@@ -981,34 +1106,21 @@ def _resolve_speaker_camera_id(
         if _normalize_speaker_id_keys(map_k) & sid_keys:
             return cam_id
 
-    # 按 host / guest 角色语义精准绑定单人机位
-    role_text = " ".join(
-        str(speaker.get(k) or "") for k in ("role_badge", "role", "title", "org", "speaker_id", "name")
-    ).lower()
-    is_host = any(kw in role_text for kw in _HOST_ROLE_KEYWORDS)
-    is_guest = any(kw in role_text for kw in _GUEST_ROLE_KEYWORDS) and not is_host
-
-    non_wide = [c for c in available_cameras if "wide" not in c.lower()]
-    pool = non_wide or list(available_cameras)
-    if is_host:
-        for cam in pool:
-            if "host" in cam.lower() or (name_l and name_l in cam.lower()):
+    # 仅消费显式声明的 angle_role（如 multicam_plan.cameras[*].angle_role 或 shots[*].angle_role），
+    # 严禁从 camera_id 字符串子串瞎猜归属，也严禁在缺少显式映射时盲配剩余机位。
+    sp_role = _classify_speaker_role(speaker)
+    if sp_role and isinstance(cam_role_map, Mapping):
+        for cam in available_cameras:
+            role_val = str(cam_role_map.get(cam) or "").strip().lower()
+            if not role_val or "wide" in role_val:
+                continue
+            if role_val == sp_role and cam not in used_cameras:
                 return cam
-    if is_guest:
-        for cam in pool:
-            if "guest" in cam.lower() or (name_l and name_l in cam.lower()):
+        for cam in available_cameras:
+            role_val = str(cam_role_map.get(cam) or "").strip().lower()
+            if role_val == sp_role and "wide" not in role_val:
                 return cam
 
-    # 直接匹配机位名包含人名/speaker_id
-    for cam in pool:
-        cam_l = cam.lower()
-        if any(k and k in cam_l for k in sid_keys):
-            return cam
-
-    # 若仅剩 1 台未占用的非全景单人机位且 speaker 角色明确不冲突，谨慎分配
-    remaining = [c for c in pool if c not in used_cameras]
-    if len(remaining) == 1 and not is_host and not is_guest:
-        return remaining[0]
     return None
 
 
@@ -1025,6 +1137,7 @@ def _pick_speaker_oncamera_window(
     cut_margin_ms: int = 250,
     entry_settle_ms: int = 250,
     min_first_shot_ms: int = 2600,
+    cam_role_map: Mapping[str, str] | None = None,
 ) -> tuple[int, int, str | None] | None:
     """在真实出镜机位的单个连续镜头内安排人物名牌（首镜自适应优先，严守单镜不跨切、绝不张冠李戴）。
 
@@ -1048,22 +1161,30 @@ def _pick_speaker_oncamera_window(
         speaker_cam_map=speaker_cam_map,
         available_cameras=available_cams,
         used_cameras=used_cameras,
+        cam_role_map=cam_role_map,
     )
     sp_name_l = str(speaker.get("name") or "").strip().lower()
     sp_id_keys = _normalize_speaker_id_keys(str(speaker.get("speaker_id") or ""))
+    sp_role = _classify_speaker_role(speaker)
 
     def _shot_matches(sh: Mapping[str, Any]) -> bool:
         cid = str(sh.get("camera_id") or "").strip()
+        cut_t = str(sh.get("cut_type") or "").lower()
+        sh_role = str(sh.get("angle_role") or "").strip().lower()
+        if "wide" in cut_t or "wide" in sh_role:
+            return False
         if target_cam:
-            if cid != target_cam:
-                return False
-            # 跳过全景双人/结尾全景，优先单人近景出镜
-            if "wide" in str(sh.get("cut_type") or "").lower() and "wide" not in target_cam.lower():
-                return False
-            return True
+            return cid == target_cam
+        # 无显式 speaker_camera_map 时，仅接受镜头本身显式标注的 speaker_id / speaker 姓名 / angle_role
         sh_sp = str(sh.get("speaker") or "").strip().lower()
         sh_sid = _normalize_speaker_id_keys(str(sh.get("speaker_id") or ""))
-        return bool((sp_name_l and sh_sp == sp_name_l) or (sp_id_keys and (sh_sid & sp_id_keys)))
+        if sp_name_l and sh_sp == sp_name_l:
+            return True
+        if sp_id_keys and (sh_sid & sp_id_keys):
+            return True
+        if sp_role and sh_role == sp_role:
+            return True
+        return False
 
     def _is_own_speaking_shot(sh: Mapping[str, Any]) -> bool:
         cut_type = str(sh.get("cut_type") or "").lower()
@@ -1366,8 +1487,10 @@ def _pick_opening_pop_candidates(
                     slot_span = max(2000, body_start_ms // max(1, max_count))
                     s_ms = min(body_start_ms - 1800, 600 + idx * slot_span)
                 s_ms = max(300, int(s_ms))
-                e_ms = int(e_ms) if isinstance(e_ms, int) and e_ms > s_ms else min(body_start_ms - 150, s_ms + 2200)
-                if e_ms > s_ms + 400 and s_ms < body_start_ms:
+                opening_ceiling = max(0, body_start_ms - 150) if body_start_ms > 0 else (s_ms + 2200)
+                raw_e = int(e_ms) if isinstance(e_ms, int) and e_ms > s_ms else (s_ms + 2200)
+                e_ms = min(raw_e, opening_ceiling)
+                if e_ms >= s_ms + 500 and s_ms < opening_ceiling:
                     picked.append(
                         {
                             "text": txt,
@@ -1902,11 +2025,30 @@ def auto_plan_overlay_spec(
         if f and f not in dedup_fonts:
             dedup_fonts.append(f)
 
-    safe_zone = (
-        {"top_px": 168, "bottom_px": 290, "left_px": 64, "right_px": 160}
-        if is_portrait
-        else {"top_px": 32, "bottom_px": 92, "left_px": 96, "right_px": 96}
-    )
+    scale_x = cw / (1080.0 if is_portrait else 1920.0)
+    scale_y = ch / (1920.0 if is_portrait else 1080.0)
+    scale_min = min(scale_x, scale_y)
+
+    if is_portrait:
+        if cw == 1080 and ch == 1920:
+            safe_zone = {"top_px": 168, "bottom_px": 290, "left_px": 64, "right_px": 160}
+        else:
+            safe_zone = {
+                "top_px": _even(168 * scale_y),
+                "bottom_px": _even(290 * scale_y),
+                "left_px": max(_even(64 * scale_x), _even(cw * 0.05)),
+                "right_px": max(_even(160 * scale_x), cw - _even(cw * 0.85)),
+            }
+    else:
+        if cw == 1920 and ch == 1080:
+            safe_zone = {"top_px": 32, "bottom_px": 92, "left_px": 96, "right_px": 96}
+        else:
+            safe_zone = {
+                "top_px": _even(32 * scale_y),
+                "bottom_px": _even(92 * scale_y),
+                "left_px": _even(96 * scale_x),
+                "right_px": _even(96 * scale_x),
+            }
 
     raw_pref = str(backend_preferred or "auto").strip().lower()
     if raw_pref not in {"auto", "rk", "hyperframes"}:
@@ -1994,11 +2136,20 @@ def auto_plan_overlay_spec(
             fade_out_ms = int(ft_rule.get("fade_out_ms", 420))
 
             if is_portrait:
-                # 9:16 严格在 x∈[64, 912] (0.05..0.85)，y=264..492（严格避开 y<=232 朝白金色章节条及衬条，留 32px 呼吸间距）
-                rx, ry, rw, rh, radius = 72, CHAPTER_NAV_CLEARANCE_Y_PORTRAIT, 820, 228, 20
+                # 9:16 严格在 x∈[0.05, 0.85] 安全区，按画布比例自适应（1080p 保持 x=72, y=264, w=820, h=228）
+                rx = _even(72 * scale_x)
+                ry = _even(CHAPTER_NAV_CLEARANCE_Y_PORTRAIT * scale_y)
+                max_title_x2 = min(_even(cw * 0.85), cw - safe_zone["right_px"])
+                rw = min(_even(820 * scale_x), max(160, max_title_x2 - rx))
+                rh = _even(228 * scale_y)
+                radius = max(10, int(round(20 * scale_min)))
             else:
-                # 16:9 严格在 x∈[96, 1824]，y=136..340（严格避开 y<=120 朝白章节进度条区，留 48px 呼吸间距）
-                rx, ry, rw, rh, radius = 112, CHAPTER_NAV_CLEARANCE_Y_LANDSCAPE, 820, 204, 18
+                # 16:9 按画布比例自适应（1080p 保持 x=112, y=136, w=820, h=204）
+                rx = _even(112 * scale_x)
+                ry = _even(CHAPTER_NAV_CLEARANCE_Y_LANDSCAPE * scale_y)
+                rw = min(_even(820 * scale_x), max(160, cw - safe_zone["right_px"] - rx))
+                rh = _even(204 * scale_y)
+                radius = max(10, int(round(18 * scale_min)))
 
             ev_id = "ov_frosted_title_01"
             region = None
@@ -2077,18 +2228,339 @@ def auto_plan_overlay_spec(
             title_window = (ft_start, ft_end)
             busy_for_slam.append((ft_start, ft_end))
 
-    # ===== 2. S4 胸口真毛玻璃嘉宾名牌（lowerThird，严格绑定真实出镜机位，1:1 对标 ref_fx_benchmark_1x2 右图） =====
+    def _build_liuqin_hook_burst_event(
+        ev_id: str,
+        cand: Mapping[str, Any],
+        *,
+        preset_id: str,
+        preset_cfg: Mapping[str, Any],
+        accent_override: str,
+        start_ms_override: int | None = None,
+        end_ms_override: int | None = None,
+    ) -> dict[str, Any]:
+        eff_accent = str(accent_override or preset_cfg.get("accent_color") or "#2EC9F3")
+        px = cw // 2
+        base_py = int(preset_cfg.get("y_9_16", 1080) if is_portrait else preset_cfg.get("y_16_9", 600))
+        py = int(round(base_py * scale_y))
+        pw = _even((756 if is_portrait else 1240) * scale_x)
+        if is_portrait:
+            max_half_w = min(px - safe_zone["left_px"], cw - safe_zone["right_px"] - px)
+            if max_half_w > 80:
+                pw = min(pw, _even(max_half_w * 2))
+        ph = _even((340 if is_portrait else 280) * scale_y)
+        burst_fs = _calc_burst_font_size(
+            str(cand["text"]),
+            is_portrait=is_portrait,
+            preset=preset_cfg,
+            typography=typography,
+        )
+        if abs(scale_min - 1.0) > 0.01:
+            burst_fs = max(48, int(round(burst_fs * scale_min)))
+        highlights = ensure_valid_highlights(
+            str(cand["text"]),
+            cand.get("highlights"),
+            accent_color=eff_accent,
+        )
+        in_ms = int(preset_cfg.get("in_ms", 150))
+        stagger_offset = int(
+            round(
+                (
+                    preset_cfg.get("stagger_offset_x_9_16", 44)
+                    if is_portrait
+                    else preset_cfg.get("stagger_offset_x_16_9", 56)
+                )
+                * scale_x
+            )
+        )
+        fs_range = list(
+            preset_cfg.get("font_size_9_16_range", [136, 152])
+            if is_portrait
+            else preset_cfg.get("font_size_16_9_range", [104, 118])
+        )
+        s_val = int(start_ms_override if start_ms_override is not None else cand["start_ms"])
+        e_val = int(end_ms_override if end_ms_override is not None else cand["end_ms"])
+        return {
+            "event_id": ev_id,
+            "kind": "popIn",
+            "origin": "video-polish",
+            "renderer_track": "overlay_alpha",
+            "section": "opening",
+            "start_ms": s_val,
+            "end_ms": e_val,
+            "z_index": 26,
+            "suppress_ass": bool(preset_cfg.get("suppress_ass", True)),
+            "position": {"x": px, "y": py, "anchor": "center", "safe_zone_clamped": True},
+            "size": {"width": pw, "height": ph},
+            "motion": {
+                "in_preset": "popIn",
+                "out_preset": "fade",
+                "in_ms": in_ms,
+                "out_ms": 110,
+                "easing": "spring",
+                "spring_config": {"damping": 16, "stiffness": 320, "mass": 0.7},
+            },
+            "style": {
+                "color": str(preset_cfg.get("color") or "#FFFFFF"),
+                "accent_color": eff_accent,
+                "font_family": str(preset_cfg.get("font_family") or title_font),
+                "font_weight": int(preset_cfg.get("font_weight", 900)),
+                "stroke_width": int(preset_cfg.get("stroke_width", 0)),
+                "font_size": burst_fs,
+            },
+            "payload": {
+                "text": str(cand["text"]),
+                "highlights": highlights,
+                "role": "opening_hook",
+                "emphasis_preset": preset_id,
+                "craft_style": str(preset_cfg.get("craft_style") or "liuqin_hook_burst"),
+                "staggered_diagonal": bool(preset_cfg.get("staggered_diagonal", True)),
+                "stagger_min_chars": int(preset_cfg.get("stagger_min_chars", 7)),
+                "stagger_max_chars": int(preset_cfg.get("stagger_max_chars", 14)),
+                "stagger_offset_x": stagger_offset,
+                "font_size_range": fs_range,
+                "color": str(preset_cfg.get("color") or "#FFFFFF"),
+                "accent_color": eff_accent,
+                "accent_glow": str(preset_cfg.get("accent_glow") or "0 0 28px rgba(46,201,243,0.48)"),
+                "text_shadow": str(preset_cfg.get("text_shadow") or "0 8px 26px rgba(0,0,0,0.88)"),
+                "start_scale": float(preset_cfg.get("start_scale", 1.35)),
+                "overshoot_scale": float(preset_cfg.get("overshoot_scale", 0.97)),
+                "end_scale": float(preset_cfg.get("end_scale", 1.0)),
+                "in_ms": in_ms,
+                "shimmer_sweep": bool(preset_cfg.get("shimmer_sweep", True)),
+            },
+        }
+
+    def _build_gold_seal_slam_event(
+        ev_id: str,
+        *,
+        text: str,
+        start_ms: int,
+        end_ms: int,
+        section: str,
+        preset_id: str,
+        preset_cfg: Mapping[str, Any],
+        text_color: str,
+        border_color: str,
+        lead_in_text: str | None = None,
+        subtext: str | None = None,
+        suppress_ass: bool = False,
+        role: str | None = None,
+    ) -> dict[str, Any]:
+        sx = cw // 2
+        base_sy = int(preset_cfg.get("y_9_16", 1136) if is_portrait else preset_cfg.get("y_16_9", 660))
+        sy = int(round(base_sy * scale_y))
+        sw = _even((756 if is_portrait else 880) * scale_x)
+        if is_portrait:
+            max_half_w = min(sx - safe_zone["left_px"], cw - safe_zone["right_px"] - sx)
+            if max_half_w > 80:
+                sw = min(sw, _even(max_half_w * 2))
+        base_sh = 250 if (is_portrait and lead_in_text) else (212 if is_portrait else 220)
+        sh = _even(base_sh * scale_y)
+        slam_fs = _calc_slam_font_size(text, is_portrait=is_portrait)
+        if abs(scale_min - 1.0) > 0.01:
+            slam_fs = max(36, int(round(slam_fs * scale_min)))
+        stop_ms = int(preset_cfg.get("stop_ms", 170))
+        payload_obj: dict[str, Any] = {
+            "text": text,
+            "lead_in_text": lead_in_text,
+            "lead_text": lead_in_text,
+            "subtext": subtext,
+            "emphasis_preset": preset_id,
+            "craft_style": str(preset_cfg.get("craft_style") or "s3_gold_stamp"),
+            "double_gold_frame": bool(preset_cfg.get("double_gold_frame", True)),
+            "tilt_deg": float(preset_cfg.get("tilt_deg", -2.0)),
+            "entrance": "sweep",
+            "orientation": "horizontal",
+            "start_scale": float(preset_cfg.get("start_scale", 1.72)),
+            "overshoot_scale": float(preset_cfg.get("overshoot_scale", 0.95)),
+            "end_scale": float(preset_cfg.get("end_scale", 1.0)),
+            "stop_ms": stop_ms,
+            "motion_blur_px": 3.0,
+            "gold_sheen": bool(preset_cfg.get("gold_sheen", True)),
+            "shockwave": bool(preset_cfg.get("shockwave", True)),
+            "micro_shake": bool(preset_cfg.get("micro_shake", True)),
+            "color": text_color,
+            "border_color": border_color,
+            "lead_in_color": str(preset_cfg.get("lead_in_color") or "rgba(250,246,238,0.95)"),
+        }
+        if role:
+            payload_obj["role"] = role
+        return {
+            "event_id": ev_id,
+            "kind": "slam",
+            "origin": "video-polish",
+            "renderer_track": "overlay_alpha",
+            "section": section,
+            "start_ms": int(start_ms),
+            "end_ms": int(end_ms),
+            "z_index": 28,
+            "suppress_ass": bool(suppress_ass),
+            "position": {"x": sx, "y": sy, "anchor": "center", "safe_zone_clamped": True},
+            "size": {"width": sw, "height": sh},
+            "motion": {
+                "in_preset": "slam",
+                "out_preset": "fade",
+                "in_ms": stop_ms,
+                "out_ms": 260,
+                "easing": "slam_stop",
+                "spring_config": None,
+            },
+            "style": {
+                "color": text_color,
+                "accent_color": border_color,
+                "font_family": str(preset_cfg.get("font_family") or title_font),
+                "font_size": slam_fs,
+            },
+            "payload": payload_obj,
+        }
+
+    # ===== 2. 冷开场重点强调动效（先于 S4 名牌排程，严禁压入正文首镜，确保与 S4 留足 >=150ms 安全间隙） =====
+    pop_rule = rules.get("opening_hook_pop") or {}
+    pop_kind = str(pop_rule.get("event_type") or "popIn").strip()
+    if pop_kind not in SUPPORTED_EMPHASIS_EVENT_KINDS:
+        raise ValueError(
+            f"overlay.auto_overlay_rules.opening_hook_pop.event_type: 不支持的事件类型 {pop_kind!r}，"
+            f"执行器仅支持 {sorted(SUPPORTED_EMPHASIS_EVENT_KINDS)}"
+        )
+    slam_rule = rules.get("body_keypoint_slam") or {}
+    slam_kind = str(slam_rule.get("event_type") or "slam").strip()
+    if slam_kind != "slam":
+        raise ValueError(
+            f"overlay.auto_overlay_rules.body_keypoint_slam.event_type: 规则槽位仅允许 'slam'，实际为 {slam_kind!r}"
+        )
+    raw_slam_col = str(slam_rule.get("accent_color") or "").strip()
+    slam_preset_id_default = str(slam_rule.get("preset") or "gold-seal-slam").strip()
+    gold_preset_default, slam_preset_event_kind = _resolve_validated_emphasis_preset(
+        slam_preset_id_default,
+        emphasis_presets,
+        field_path="overlay.auto_overlay_rules.body_keypoint_slam.preset",
+        expected_event_kind=slam_kind,
+    )
+    slam_text_color = (
+        str(gold_preset_default.get("color") or "#F5D67B")
+        if raw_slam_col.upper() in {"", "#F5C451"}
+        else raw_slam_col
+    )
+    slam_border_color = str(slam_rule.get("border_color") or gold_preset_default.get("border_color") or "#E7C86F")
+
+    if opening_hook_presets:
+        for hp_idx, hp_id in enumerate(opening_hook_presets):
+            _resolve_validated_emphasis_preset(
+                hp_id,
+                emphasis_presets,
+                field_path=f"overlay.opening_hook_presets[{hp_idx}]",
+            )
+
+    opening_windows: list[tuple[int, int]] = []
+    if pop_rule.get("enabled", True) and not _is_kind_forbidden(pop_kind, forbidden_norm, aliases=("opening_hook_pop",)):
+        raw_pop_accent = str(pop_rule.get("accent_color") or "").strip()
+        hook_accent = "#2EC9F3" if raw_pop_accent.upper() in {"", "#24CDFB"} else raw_pop_accent
+        pop_max = max(0, int(pop_rule.get("max_count", 2)))
+        pop_cands = _pick_opening_pop_candidates(
+            handoff,
+            copy_sheet,
+            body_start_ms=resolved_body_start,
+            max_count=pop_max,
+            max_chars=14,
+        )
+        default_hook_preset_id = str(pop_rule.get("preset") or "liuqin-hook-burst").strip()
+        _resolve_validated_emphasis_preset(
+            default_hook_preset_id,
+            emphasis_presets,
+            field_path="overlay.auto_overlay_rules.opening_hook_pop.preset",
+            expected_event_kind=pop_kind,
+        )
+        opening_ceiling = max(0, resolved_body_start - 150) if resolved_body_start > 0 else dur_ms
+
+        for idx, cand in enumerate(pop_cands, start=1):
+            # 按候选显式 preset > overlay.opening_hook_presets[idx-1] > pop_rule.preset 决定形态模板
+            chosen_preset_id = str(cand.get("preset") or "").strip()
+            if not chosen_preset_id:
+                if opening_hook_presets:
+                    chosen_preset_id = opening_hook_presets[min(idx - 1, len(opening_hook_presets) - 1)]
+                else:
+                    chosen_preset_id = default_hook_preset_id
+            preset_cfg, preset_event_kind = _resolve_validated_emphasis_preset(
+                chosen_preset_id,
+                emphasis_presets,
+                field_path=f"opening_hook[{idx - 1}].preset",
+            )
+
+            s_open = int(cand["start_ms"])
+            if preset_event_kind == "slam":
+                if _is_kind_forbidden("slam", forbidden_norm, aliases=("gold-seal-slam",)):
+                    continue
+                # 开场重磅核心结论使用 gold-seal-slam（严格单行 ≤8 字 + 上方银白引导句 lead_in_text + 静默下方字幕）
+                raw_hook_text = str(cand["text"])
+                slam_text = (
+                    raw_hook_text
+                    if len(raw_hook_text) <= 8
+                    else (_extract_clean_punch_phrase(raw_hook_text, min_chars=3, max_chars=8, allow_verbatim=True) or _trim_chars(raw_hook_text, 8))
+                )
+                lead_in = _extract_lead_in_text(
+                    slam_text,
+                    s_open,
+                    segments,
+                    explicit_lead=cand.get("lead_in_text"),
+                    current_seg_text=cand.get("source_text") or raw_hook_text,
+                )
+                hold_open_ms = int(round(float(preset_cfg.get("duration_s", 2.4)) * 1000))
+                # 严禁压入正文首镜：硬封顶在 resolved_body_start - 150ms 之前
+                e_open = min(max(int(cand["end_ms"]), s_open + hold_open_ms), opening_ceiling)
+                if e_open - s_open < 500:
+                    continue
+                events.append(
+                    _build_gold_seal_slam_event(
+                        f"ov_hook_slam_{idx:02d}",
+                        text=slam_text,
+                        start_ms=s_open,
+                        end_ms=e_open,
+                        section="opening",
+                        preset_id=chosen_preset_id,
+                        preset_cfg=preset_cfg,
+                        text_color=str(preset_cfg.get("color") or slam_text_color),
+                        border_color=str(preset_cfg.get("border_color") or slam_border_color),
+                        lead_in_text=lead_in,
+                        suppress_ass=True,
+                        role="opening_hook",
+                    )
+                )
+                opening_windows.append((s_open, e_open))
+                busy_for_slam.append((s_open, e_open))
+            elif preset_event_kind == "popIn":
+                e_open = min(int(cand["end_ms"]), opening_ceiling)
+                if e_open - s_open < 500:
+                    continue
+                events.append(
+                    _build_liuqin_hook_burst_event(
+                        f"ov_hook_pop_{idx:02d}",
+                        cand,
+                        preset_id=chosen_preset_id,
+                        preset_cfg=preset_cfg,
+                        accent_override=hook_accent,
+                        start_ms_override=s_open,
+                        end_ms_override=e_open,
+                    )
+                )
+                opening_windows.append((s_open, e_open))
+                busy_for_slam.append((s_open, e_open))
+            else:
+                raise ValueError(
+                    f"opening_hook[{idx - 1}].preset ({chosen_preset_id!r}): 不支持的 event_kind={preset_event_kind!r}"
+                )
+
+    # ===== 3. S4 胸口真毛玻璃嘉宾名牌（lowerThird，严格绑定真实出镜机位，支持任意画幅按比例缩放，严禁与开场卡重叠） =====
     lt_rule = rules.get("lower_third") or {}
     if lt_rule.get("enabled", True) and not _is_kind_forbidden("lowerThird", forbidden_norm, aliases=("lower_third",)):
         speakers = _extract_speakers(handoff, copy_sheet, brand_profile)
-        mc_shots, speaker_cam_map = _load_multicam_shots_and_map(
+        mc_shots, speaker_cam_map, cam_role_map, is_multicam_context = _load_multicam_shots_and_map(
             handoff, multicam_plan=multicam_plan, shots=shots
         )
         max_per_speaker = max(1, int(lt_rule.get("max_per_speaker", 1)))
         hold_ms = max(2000, int(round(float(lt_rule.get("duration_s", 5.5)) * 1000)))
         use_frosted = bool(lt_rule.get("frosted_backdrop", True))
         raw_y_ratio = float(lt_rule.get("y_ratio", 0.60))
-        # 严格落在人脸下方胸口衣领安全区（9:16 y≈0.544..0.654 -> y=1044..1256，与 88px 双行字幕顶边 y=1290 留 ≥34px 净空）
+        # 严格落在人脸下方胸口衣领安全区（9:16 y≈0.544..0.654 -> 1080p 下 y=1044..1256，与 88px 双行字幕顶边 y=1290 留 ≥34px 净空）
         y_ratio = max(0.54, min(0.58, raw_y_ratio))
         blur_sigma = float(lt_rule.get("blur_sigma", 14.0))
         tint_hex, tint_alpha = parse_tint_color(
@@ -2102,21 +2574,24 @@ def auto_plan_overlay_spec(
         fade_out_ms = int(lt_rule.get("fade_out_ms", 420))
 
         if is_portrait:
-            # 9:16 拍板坐标：x=64, w=852 (x2=916<=918 避右侧按钮且 visual_qc 0 WARN), y=1044, h=212 (1044..1256 零重叠 88px 双行字幕)
-            lx = 64
-            lw = 852
-            lh = 212
-            ly = 1044
-            l_radius = 14
-            glass_offset_x = 18  # 左侧 3px 暖金竖杠 + 14px 呼吸间距，毛玻璃精准对齐右侧圆角玻璃卡片
+            # 9:16 按画布宽高自适应缩放（1080×1920 保持 x=64, w=852, y=1044, h=212；720×1280 等比缩放并严守 x_max<=0.85）
+            lx = _even(64 * scale_x)
+            max_lt_x2 = min(_even(cw * 0.85), cw - safe_zone["right_px"])
+            lw = min(_even(852 * scale_x), max(120, max_lt_x2 - lx))
+            lh = _even(212 * scale_y)
+            ly = _even(1044 * scale_y)
+            l_radius = max(8, int(round(14 * scale_min)))
+            glass_offset_x = max(8, _even(18 * scale_x))
+            lt_font_size = max(28, int(round(66 * scale_min)))
         else:
-            # 16:9 左下胸口安全区（x=96, y=700..880, w=760, h=180）
-            lx = 96
-            lw = 760
-            lh = 180
-            ly = 700
-            l_radius = 14
-            glass_offset_x = 16
+            # 16:9 左下胸口安全区（1920×1080 保持 x=96, y=700, w=760, h=180；非 1080p 等比缩放）
+            lx = _even(96 * scale_x)
+            lw = min(_even(760 * scale_x), max(120, cw - safe_zone["right_px"] - lx))
+            lh = _even(180 * scale_y)
+            ly = _even(700 * scale_y)
+            l_radius = max(8, int(round(14 * scale_min)))
+            glass_offset_x = max(8, _even(16 * scale_x))
+            lt_font_size = max(24, int(round(54 * scale_min)))
 
         placed_lt_windows: list[tuple[int, int]] = []
         used_cameras: set[str] = set()
@@ -2124,18 +2599,24 @@ def auto_plan_overlay_spec(
         lt_entry_settle_ms = max(0, int(lt_rule.get("entry_settle_ms", 250)))
         lt_cut_margin_ms = max(0, int(lt_rule.get("cut_margin_ms", 250)))
         lt_min_first_shot_ms = max(1500, int(round(float(lt_rule.get("min_first_shot_s", 2.6)) * 1000)))
+        latest_opening_end = max((oe for _, oe in opening_windows), default=0)
         min_lt_start = (
             (title_window[1] + 600)
             if title_window is not None
             else (resolved_body_start + lt_entry_settle_ms)
         )
+        if latest_opening_end > 0:
+            min_lt_start = max(min_lt_start, latest_opening_end + 150)
 
         for sp_idx, sp in enumerate(speakers[:3]):
             if max_per_speaker <= 0:
                 break
             bound_cam: str | None = None
-            if mc_shots:
-                blocked = list(broll_busy_windows) + list(placed_lt_windows)
+            if is_multicam_context:
+                if not mc_shots:
+                    # 多机位上下文缺失有效镜头表时，严禁退回发言时间盲挂 S4 名牌
+                    continue
+                blocked = list(broll_busy_windows) + list(placed_lt_windows) + list(opening_windows)
                 if title_window is not None:
                     blocked.append(title_window)
                 picked_win = _pick_speaker_oncamera_window(
@@ -2150,9 +2631,10 @@ def auto_plan_overlay_spec(
                     cut_margin_ms=lt_cut_margin_ms,
                     entry_settle_ms=lt_entry_settle_ms,
                     min_first_shot_ms=lt_min_first_shot_ms,
+                    cam_role_map=cam_role_map,
                 )
                 if picked_win is None:
-                    # 有多机位表但未找到该人物安全单镜时绝不张冠李戴挂到别人画面上
+                    # 未确认本人出镜镜头时绝不乱挂 S4 名牌
                     continue
                 raw_start, lt_end, bound_cam = picked_win
                 if bound_cam:
@@ -2160,6 +2642,8 @@ def auto_plan_overlay_spec(
             else:
                 default_ms = min_lt_start + sp_idx * (hold_ms + 2200)
                 raw_start = _find_speaker_first_ms(sp, segments, body_start_ms=resolved_body_start, fallback_ms=default_ms)
+                if latest_opening_end > 0 and raw_start < latest_opening_end + 150:
+                    raw_start = latest_opening_end + 150
                 if title_window is not None and raw_start < title_window[1] + 600:
                     raw_start = title_window[1] + 800
                 for ps, pe in placed_lt_windows:
@@ -2224,7 +2708,7 @@ def auto_plan_overlay_spec(
                 "style": {
                     "color": "#FAF6EE",
                     "accent_color": "#E7C86F",
-                    "font_size": 66 if is_portrait else 54,
+                    "font_size": lt_font_size,
                     "font_family": title_font,
                 },
                 "payload": {
@@ -2254,259 +2738,20 @@ def auto_plan_overlay_spec(
             placed_lt_windows.append((raw_start, lt_end))
             busy_for_slam.append((raw_start, lt_end))
 
-    def _build_liuqin_hook_burst_event(
-        ev_id: str,
-        cand: Mapping[str, Any],
-        *,
-        preset_id: str,
-        preset_cfg: Mapping[str, Any],
-        accent_override: str,
-    ) -> dict[str, Any]:
-        eff_accent = str(accent_override or preset_cfg.get("accent_color") or "#2EC9F3")
-        px = 540 if is_portrait else (cw // 2)
-        py = int(preset_cfg.get("y_9_16", 1080) if is_portrait else preset_cfg.get("y_16_9", 600))
-        pw = 756 if is_portrait else 1240
-        ph = 340 if is_portrait else 280
-        burst_fs = _calc_burst_font_size(
-            str(cand["text"]),
-            is_portrait=is_portrait,
-            preset=preset_cfg,
-            typography=typography,
-        )
-        highlights = ensure_valid_highlights(
-            str(cand["text"]),
-            cand.get("highlights"),
-            accent_color=eff_accent,
-        )
-        in_ms = int(preset_cfg.get("in_ms", 150))
-        stagger_offset = int(
-            preset_cfg.get("stagger_offset_x_9_16", 44)
-            if is_portrait
-            else preset_cfg.get("stagger_offset_x_16_9", 56)
-        )
-        fs_range = list(
-            preset_cfg.get("font_size_9_16_range", [136, 152])
-            if is_portrait
-            else preset_cfg.get("font_size_16_9_range", [104, 118])
-        )
-        return {
-            "event_id": ev_id,
-            "kind": "popIn",
-            "origin": "video-polish",
-            "renderer_track": "overlay_alpha",
-            "section": "opening",
-            "start_ms": int(cand["start_ms"]),
-            "end_ms": int(cand["end_ms"]),
-            "z_index": 26,
-            "suppress_ass": bool(preset_cfg.get("suppress_ass", True)),
-            "position": {"x": px, "y": py, "anchor": "center", "safe_zone_clamped": True},
-            "size": {"width": pw, "height": ph},
-            "motion": {
-                "in_preset": "popIn",
-                "out_preset": "fade",
-                "in_ms": in_ms,
-                "out_ms": 110,
-                "easing": "spring",
-                "spring_config": {"damping": 16, "stiffness": 320, "mass": 0.7},
-            },
-            "style": {
-                "color": str(preset_cfg.get("color") or "#FFFFFF"),
-                "accent_color": eff_accent,
-                "font_family": str(preset_cfg.get("font_family") or title_font),
-                "font_weight": int(preset_cfg.get("font_weight", 900)),
-                "stroke_width": int(preset_cfg.get("stroke_width", 0)),
-                "font_size": burst_fs,
-            },
-            "payload": {
-                "text": str(cand["text"]),
-                "highlights": highlights,
-                "role": "opening_hook",
-                "emphasis_preset": preset_id,
-                "craft_style": str(preset_cfg.get("craft_style") or "liuqin_hook_burst"),
-                "staggered_diagonal": bool(preset_cfg.get("staggered_diagonal", True)),
-                "stagger_min_chars": int(preset_cfg.get("stagger_min_chars", 7)),
-                "stagger_max_chars": int(preset_cfg.get("stagger_max_chars", 14)),
-                "stagger_offset_x": stagger_offset,
-                "font_size_range": fs_range,
-                "color": str(preset_cfg.get("color") or "#FFFFFF"),
-                "accent_color": eff_accent,
-                "accent_glow": str(preset_cfg.get("accent_glow") or "0 0 28px rgba(46,201,243,0.48)"),
-                "text_shadow": str(preset_cfg.get("text_shadow") or "0 8px 26px rgba(0,0,0,0.88)"),
-                "start_scale": float(preset_cfg.get("start_scale", 1.35)),
-                "overshoot_scale": float(preset_cfg.get("overshoot_scale", 0.97)),
-                "end_scale": float(preset_cfg.get("end_scale", 1.0)),
-                "in_ms": in_ms,
-                "shimmer_sweep": bool(preset_cfg.get("shimmer_sweep", True)),
-            },
-        }
-
-    def _build_gold_seal_slam_event(
-        ev_id: str,
-        *,
-        text: str,
-        start_ms: int,
-        end_ms: int,
-        section: str,
-        preset_id: str,
-        preset_cfg: Mapping[str, Any],
-        text_color: str,
-        border_color: str,
-        lead_in_text: str | None = None,
-        subtext: str | None = None,
-        suppress_ass: bool = False,
-        role: str | None = None,
-    ) -> dict[str, Any]:
-        sx = 540 if is_portrait else (cw // 2)
-        sy = int(preset_cfg.get("y_9_16", 1136) if is_portrait else preset_cfg.get("y_16_9", 660))
-        sw = 756 if is_portrait else 880
-        sh = 250 if (is_portrait and lead_in_text) else (212 if is_portrait else 220)
-        slam_fs = _calc_slam_font_size(text, is_portrait=is_portrait)
-        stop_ms = int(preset_cfg.get("stop_ms", 170))
-        payload_obj: dict[str, Any] = {
-            "text": text,
-            "lead_in_text": lead_in_text,
-            "lead_text": lead_in_text,
-            "subtext": subtext,
-            "emphasis_preset": preset_id,
-            "craft_style": str(preset_cfg.get("craft_style") or "s3_gold_stamp"),
-            "double_gold_frame": bool(preset_cfg.get("double_gold_frame", True)),
-            "tilt_deg": float(preset_cfg.get("tilt_deg", -2.0)),
-            "entrance": "sweep",
-            "orientation": "horizontal",
-            "start_scale": float(preset_cfg.get("start_scale", 1.72)),
-            "overshoot_scale": float(preset_cfg.get("overshoot_scale", 0.95)),
-            "end_scale": float(preset_cfg.get("end_scale", 1.0)),
-            "stop_ms": stop_ms,
-            "motion_blur_px": 3.0,
-            "gold_sheen": bool(preset_cfg.get("gold_sheen", True)),
-            "shockwave": bool(preset_cfg.get("shockwave", True)),
-            "micro_shake": bool(preset_cfg.get("micro_shake", True)),
-            "color": text_color,
-            "border_color": border_color,
-            "lead_in_color": str(preset_cfg.get("lead_in_color") or "rgba(250,246,238,0.95)"),
-        }
-        if role:
-            payload_obj["role"] = role
-        return {
-            "event_id": ev_id,
-            "kind": "slam",
-            "origin": "video-polish",
-            "renderer_track": "overlay_alpha",
-            "section": section,
-            "start_ms": int(start_ms),
-            "end_ms": int(end_ms),
-            "z_index": 28,
-            "suppress_ass": bool(suppress_ass),
-            "position": {"x": sx, "y": sy, "anchor": "center", "safe_zone_clamped": True},
-            "size": {"width": sw, "height": sh},
-            "motion": {
-                "in_preset": "slam",
-                "out_preset": "fade",
-                "in_ms": stop_ms,
-                "out_ms": 260,
-                "easing": "slam_stop",
-                "spring_config": None,
-            },
-            "style": {
-                "color": text_color,
-                "accent_color": border_color,
-                "font_family": str(preset_cfg.get("font_family") or title_font),
-                "font_size": slam_fs,
-            },
-            "payload": payload_obj,
-        }
-
-    # ===== 3. 冷开场重点强调动效（支持声明式 opening_hook_presets 组合：如第 1 句 liuqin-hook-burst + 第 2 句 gold-seal-slam） =====
-    pop_rule = rules.get("opening_hook_pop") or {}
-    pop_kind = str(pop_rule.get("event_type") or "popIn")
-    slam_rule = rules.get("body_keypoint_slam") or {}
-    raw_slam_col = str(slam_rule.get("accent_color") or "").strip()
-    slam_preset_id_default = str(slam_rule.get("preset") or "gold-seal-slam")
-    gold_preset_default = emphasis_presets.get(slam_preset_id_default, DEFAULT_EMPHASIS_PRESETS["gold-seal-slam"])
-    slam_text_color = (
-        str(gold_preset_default.get("color") or "#F5D67B")
-        if raw_slam_col.upper() in {"", "#F5C451"}
-        else raw_slam_col
-    )
-    slam_border_color = str(slam_rule.get("border_color") or gold_preset_default.get("border_color") or "#E7C86F")
-
-    if pop_rule.get("enabled", True) and not _is_kind_forbidden(pop_kind, forbidden_norm, aliases=("opening_hook_pop",)):
-        raw_pop_accent = str(pop_rule.get("accent_color") or "").strip()
-        hook_accent = "#2EC9F3" if raw_pop_accent.upper() in {"", "#24CDFB"} else raw_pop_accent
-        pop_max = max(0, int(pop_rule.get("max_count", 2)))
-        pop_cands = _pick_opening_pop_candidates(
-            handoff,
-            copy_sheet,
-            body_start_ms=resolved_body_start,
-            max_count=pop_max,
-            max_chars=14,
-        )
-        default_hook_preset_id = str(pop_rule.get("preset") or "liuqin-hook-burst")
-        for idx, cand in enumerate(pop_cands, start=1):
-            # 按候选显式 preset > overlay.opening_hook_presets[idx-1] > pop_rule.preset 决定形态模板
-            chosen_preset_id = str(cand.get("preset") or "").strip()
-            if not chosen_preset_id:
-                if opening_hook_presets:
-                    chosen_preset_id = opening_hook_presets[min(idx - 1, len(opening_hook_presets) - 1)]
-                else:
-                    chosen_preset_id = default_hook_preset_id
-            preset_cfg = emphasis_presets.get(chosen_preset_id) or DEFAULT_EMPHASIS_PRESETS.get(
-                chosen_preset_id, DEFAULT_EMPHASIS_PRESETS["liuqin-hook-burst"]
-            )
-            preset_event_kind = str(preset_cfg.get("event_kind") or "popIn")
-
-            if preset_event_kind == "slam" and not _is_kind_forbidden("slam", forbidden_norm, aliases=("gold-seal-slam",)):
-                # 开场重磅核心结论使用 gold-seal-slam（严格单行 ≤8 字 + 上方银白引导句 lead_in_text + 静默下方字幕）
-                raw_hook_text = str(cand["text"])
-                slam_text = (
-                    raw_hook_text
-                    if len(raw_hook_text) <= 8
-                    else (_extract_clean_punch_phrase(raw_hook_text, min_chars=3, max_chars=8, allow_verbatim=True) or _trim_chars(raw_hook_text, 8))
-                )
-                lead_in = _extract_lead_in_text(
-                    slam_text,
-                    int(cand["start_ms"]),
-                    segments,
-                    explicit_lead=cand.get("lead_in_text"),
-                    current_seg_text=cand.get("source_text") or raw_hook_text,
-                )
-                hold_open_ms = int(round(float(preset_cfg.get("duration_s", 2.4)) * 1000))
-                s_open = int(cand["start_ms"])
-                e_open = min(max(int(cand["end_ms"]), s_open + hold_open_ms), max(s_open + 900, resolved_body_start - 120))
-                events.append(
-                    _build_gold_seal_slam_event(
-                        f"ov_hook_slam_{idx:02d}",
-                        text=slam_text,
-                        start_ms=s_open,
-                        end_ms=e_open,
-                        section="opening",
-                        preset_id=chosen_preset_id,
-                        preset_cfg=preset_cfg,
-                        text_color=str(preset_cfg.get("color") or slam_text_color),
-                        border_color=str(preset_cfg.get("border_color") or slam_border_color),
-                        lead_in_text=lead_in,
-                        suppress_ass=True,
-                        role="opening_hook",
-                    )
-                )
-            else:
-                events.append(
-                    _build_liuqin_hook_burst_event(
-                        f"ov_hook_pop_{idx:02d}",
-                        cand,
-                        preset_id=chosen_preset_id,
-                        preset_cfg=preset_cfg,
-                        accent_override=hook_accent,
-                    )
-                )
-
     # ===== 4. S3 正文核心金句「咚一下」双层倾斜金框盖章（沿用声明式 gold-seal-slam，跨 3 章分布，停留 2.4s） =====
-    slam_kind = str(slam_rule.get("event_type") or "slam")
     if slam_rule.get("enabled", True) and not _is_kind_forbidden(slam_kind, forbidden_norm, aliases=("body_keypoint_slam",)):
+        if slam_preset_event_kind != "slam":
+            raise ValueError(
+                f"overlay.auto_overlay_rules.body_keypoint_slam.preset ({slam_preset_id_default!r}): "
+                f"event_kind={slam_preset_event_kind!r} 与正文盖章事件类型 'slam' 不一致"
+            )
         min_gap_ms = max(1000, int(round(float(slam_rule.get("min_gap_s", 45.0)) * 1000)))
+        raw_slam_dur = slam_rule.get("duration_s", gold_preset_default.get("duration_s", 2.4))
+        if raw_slam_dur is None or isinstance(raw_slam_dur, bool) or float(raw_slam_dur) <= 0.0:
+            raise ValueError(f"overlay.auto_overlay_rules.body_keypoint_slam.duration_s: 必须为正有限数值，实际为 {raw_slam_dur!r}")
         slam_hold_ms = max(
             1400,
-            int(round(float(slam_rule.get("duration_s", gold_preset_default.get("duration_s", 2.4))) * 1000)),
+            int(round(float(raw_slam_dur) * 1000)),
         )
         slam_max = max(0, int(slam_rule.get("max_count", 3)))
         slam_cands = _pick_body_slam_candidates(

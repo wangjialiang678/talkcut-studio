@@ -95,8 +95,8 @@ OVERLAY_KIND_TO_SFX: dict[str, tuple[str, int, float]] = {
 # 模板自然联动默认映射（Sprint 4 刘擎标尺：开场 liuqin-hook-burst whoosh_fast -160ms @ -9.5dB + impact_sub -11.5dB；
 # gold-seal-slam stamp_thud -9.0dB + impact_sub -11.0dB；章节切换 -13.5dB；胸口 S4 名牌 -16.5dB）
 STYLE_OVERLAY_SFX_DEFAULTS: dict[str, tuple[str, int, float]] = {
-    "slam": ("stamp_thud", 140, -9.0),
-    "gold-seal-slam": ("stamp_thud", 140, -9.0),
+    "slam": ("stamp_thud", 133, -9.0),
+    "gold-seal-slam": ("stamp_thud", 133, -9.0),
     "opening_hook": ("whoosh_fast", -160, -9.5),
     "liuqin-hook-burst": ("whoosh_fast", -160, -9.5),
     "popIn": ("pop_soft", 0, -16.5),
@@ -121,7 +121,7 @@ LAYERED_SFX_COMPANIONS: dict[str, tuple[dict[str, Any], ...]] = {
         {
             "suffix": "__sub",
             "category": "impact_sub",
-            "trigger_offset_ms": 140,
+            "trigger_offset_ms": 133,
             "explicit_offset_ms": None,
             "gain_db": -11.0,
             "vad_exempt": True,
@@ -286,6 +286,31 @@ def _lookup_sfx_map_entry(
     return None
 
 
+def _compute_gold_seal_impact_offset_ms(
+    ev: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> int:
+    """计算 gold-seal-slam 的真实视觉砸落击点偏移（ms），严格对齐 HyperFrames `dropS = stopS * 0.78`。
+
+    优先级：事件/载荷显式 `impact_offset_ms` > `round(max(80, stop_ms) * 0.78)`（默认 stop_ms=170 -> 133ms）。
+    """
+
+    for src in (ev, payload):
+        raw_imp = src.get("impact_offset_ms")
+        if isinstance(raw_imp, (int, float)) and not isinstance(raw_imp, bool) and float(raw_imp) >= 0.0:
+            return int(round(float(raw_imp)))
+
+    raw_stop = payload.get("stop_ms")
+    if raw_stop is None:
+        motion = ev.get("motion") if isinstance(ev.get("motion"), Mapping) else {}
+        raw_stop = motion.get("in_ms")
+    if isinstance(raw_stop, (int, float)) and not isinstance(raw_stop, bool) and float(raw_stop) > 0.0:
+        stop_ms = max(80.0, float(raw_stop))
+    else:
+        stop_ms = 170.0
+    return int(round(stop_ms * 0.78))
+
+
 def _resolve_overlay_event_sfx(
     ev: Mapping[str, Any],
     *,
@@ -320,11 +345,19 @@ def _resolve_overlay_event_sfx(
             or payload.get("card_style") == "frostedTitleCard"
         )
     )
+    has_explicit_impact_flag = bool(
+        payload.get("impact_sfx")
+        or payload.get("dual_layer_sfx")
+        or ev.get("impact_sfx")
+        or ev.get("dual_layer_sfx")
+    )
+    # 严禁仅凭 section == "opening" 就把旧版普通 popIn 升级为刘擎双层震撼音效与 vad_exempt；
+    # 仅显式带旗舰 preset / opening_hook / craft_style 或震撼音效标记的事件走双层与 vad_exempt。
     is_opening_hook = kind == "popIn" and (
-        sec_name == "opening"
+        preset_id == "liuqin-hook-burst"
         or payload.get("role") == "opening_hook"
-        or preset_id == "liuqin-hook-burst"
         or payload.get("craft_style") in ("editorial_hook", "liuqin_hook_burst")
+        or has_explicit_impact_flag
     )
     is_craft_lower_third = kind == "lowerThird" and (
         bool(payload.get("frosted_backdrop")) or payload.get("craft_style") == "s4_glass"
@@ -333,6 +366,7 @@ def _resolve_overlay_event_sfx(
         preset_id == "gold-seal-slam"
         or bool(payload.get("double_gold_frame"))
         or payload.get("craft_style") == "s3_gold_stamp"
+        or has_explicit_impact_flag
         or use_style_defaults
     )
 
@@ -378,14 +412,16 @@ def _resolve_overlay_event_sfx(
 
     if kind == "slam":
         if is_gold_seal_slam:
-            slam_default_off = 140
+            slam_default_off = _compute_gold_seal_impact_offset_ms(ev, payload)
             mapped = _lookup_sfx_map_entry(
                 sfx_event_map,
                 ("gold-seal-slam", "slam", "body_keypoint_slam"),
                 default_offset=slam_default_off,
                 default_gain=-9.0,
             )
-            cat, off, gain = mapped if mapped is not None else STYLE_OVERLAY_SFX_DEFAULTS["gold-seal-slam"]
+            cat, off, gain = mapped if mapped is not None else ("stamp_thud", slam_default_off, -9.0)
+            if ev.get("impact_offset_ms") is not None or payload.get("impact_offset_ms") is not None:
+                off = slam_default_off
             companions = [
                 {**dict(layer), "trigger_offset_ms": off}
                 for layer in LAYERED_SFX_COMPANIONS["gold-seal-slam"]

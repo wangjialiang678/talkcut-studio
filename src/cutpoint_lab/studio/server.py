@@ -46,6 +46,7 @@ from ..asr_local import (
 from ..brand_profile import list_brands, load_brand_profile
 from ..broll import plan_broll
 from ..contracts import atomic_write_json, canonical_sha256, file_sha256
+from ..cut_resolver import summarize_cut_gates
 from ..export.audio_master import (
     AudioMasterConfig,
     AudioMasterResult,
@@ -159,6 +160,7 @@ from .filler_detect import detect as detect_filler_cuts
 from .llm_client import DEFAULT_BASE_URL as DEFAULT_LLM_BASE_URL, LlmClient, LlmConfig
 from .pipeline import PipelineManager
 from .plans import apply_manual_nudges, build_ordered_plan, silence_gaps
+from .polish_runner import read_polish_status, start_polish_handoff_job
 from .prompt_store import PromptStore
 from .span_match import join_tokens, sanitize_cut
 from .vocabulary import VocabularyClient, VocabularyError, VocabularyHttpError
@@ -1205,6 +1207,22 @@ class StudioApplication:
                 return None
         return None
 
+    def get_project_gates(self, project: Project, *, cut: str | None = None) -> dict[str, Any]:
+        """只读汇总单机位或无 state.json 多机位项目的当前 Cut 与五阶段/四闸门待确认版本。"""
+        ws_root = self.workspace.root.resolve(strict=False)
+        proj_root = project.dir.resolve(strict=False)
+        if not proj_root.is_relative_to(ws_root) or proj_root == ws_root:
+            raise ForbiddenError("非法项目路径访问")
+        try:
+            return summarize_cut_gates(
+                project.dir,
+                cut=cut,
+                trusted_root=ws_root,
+                project_id=project.id,
+            )
+        except PermissionError as exc:
+            raise ForbiddenError(str(exc)) from exc
+
     def project_detail(self, project: Project, *, cut: str | None = None) -> dict[str, Any]:
         state = project.read_state()
         state["transcript_ready"] = project.transcript_ready()
@@ -1232,6 +1250,12 @@ class StudioApplication:
             merged_asr.update(state["asr"])
         if merged_asr:
             state["asr"] = merged_asr
+        try:
+            gates_overview = self.get_project_gates(project, cut=cut)
+            state["active_cut"] = gates_overview["cut"]
+            state["gates_overview"] = gates_overview
+        except (ForbiddenError, ValueError, OSError):
+            pass
         return state
 
     def _build_ui_rows_for_edl(
@@ -4770,65 +4794,16 @@ class StudioApplication:
         }
 
     def get_polish_status(self, project: Project, *, cut: str = "default") -> dict[str, Any]:
-        handoff_path = project.cut_dir(cut) / "handoff.json"
-        status_path = self._polish_status_path(project, cut=cut)
-        style_state = self.get_polish_style_state(project, cut=cut)
-        style_extras: dict[str, Any] = {
-            "selected_style_pack": style_state["pack_id"],
-            "selected_scene": style_state["scene"],
-            "bgm_confirmed": style_state["bgm_confirmed"],
-            "bgm_confirm_sha256": style_state["bgm_confirm_sha256"],
-            "copy_confirmed": style_state["copy_confirmed"],
-            "copy_confirm_sha256": style_state["copy_confirm_sha256"],
-        }
-        if status_path.is_file():
-            try:
-                data = read_json(status_path)
-                if isinstance(data, dict):
-                    return {"ok": True, "handoff_ready": handoff_path.is_file(), **data, **style_extras}
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
-
-        polish_dir = project.cut_dir(cut) / "polish"
-        manifest_path = polish_dir / "polish_manifest.json"
-        sheet_path = polish_dir / "画面文字编订.md"
-        board_path = polish_dir / "review" / "index.html"
-        if manifest_path.is_file():
-            return {
-                "ok": True,
-                "status": "done",
-                "stage": "board" if board_path.is_file() else "render",
-                "handoff_ready": handoff_path.is_file(),
-                "manifest_path": str(manifest_path),
-                "copy_sheet_path": str(sheet_path) if sheet_path.is_file() else None,
-                "review_board_path": str(board_path) if board_path.is_file() else None,
-                "review_board_url": f"/media/{project.id}/polish/{cut}/review/index.html" if board_path.is_file() else None,
-                "interview_camera_prompt": None,
-                **style_extras,
-            }
-        if sheet_path.is_file():
-            return {
-                "ok": True,
-                "status": "waiting_copy_gate",
-                "stage": "copy_gate",
-                "handoff_ready": handoff_path.is_file(),
-                "copy_sheet_path": str(sheet_path),
-                "review_board_path": None,
-                "review_board_url": None,
-                "interview_camera_prompt": None,
-                **style_extras,
-            }
-        return {
-            "ok": True,
-            "status": "idle",
-            "stage": None,
-            "handoff_ready": handoff_path.is_file(),
-            "copy_sheet_path": None,
-            "review_board_path": None,
-            "review_board_url": None,
-            "interview_camera_prompt": None,
-            **style_extras,
-        }
+        resolved = project.resolve_cut(cut)
+        status_path = resolved.polish_dir / "studio_polish_status.json"
+        style_state = self.get_polish_style_state(project, cut=resolved.cut_name)
+        return read_polish_status(
+            project,
+            cut=resolved.cut_name,
+            status_path=status_path,
+            style_state=style_state,
+            resolved_cut=resolved,
+        )
 
     def start_polish_handoff(
         self,
@@ -4837,261 +4812,22 @@ class StudioApplication:
         *,
         cut: str = "default",
     ) -> dict[str, Any]:
-        handoff_path = project.cut_dir(cut) / "handoff.json"
-        if not handoff_path.is_file():
-            raise ValueError(f"Cut {cut} 尚未产出 handoff.json，请先执行导出")
-
-        aspect = str(payload.get("aspect") or "9:16")
-        brand_id = self._validate_safe_brand_id(str(payload["brand_id"])) if payload.get("brand_id") else None
-        framing = str(payload.get("framing") or "auto")
-        if framing not in {"auto", "center", "light-director", "heavy-director"}:
-            raise ValueError(f"未知 framing 模式：{framing!r}")
-        with_broll = bool(payload.get("with_broll", False))
-        export_nle = payload.get("export_nle") or []
-        if not isinstance(export_nle, list):
-            raise ValueError("export_nle 必须是数组")
-        stop_at = str(payload.get("stop_at") or "copy_gate").strip().lower()
-        if stop_at not in {"copy_gate", "render_board"}:
-            raise ValueError("stop_at 只能是 copy_gate 或 render_board")
-        allow_unconfirmed = bool(payload.get("allow_unconfirmed_copy", False))
-        allow_unconfirmed_bgm = bool(payload.get("allow_unconfirmed_bgm", False))
-        force_init = bool(payload.get("force_init", False))
-        sync_mode = bool(payload.get("sync", stop_at == "copy_gate"))
-
-        polish_key = f"{project.id}:{cut}"
-        with self._lock:
-            existing = self._polish_threads.get(polish_key)
-            if polish_key in self._polish_active or (existing and existing.is_alive()):
-                raise ConflictError("该 Cut 的 video-polish 任务已在运行")
-            self._polish_active.add(polish_key)
-
-        status_path = self._polish_status_path(project, cut=cut)
-
-        def _write_status(doc: dict[str, Any]) -> dict[str, Any]:
-            full = {**doc, "updated_at": _utc_now_iso()}
-            atomic_write_json(status_path, full)
-            return full
-
-        def _find_existing_broll_plan() -> Path | None:
-            cut_dir = project.cut_dir(cut)
-            polish_dir = cut_dir / "polish"
-            for cand in (
-                cut_dir / "broll" / "broll_plan.json",
-                polish_dir / "broll_plan.json",
-                cut_dir / "broll_plan.json",
-            ):
-                if cand.is_file():
-                    return cand
-            return None
-
-        def _execute() -> dict[str, Any]:
-            orch = PolishOrchestrator(repo_root=_REPO_ROOT)
-            try:
-                polish_dir = project.cut_dir(cut) / "polish"
-                existing_sheet = polish_dir / "画面文字编订.md"
-                existing_spec = polish_dir / "polish_spec.json"
-                existing_cam = polish_dir / "camera_plan.json"
-                need_init = force_init or not existing_sheet.is_file() or not existing_spec.is_file()
-
-                if need_init:
-                    _write_status(
-                        {
-                            "status": "running",
-                            "stage": "init",
-                            "copy_sheet_path": None,
-                            "review_board_path": None,
-                            "review_board_url": None,
-                            "interview_camera_prompt": None,
-                        }
-                    )
-                    style_state_init = self.get_polish_style_state(project, cut=cut)
-                    init_res = orch.init_project(
-                        handoff_path,
-                        aspect=aspect,
-                        framing=framing,
-                        brand=brand_id,
-                        style=style_state_init.get("pack_id"),
-                        scene=style_state_init.get("scene"),
-                        tweaks=style_state_init.get("tweaks") or None,
-                    )
-                    rec = init_res.get("framing_recommendation") or {}
-                    interview_prompt = rec if rec.get("needs_user_prompt") else None
-                    copy_sheet_path = init_res.get("copy_sheet_path")
-                    camera_plan_path = init_res.get("camera_plan_path")
-                else:
-                    copy_sheet_path = str(existing_sheet)
-                    camera_plan_path = str(existing_cam) if existing_cam.is_file() else None
-                    prev_status = self.get_polish_status(project, cut=cut)
-                    interview_prompt = prev_status.get("interview_camera_prompt")
-
-                broll_plan_path: str | None = None
-                existing_broll = _find_existing_broll_plan()
-                if with_broll:
-                    if not force_init and existing_broll is not None:
-                        broll_plan_path = str(existing_broll)
-                    else:
-                        broll_res = plan_broll(
-                            handoff_path=handoff_path,
-                            project_dir=project.cut_dir(cut),
-                            offline=True,
-                            repo_root=_REPO_ROOT,
-                        )
-                        broll_plan_path = broll_res.get("plan_path")
-                elif existing_broll is not None:
-                    broll_plan_path = str(existing_broll)
-
-                if stop_at == "copy_gate":
-                    return _write_status(
-                        {
-                            "status": "waiting_copy_gate",
-                            "stage": "copy_gate",
-                            "resumed": not need_init,
-                            "copy_sheet_path": copy_sheet_path,
-                            "camera_plan_path": camera_plan_path,
-                            "broll_plan_path": broll_plan_path,
-                            "review_board_path": None,
-                            "review_board_url": None,
-                            "interview_camera_prompt": interview_prompt,
-                        }
-                    )
-
-                # Gate 2 音乐确认硬门禁（若存在 Studio 风格状态且未锁定或素材已变化，拒绝正式渲染）
-                style_state_now = self.get_polish_style_state(project, cut=cut)
-                if not allow_unconfirmed_bgm and not style_state_now.get("bgm_confirmed"):
-                    return _write_status(
-                        {
-                            "status": "waiting_bgm_gate",
-                            "stage": "bgm_gate",
-                            "resumed": not need_init,
-                            "copy_sheet_path": copy_sheet_path,
-                            "camera_plan_path": camera_plan_path,
-                            "broll_plan_path": broll_plan_path,
-                            "review_board_path": None,
-                            "review_board_url": None,
-                            "interview_camera_prompt": interview_prompt,
-                            "bgm_confirmed": False,
-                            "copy_confirmed": bool(style_state_now.get("copy_confirmed", False)),
-                            "message": "Gate 2 音乐配置尚未锁定或素材内容已变化，请先确认音乐后再正式渲染",
-                        }
-                    )
-
-                _write_status(
-                    {
-                        "status": "running",
-                        "stage": "render",
-                        "resumed": not need_init,
-                        "copy_sheet_path": copy_sheet_path,
-                        "camera_plan_path": camera_plan_path,
-                        "broll_plan_path": broll_plan_path,
-                        "review_board_path": None,
-                        "review_board_url": None,
-                        "interview_camera_prompt": interview_prompt,
-                    }
-                )
-                try:
-                    render_res = orch.render(
-                        handoff_path,
-                        aspect=aspect,
-                        framing=framing,
-                        brand=brand_id,
-                        export_nle_formats=[str(f) for f in export_nle],
-                        allow_unconfirmed_copy=allow_unconfirmed,
-                        allow_unconfirmed_bgm=allow_unconfirmed_bgm,
-                    )
-                except PolishError as exc:
-                    err_text = str(exc)
-                    if "Gate 2 音乐" in err_text:
-                        return _write_status(
-                            {
-                                "status": "waiting_bgm_gate",
-                                "stage": "bgm_gate",
-                                "resumed": not need_init,
-                                "copy_sheet_path": copy_sheet_path,
-                                "camera_plan_path": camera_plan_path,
-                                "broll_plan_path": broll_plan_path,
-                                "review_board_path": None,
-                                "review_board_url": None,
-                                "interview_camera_prompt": interview_prompt,
-                                "message": err_text,
-                            }
-                        )
-                    if "Gate 2" in err_text:
-                        return _write_status(
-                            {
-                                "status": "waiting_copy_gate",
-                                "stage": "copy_gate",
-                                "resumed": not need_init,
-                                "copy_sheet_path": copy_sheet_path,
-                                "camera_plan_path": camera_plan_path,
-                                "broll_plan_path": broll_plan_path,
-                                "review_board_path": None,
-                                "review_board_url": None,
-                                "interview_camera_prompt": interview_prompt,
-                                "message": err_text,
-                            }
-                        )
-                    raise
-                rb = ((render_res.get("manifest") or {}).get("outputs") or {}).get("review_board") or {}
-                rb_rel = rb.get("html_rel_path")
-                rb_abs = str((project.cut_dir(cut) / "polish" / rb_rel).resolve()) if rb_rel else None
-                rb_url = f"/media/{project.id}/polish/{cut}/{rb_rel}" if rb_rel else None
-                return _write_status(
-                    {
-                        "status": "done",
-                        "stage": "board" if rb_rel else "render",
-                        "resumed": not need_init,
-                        "manifest_path": render_res.get("manifest_path"),
-                        "copy_sheet_path": copy_sheet_path,
-                        "camera_plan_path": camera_plan_path,
-                        "broll_plan_path": broll_plan_path,
-                        "review_board_path": rb_abs,
-                        "review_board_url": rb_url,
-                        "interview_camera_prompt": interview_prompt,
-                    }
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("polish handoff failed: project=%s cut=%s", project.id, cut)
-                return _write_status(
-                    {
-                        "status": "error",
-                        "stage": "error",
-                        "error": _redact_known_secrets(str(exc)),
-                        "copy_sheet_path": None,
-                        "review_board_path": None,
-                        "review_board_url": None,
-                        "interview_camera_prompt": None,
-                    }
-                )
-            finally:
-                with self._lock:
-                    self._polish_active.discard(polish_key)
-                    self._polish_threads.pop(polish_key, None)
-
-        if sync_mode:
-            done_state = _execute()
-            return {"ok": done_state.get("status") != "error", **done_state}
-
-        try:
-            running_state = _write_status(
-                {
-                    "status": "running",
-                    "stage": "init",
-                    "copy_sheet_path": None,
-                    "review_board_path": None,
-                    "review_board_url": None,
-                    "interview_camera_prompt": None,
-                }
-            )
-            thread = threading.Thread(target=_execute, daemon=True, name=f"polish-{project.id}-{cut}")
-            with self._lock:
-                self._polish_threads[polish_key] = thread
-            thread.start()
-            return {"ok": True, **running_state}
-        except Exception:
-            with self._lock:
-                self._polish_active.discard(polish_key)
-                self._polish_threads.pop(polish_key, None)
-            raise
+        return start_polish_handoff_job(
+            project,
+            payload,
+            cut=cut,
+            repo_root=_REPO_ROOT,
+            state_lock=self._lock,
+            polish_threads=self._polish_threads,
+            polish_active=self._polish_active,
+            get_style_state_fn=lambda proj, cname: self.get_polish_style_state(proj, cut=cname),
+            get_polish_status_fn=lambda proj, cname: self.get_polish_status(proj, cut=cname),
+            validate_brand_id_fn=self._validate_safe_brand_id,
+            redact_error_fn=_redact_known_secrets,
+            conflict_error_cls=ConflictError,
+            orchestrator_cls=PolishOrchestrator,
+            plan_broll_fn=plan_broll,
+        )
 
     # ---------- AI ----------
     def start_ai(self, project: Project, payload: dict[str, Any], *, cut: str = "default") -> dict[str, Any]:
@@ -6349,6 +6085,7 @@ ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/projects/import-path"): "_route_import_path",
     ("POST", "/api/projects/upload"): "_route_upload",
     ("GET", "/api/projects/{id}"): "_route_project",
+    ("GET", "/api/projects/{id}/gates"): "_route_project_gates",
     ("GET", "/api/projects/{id}/cuts"): "_route_cuts",
     ("POST", "/api/projects/{id}/cuts"): "_route_cuts",
     ("POST", "/api/projects/{id}/cuts/from-script"): "_route_cut_from_script",
@@ -6654,6 +6391,11 @@ def _handler_factory(app: StudioApplication):
             query = parse_qs(parsed.query)
             cut = str(query["cut"][0]) if query.get("cut") else None
             self._send_json(app.project_detail(self._project(params["id"]), cut=cut))
+
+        def _route_project_gates(self, parsed, params: dict[str, str]) -> None:
+            query = parse_qs(parsed.query)
+            cut = str(query["cut"][0]) if query.get("cut") else None
+            self._send_json(app.get_project_gates(self._project(params["id"]), cut=cut))
 
         def _route_editor(self, parsed, params: dict[str, str]) -> None:
             self._send_json(app.editor_state(self._project(params["id"]), cut=self._cut(parsed)))
@@ -7039,7 +6781,13 @@ def _handler_factory(app: StudioApplication):
 
         def _route_media_polish(self, _parsed, params: dict[str, str]) -> None:
             project = self._project(params["id"])
-            polish_root = (project.cut_dir(params["cut"]) / "polish").resolve()
+            try:
+                resolved = project.resolve_cut(params["cut"])
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from exc
+            polish_root = resolved.polish_dir.resolve()
+            if not is_within_root(polish_root, project.dir):
+                return self._send_error_json(403, "非法路径访问")
             rel_rest = params.get("rest") or ""
             target = (polish_root / rel_rest).resolve()
             try:

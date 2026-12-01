@@ -391,6 +391,7 @@ class PolishOrchestratorTests(unittest.TestCase):
                     "schema_version": SCHEMA_BROLL_PLAN,
                     "project_id": "20261130-smoke",
                     "cut_name": "default",
+                    "handoff_sha256": file_sha256(handoff_path),
                     "status": "locked",
                     "assets_ready": True,
                     "slots": [

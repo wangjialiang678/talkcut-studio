@@ -57,7 +57,14 @@ _TRANSITION_WHOOSH_SCOPES: frozenset[str] = frozenset(
 _PAUSE_RETENTIONS: frozenset[str] = frozenset({"tight", "balanced", "reflective"})
 _BROLL_DENSITIES: frozenset[str] = frozenset({"none", "sparse", "balanced", "dense"})
 _BROLL_PLACEMENTS: frozenset[str] = frozenset({"letterbox_blur", "cover", "overlay", "split"})
-_EMPHASIS_EVENT_KINDS: frozenset[str] = frozenset({"popIn", "slam", "stamp", "highlightPill"})
+_EMPHASIS_EVENT_KINDS: frozenset[str] = frozenset({"popIn", "slam"})
+_RULE_DEFAULT_EVENT_KINDS: dict[str, str] = {
+    "opening_hook_pop": "popIn",
+    "body_keypoint_slam": "slam",
+}
+_RULE_FIXED_EVENT_KINDS: dict[str, str] = {
+    "body_keypoint_slam": "slam",
+}
 
 # 2 套内置可复用声明式重点强调动效形态模板（可在风格包 overlay.emphasis_presets 中覆写或扩展）
 BUILTIN_EMPHASIS_PRESETS: dict[str, dict[str, Any]] = {
@@ -429,12 +436,19 @@ def _validate_defaults_block(
     *,
     prefix: str,
     require_at_least_one_section: bool,
-) -> None:
+    inherited_preset_kinds: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    preset_event_kinds: dict[str, str] = (
+        dict(inherited_preset_kinds)
+        if inherited_preset_kinds is not None
+        else {k: str(v["event_kind"]) for k, v in BUILTIN_EMPHASIS_PRESETS.items()}
+    )
+    valid_preset_ids: set[str] = set(preset_event_kinds.keys())
     present_sections = [sec for sec in _VALID_DEFAULT_SECTIONS if sec in block]
     if require_at_least_one_section and not present_sections:
         opts = ", ".join(sorted(_VALID_DEFAULT_SECTIONS))
         errors.append(f"{prefix}: 至少需包含 [{opts}] 中的一个有效段")
-        return
+        return dict(preset_event_kinds)
 
     visual = block.get("visual")
     if visual is not None:
@@ -562,7 +576,8 @@ def _validate_defaults_block(
                 errors.append(f"{prefix}.overlay.emphasis_presets: 必须为对象 (dict)")
             else:
                 for preset_name, preset_cfg in presets.items():
-                    if not isinstance(preset_name, str) or not _PACK_ID_RE.match(preset_name):
+                    valid_name = isinstance(preset_name, str) and bool(_PACK_ID_RE.match(preset_name))
+                    if not valid_name:
                         errors.append(
                             f"{prefix}.overlay.emphasis_presets.{preset_name}: 形态模板名必须为小写连字符 slug"
                         )
@@ -571,24 +586,131 @@ def _validate_defaults_block(
                             f"{prefix}.overlay.emphasis_presets.{preset_name}: 必须为对象 (dict)"
                         )
                         continue
-                    ev_kind = preset_cfg.get("event_kind")
-                    if ev_kind is not None and (not isinstance(ev_kind, str) or ev_kind not in _EMPHASIS_EVENT_KINDS):
+                    if valid_name:
+                        valid_preset_ids.add(preset_name)
+                    if "event_kind" in preset_cfg:
+                        ev_kind = preset_cfg["event_kind"]
+                        if not isinstance(ev_kind, str) or ev_kind not in _EMPHASIS_EVENT_KINDS:
+                            errors.append(
+                                f"{prefix}.overlay.emphasis_presets.{preset_name}.event_kind: "
+                                f"值 {ev_kind!r} 非法，允许 {sorted(_EMPHASIS_EVENT_KINDS)}"
+                            )
+                        elif valid_name:
+                            preset_event_kinds[preset_name] = ev_kind
+                    elif valid_name and preset_name in BUILTIN_EMPHASIS_PRESETS:
+                        preset_event_kinds[preset_name] = str(BUILTIN_EMPHASIS_PRESETS[preset_name]["event_kind"])
+                    elif valid_name and preset_name not in BUILTIN_EMPHASIS_PRESETS:
                         errors.append(
                             f"{prefix}.overlay.emphasis_presets.{preset_name}.event_kind: "
-                            f"值 {ev_kind!r} 非法，允许 {sorted(_EMPHASIS_EVENT_KINDS)}"
+                            f"自定义形态模板必须显式声明 event_kind，允许 {sorted(_EMPHASIS_EVENT_KINDS)}"
                         )
-                    for num_k in ("font_scale_ratio", "start_scale", "overshoot_scale", "end_scale", "duration_s"):
-                        if num_k in preset_cfg and preset_cfg[num_k] is not None:
-                            if not _is_number(preset_cfg[num_k]) or float(preset_cfg[num_k]) <= 0.0:
+                    for num_k in (
+                        "font_scale_ratio",
+                        "start_scale",
+                        "overshoot_scale",
+                        "end_scale",
+                        "duration_s",
+                        "stop_ms",
+                        "in_ms",
+                    ):
+                        if num_k in preset_cfg:
+                            raw_num = preset_cfg[num_k]
+                            if raw_num is None or not _is_number(raw_num) or float(raw_num) <= 0.0:
                                 errors.append(
-                                    f"{prefix}.overlay.emphasis_presets.{preset_name}.{num_k}: 必须为正有限数值"
+                                    f"{prefix}.overlay.emphasis_presets.{preset_name}.{num_k}: "
+                                    f"必须为正有限数值（不允许为 null 或 <= 0），实际为 {raw_num!r}"
                                 )
+
         hook_presets = overlay_blk.get("opening_hook_presets")
         if hook_presets is not None:
             if not isinstance(hook_presets, list) or not all(
                 isinstance(item, str) and bool(item.strip()) for item in hook_presets
             ):
                 errors.append(f"{prefix}.overlay.opening_hook_presets: 必须为非空字符串数组")
+            else:
+                for idx, item in enumerate(hook_presets):
+                    pid = item.strip()
+                    if pid not in valid_preset_ids:
+                        errors.append(
+                            f"{prefix}.overlay.opening_hook_presets[{idx}]: "
+                            f"引用了未定义的 emphasis_preset {pid!r}，可用 {sorted(valid_preset_ids)}"
+                        )
+
+        def _validate_rule_preset_refs(rule_cfg: Any, rule_path: str, rule_name: str) -> None:
+            if not isinstance(rule_cfg, Mapping):
+                return
+            slot_default_kind = _RULE_DEFAULT_EVENT_KINDS.get(rule_name)
+            fixed_slot_kind = _RULE_FIXED_EVENT_KINDS.get(rule_name)
+            expected_kind = fixed_slot_kind or slot_default_kind
+            if "event_type" in rule_cfg:
+                raw_et = rule_cfg["event_type"]
+                if not isinstance(raw_et, str) or raw_et.strip() not in _EMPHASIS_EVENT_KINDS:
+                    errors.append(
+                        f"{rule_path}.event_type: 值 {raw_et!r} 非法，允许 {sorted(_EMPHASIS_EVENT_KINDS)}"
+                    )
+                else:
+                    et_clean = raw_et.strip()
+                    if fixed_slot_kind is not None and et_clean != fixed_slot_kind:
+                        errors.append(
+                            f"{rule_path}.event_type: 规则槽位 {rule_name!r} 仅允许事件类型 "
+                            f"{fixed_slot_kind!r}，实际为 {et_clean!r}"
+                        )
+                    else:
+                        expected_kind = et_clean
+            if "preset" in rule_cfg:
+                p_ref = rule_cfg["preset"]
+                if not isinstance(p_ref, str) or not p_ref.strip():
+                    errors.append(f"{rule_path}.preset: 必须为非空字符串，实际为 {p_ref!r}")
+                else:
+                    pid = p_ref.strip()
+                    if pid not in valid_preset_ids:
+                        errors.append(
+                            f"{rule_path}.preset: 引用了未定义的 emphasis_preset {pid!r}，"
+                            f"可用 {sorted(valid_preset_ids)}"
+                        )
+                    else:
+                        actual_kind = preset_event_kinds.get(pid)
+                        if expected_kind is not None and actual_kind is not None and actual_kind != expected_kind:
+                            errors.append(
+                                f"{rule_path}.preset: 引用的 emphasis_preset {pid!r} 的 "
+                                f"event_kind={actual_kind!r} 与规则期望事件类型 {expected_kind!r} 不一致"
+                            )
+            if "presets" in rule_cfg:
+                p_list = rule_cfg["presets"]
+                if not isinstance(p_list, list) or not all(
+                    isinstance(item, str) and bool(item.strip()) for item in p_list
+                ):
+                    errors.append(f"{rule_path}.presets: 必须为非空字符串数组")
+                else:
+                    for idx, item in enumerate(p_list):
+                        pid = item.strip()
+                        if pid not in valid_preset_ids:
+                            errors.append(
+                                f"{rule_path}.presets[{idx}]: 引用了未定义的 emphasis_preset {pid!r}，"
+                                f"可用 {sorted(valid_preset_ids)}"
+                            )
+                        elif fixed_slot_kind is not None:
+                            actual_kind = preset_event_kinds.get(pid)
+                            if actual_kind is not None and actual_kind != fixed_slot_kind:
+                                errors.append(
+                                    f"{rule_path}.presets[{idx}]: 引用的 emphasis_preset {pid!r} 的 "
+                                    f"event_kind={actual_kind!r} 与规则槽位期望事件类型 {fixed_slot_kind!r} 不一致"
+                                )
+
+        for direct_rule in ("opening_hook_pop", "body_keypoint_slam"):
+            if direct_rule in overlay_blk:
+                _validate_rule_preset_refs(overlay_blk.get(direct_rule), f"{prefix}.overlay.{direct_rule}", direct_rule)
+        auto_rules = overlay_blk.get("auto_overlay_rules")
+        if isinstance(auto_rules, Mapping):
+            for rule_name in ("opening_hook_pop", "body_keypoint_slam"):
+                if rule_name in auto_rules:
+                    _validate_rule_preset_refs(
+                        auto_rules.get(rule_name),
+                        f"{prefix}.overlay.auto_overlay_rules.{rule_name}",
+                        rule_name,
+                    )
+
+    return dict(preset_event_kinds)
 
 
 def validate_style_pack(payload: Any) -> list[str]:
@@ -651,10 +773,11 @@ def validate_style_pack(payload: Any) -> list[str]:
 
     # 4. defaults 校验
     defaults = payload.get("defaults")
+    known_preset_kinds: dict[str, str] = {k: str(v["event_kind"]) for k, v in BUILTIN_EMPHASIS_PRESETS.items()}
     if not isinstance(defaults, Mapping):
         errors.append("defaults: 必填字段缺失或不是对象 (dict)")
     else:
-        _validate_defaults_block(
+        known_preset_kinds = _validate_defaults_block(
             defaults,
             errors,
             prefix="defaults",
@@ -683,6 +806,7 @@ def validate_style_pack(payload: Any) -> list[str]:
                     errors,
                     prefix=f"section_overrides.{sec_key}",
                     require_at_least_one_section=False,
+                    inherited_preset_kinds=known_preset_kinds,
                 )
 
     return errors

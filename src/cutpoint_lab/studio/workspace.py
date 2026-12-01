@@ -10,6 +10,15 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..cut_resolver import (
+    DEFAULT_CUT,
+    ResolvedCut,
+    find_handoff_candidates as _find_handoff_candidates,
+    find_multicam_sync_path as _find_multicam_sync_path,
+    is_within_root,
+    resolve_cut as _resolve_cut_shared,
+    validate_cut_name as _cut_name,
+)
 from ..io import read_json, write_json
 
 PIPELINE_STAGES = [
@@ -24,7 +33,6 @@ PIPELINE_STAGES = [
 
 _SLUG_PATTERN = re.compile(r"[^a-z0-9一-鿿]+")
 _CUT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
-DEFAULT_CUT = "default"
 
 
 def _slugify(name: str, max_length: int = 24) -> str:
@@ -34,22 +42,6 @@ def _slugify(name: str, max_length: int = 24) -> str:
 
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
-
-
-def _cut_name(name: str) -> str:
-    if not isinstance(name, str) or _CUT_NAME_PATTERN.fullmatch(name) is None:
-        raise ValueError("cut 名称必须匹配 ^[a-zA-Z0-9_-]{1,48}$")
-    return name
-
-
-def is_within_root(path: Path, trusted_root: Path) -> bool:
-    """校验路径解析符号链接后是否仍严格位于可信根目录内。"""
-    try:
-        resolved_root = trusted_root.resolve(strict=False)
-        resolved_path = path.resolve(strict=False)
-        return resolved_path.is_relative_to(resolved_root)
-    except (OSError, ValueError):
-        return False
 
 
 def _safe_read_json_dict(path: Path, *, trusted_root: Path | None = None) -> dict[str, Any] | None:
@@ -62,78 +54,6 @@ def _safe_read_json_dict(path: Path, *, trusted_root: Path | None = None) -> dic
     except (OSError, ValueError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def _find_handoff_candidates(directory: Path, *, trusted_root: Path | None = None) -> list[tuple[str, Path]]:
-    """按确定性优先级查找项目内的 handoff.json（支持多机位无 state.json 项目直开，且严守符号链接越界校验）。"""
-    root_guard = (trusted_root if trusted_root is not None else directory).resolve(strict=False)
-    if not is_within_root(directory, root_guard):
-        return []
-    proj_root = directory.resolve(strict=False)
-
-    found: list[tuple[str, Path]] = []
-    seen_cuts: set[str] = set()
-    cuts_dir = directory / "cuts"
-    if cuts_dir.is_dir() and is_within_root(cuts_dir, proj_root) and is_within_root(cuts_dir, root_guard):
-        cut_dirs = [
-            p for p in cuts_dir.iterdir()
-            if p.is_dir()
-            and _CUT_NAME_PATTERN.fullmatch(p.name)
-            and is_within_root(p, proj_root)
-            and is_within_root(p, root_guard)
-        ]
-        cut_dirs.sort(key=lambda p: (0 if p.name == DEFAULT_CUT else (1 if p.name == "multicam" else 2), p.name))
-        for cdir in cut_dirs:
-            primary = cdir / "handoff.json"
-            if primary.is_file() and is_within_root(primary, proj_root) and is_within_root(primary, root_guard):
-                found.append((cdir.name, primary))
-                seen_cuts.add(cdir.name)
-                continue
-            prefixed = sorted(
-                p for p in cdir.glob("handoff-*.json")
-                if p.is_file() and is_within_root(p, proj_root) and is_within_root(p, root_guard)
-            )
-            if prefixed:
-                found.append((cdir.name, prefixed[0]))
-                seen_cuts.add(cdir.name)
-    root_handoff = directory / "handoff.json"
-    if (
-        root_handoff.is_file()
-        and DEFAULT_CUT not in seen_cuts
-        and is_within_root(root_handoff, proj_root)
-        and is_within_root(root_handoff, root_guard)
-    ):
-        found.append((DEFAULT_CUT, root_handoff))
-    return found
-
-
-def _find_multicam_sync_path(directory: Path, *, trusted_root: Path | None = None) -> Path | None:
-    """查找项目根或任意 cut 目录下的 multicam_sync.json（严守符号链接越界校验）。"""
-    root_guard = (trusted_root if trusted_root is not None else directory).resolve(strict=False)
-    if not is_within_root(directory, root_guard):
-        return None
-    proj_root = directory.resolve(strict=False)
-
-    direct = directory / "multicam_sync.json"
-    if direct.is_file() and is_within_root(direct, proj_root) and is_within_root(direct, root_guard):
-        return direct
-    cuts_dir = directory / "cuts"
-    if cuts_dir.is_dir() and is_within_root(cuts_dir, proj_root) and is_within_root(cuts_dir, root_guard):
-        for cut_name in ("multicam", DEFAULT_CUT):
-            cand = cuts_dir / cut_name / "multicam_sync.json"
-            if cand.is_file() and is_within_root(cand, proj_root) and is_within_root(cand, root_guard):
-                return cand
-        for cdir in sorted(cuts_dir.iterdir(), key=lambda p: p.name):
-            if (
-                cdir.is_dir()
-                and _CUT_NAME_PATTERN.fullmatch(cdir.name)
-                and is_within_root(cdir, proj_root)
-                and is_within_root(cdir, root_guard)
-            ):
-                cand = cdir / "multicam_sync.json"
-                if cand.is_file() and is_within_root(cand, proj_root) and is_within_root(cand, root_guard):
-                    return cand
-    return None
 
 
 def _has_fallback_project_artifacts(directory: Path, *, trusted_root: Path | None = None) -> bool:
@@ -394,6 +314,14 @@ class Project:
             if not self.state_path.exists() or not is_within_root(self.state_path, root):
                 return _synthesize_fallback_state(self.dir, trusted_root=root)
             return read_json(self.state_path)
+
+    def resolve_cut(self, cut: str | None = None) -> ResolvedCut:
+        """通过共享 `cut_resolver` 统一解析单机位与无 state.json 多机位项目的当前 Cut 上下文。"""
+        return _resolve_cut_shared(self.dir, cut=cut, trusted_root=self._trusted_root())
+
+    def default_cut_name(self) -> str:
+        """返回该项目当前默认有效 Cut 名（如多机位无 default 时自动返回 multicam / 对应 cut）。"""
+        return self.resolve_cut(None).cut_name
 
     def find_fallback_handoff(self, cut: str | None = None) -> tuple[str, Path] | None:
         """按指定 cut（或默认优先级）查找可用的 handoff.json（严守符号链接越界校验）。"""

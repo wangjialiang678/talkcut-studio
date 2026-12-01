@@ -12,11 +12,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 import concurrent.futures
 import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import math
@@ -46,6 +48,12 @@ from ..contracts import (
     upgrade_sfx_plan_v1_to_v2,
     validate_contract,
 )
+from ..cut_resolver import (
+    CutLockTimeoutError,
+    check_broll_plan_freshness,
+    cut_write_lock,
+    resolve_cut,
+)
 from ..hw_encoder import filter_complex_script_flag, pick_video_encoder
 from ..plugin_runner import PluginError, PluginExitCode, PluginResult, PluginRunner
 from ..style_pack import (
@@ -55,6 +63,16 @@ from ..style_pack import (
     resolve_effective_plan,
 )
 from .copy_sheet import compute_overlay_copy_sha256, export_copy_sheet, verify_copy_confirmation
+from .gate2_snapshot import (
+    compute_overlay_window_fingerprint,
+    discover_effective_multicam_plan,
+    is_overlay_visual_qc_rejection,
+    overlay_spec_has_visual_events,
+    retime_multicam_plan_for_preview,
+    summarize_multicam_plan_for_fingerprint,
+    verify_locked_subtitle_diff_integrity,
+    verify_overlay_render_windows_cache,
+)
 from .light_director import (
     build_camera_filtergraph,
     build_center_camera_plan,
@@ -65,6 +83,12 @@ from .light_director import (
     normalize_aspect_label,
     resolve_target_size,
     validate_camera_plan,
+)
+from .machine_qc import (
+    _EBUR128_I_RE,
+    _EBUR128_PEAK_RE,
+    probe_media_info as _probe_media_info_impl,
+    run_machine_qc as _run_machine_qc_impl,
 )
 from .review_dashboard import build_review_dashboard
 from .subtitle_polisher import (
@@ -81,8 +105,6 @@ _SRT_TIME_RE = re.compile(
     r"^\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*$"
 )
 _ASS_CONTROL_RE = re.compile(r"[{}\\]")
-_EBUR128_I_RE = re.compile(r"\bI:\s*(-?\d+(?:\.\d+)?|-?inf)\s*LUFS", re.IGNORECASE)
-_EBUR128_PEAK_RE = re.compile(r"\bPeak:\s*(-?\d+(?:\.\d+)?|-?inf)\s*dBFS", re.IGNORECASE)
 _HEX_COLOR_RE = re.compile(r"^(?:#|0[xX])([0-9A-Fa-f]{6})$")
 _STATIC_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
 _VISUAL_HARD_ERROR_CODES: frozenset[str] = frozenset(
@@ -193,74 +215,14 @@ def probe_media_info(
     *,
     ffprobe_bin: str = "ffprobe",
 ) -> dict[str, Any]:
-    """使用 `ffprobe` 探测媒体宽高、帧率、时长、色彩空间与音轨存在性。"""
+    """使用 `ffprobe` 探测媒体宽高、帧率、时长、色彩空间与音轨存在性（委托 `polish.machine_qc` 保持向后兼容）。"""
 
-    vpath = Path(video_path)
-    if not vpath.is_file():
-        raise PolishError(f"视频文件不存在: {vpath}")
-
-    cmd = [
-        ffprobe_bin,
-        "-v",
-        "error",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        str(vpath),
-    ]
-    proc = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-    if proc.returncode != 0:
-        raise PolishError(f"ffprobe 探测失败 ({vpath}): {proc.stderr.strip()}")
-
-    data = json.loads(proc.stdout or "{}")
-    streams = data.get("streams") or []
-    fmt = data.get("format") or {}
-
-    vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    if vstream is None:
-        raise PolishError(f"媒体文件不含视频轨: {vpath}")
-
-    width = int(vstream.get("width") or 1920)
-    height = int(vstream.get("height") or 1080)
-
-    fps = 30.0
-    for fps_key in ("avg_frame_rate", "r_frame_rate"):
-        raw_rate = str(vstream.get(fps_key) or "")
-        if "/" in raw_rate:
-            num_s, den_s = raw_rate.split("/", 1)
-            try:
-                num_v, den_v = float(num_s), float(den_s)
-                if num_v > 0 and den_v > 0:
-                    fps = num_v / den_v
-                    break
-            except ValueError:
-                continue
-
-    dur_sec = 0.0
-    for cand in (fmt.get("duration"), vstream.get("duration")):
-        try:
-            if cand is not None and float(cand) > 0:
-                dur_sec = float(cand)
-                break
-        except (TypeError, ValueError):
-            continue
-    duration_ms = max(1, int(round(dur_sec * 1000.0)))
-
-    return {
-        "width": width,
-        "height": height,
-        "fps": round(fps, 4),
-        "duration_ms": duration_ms,
-        "has_audio": astream is not None,
-        "codec": str(vstream.get("codec_name") or "h264"),
-        "color_space": str(vstream.get("color_space") or "unknown"),
-        "color_primaries": str(vstream.get("color_primaries") or "unknown"),
-        "color_trc": str(vstream.get("color_transfer") or "unknown"),
-        "bitrate_kbps": int(round(int(fmt.get("bit_rate") or 0) / 1000.0)) if fmt.get("bit_rate") else 0,
-        "file_size_bytes": vpath.stat().st_size,
-    }
+    return _probe_media_info_impl(
+        video_path,
+        ffprobe_bin=ffprobe_bin,
+        subprocess_run=subprocess.run,
+        error_cls=PolishError,
+    )
 
 
 def parse_and_validate_srt(
@@ -375,17 +337,22 @@ def discover_sidecars(
     brand_arg: str | None = None,
     handoff_brand_id: str | None = None,
     camera_plan_arg: str | Path | None = None,
+    multicam_plan_arg: str | Path | None = None,
     broll_plan_arg: str | Path | None = None,
     overlay_spec_arg: str | Path | None = None,
     sfx_plan_arg: str | Path | None = None,
     bgm_arg: str | Path | None = None,
     brands_dir: str | Path | None = None,
+    handoff: Mapping[str, Any] | None = None,
+    handoff_sha256: str | None = None,
+    expected_duration_ms: int | None = None,
 ) -> dict[str, Any]:
     """按「CLI 显式参数 > Cut 级 polish_style_state.json > handoff / 项目同级文件 > 全局默认」优先级探测旁路文件。
 
     严格规则：
-    - `broll_plan.json` 仅在 `validate_contract` 通过且 `status == "locked"` 且 `assets_ready == True` 时生效，
-      否则置为 `None` 并记录跳过原因（零额外滤镜节点）。
+    - `broll_plan.json` 必须同时满足：契约合法 + 未相对当前 `handoff.json` 过期 (`stale`) +
+      `status == "locked"` 且 `assets_ready == True`，否则拒绝合入（显式 `--broll-plan` 过期直接抛 `PolishError`，
+      自动探测过期置为 `None` 并记入 `skipped_reasons["broll_plan"]` 标注 `stale`）。
     """
 
     def _first_existing(explicit: str | Path | None, candidates: Sequence[Path]) -> Path | None:
@@ -448,7 +415,7 @@ def discover_sidecars(
         [polish_dir / "sfx_plan.json", project_dir / "sfx_plan.json"],
     )
 
-    # 校验并筛选 broll_plan：仅接受 status == "locked" 且 assets_ready == True
+    # 校验并筛选 broll_plan：先验 schema，再强校验 handoff_sha256 拦截过期 (stale) 空镜，最后验 locked & assets_ready
     broll_path: Path | None = None
     broll_data: dict[str, Any] | None = None
     if broll_candidate is not None:
@@ -456,13 +423,30 @@ def discover_sidecars(
         errs = validate_contract(raw_broll, SCHEMA_BROLL_PLAN)
         if errs:
             skipped_reasons["broll_plan"] = f"broll_plan 契约校验失败: {'; '.join(errs)}"
-        elif raw_broll.get("status") != "locked" or raw_broll.get("assets_ready") is not True:
-            skipped_reasons["broll_plan"] = (
-                f"broll_plan 未锁定或素材未就绪 (status={raw_broll.get('status')!r}, assets_ready={raw_broll.get('assets_ready')!r})，零开销跳过"
-            )
         else:
-            broll_path = broll_candidate
-            broll_data = raw_broll
+            broll_freshness = check_broll_plan_freshness(
+                raw_broll,
+                handoff=handoff,
+                handoff_sha256=handoff_sha256,
+            )
+            if broll_freshness["is_stale"]:
+                stale_msg = str(
+                    broll_freshness["reason"]
+                    or "broll_plan 已过期 (stale): handoff_sha256 与当前 handoff.json 不匹配"
+                )
+                if broll_plan_arg is not None:
+                    raise PolishError(
+                        f"显式传入的 --broll-plan 已过期 (stale)，拒绝将旧时间轴空镜合入新底片：{stale_msg}",
+                        exit_code=3,
+                    )
+                skipped_reasons["broll_plan"] = stale_msg
+            elif raw_broll.get("status") != "locked" or raw_broll.get("assets_ready") is not True:
+                skipped_reasons["broll_plan"] = (
+                    f"broll_plan 未锁定或素材未就绪 (status={raw_broll.get('status')!r}, assets_ready={raw_broll.get('assets_ready')!r})，零开销跳过"
+                )
+            else:
+                broll_path = broll_candidate
+                broll_data = raw_broll
 
     overlay_data: dict[str, Any] | None = None
     if overlay_path is not None:
@@ -543,9 +527,24 @@ def discover_sidecars(
                 if cand.is_file():
                     bgm_path = cand
 
+    try:
+        multicam_plan_data, multicam_plan_path, mc_warn = discover_effective_multicam_plan(
+            project_dir,
+            polish_dir,
+            handoff=handoff,
+            explicit_path=multicam_plan_arg,
+            expected_duration_ms=expected_duration_ms,
+        )
+    except ValueError as exc:
+        raise PolishError(str(exc)) from exc
+    if mc_warn:
+        skipped_reasons["multicam_plan"] = mc_warn
+
     return {
         "brand_profile": brand_profile,
         "camera_plan_path": camera_path,
+        "multicam_plan_path": multicam_plan_path,
+        "multicam_plan": multicam_plan_data,
         "broll_plan_path": broll_path,
         "broll_plan": broll_data,
         "overlay_spec_path": overlay_path,
@@ -636,6 +635,24 @@ def _find_handoff_in_dir(directory: Path) -> Path | None:
     return versioned[0] if versioned else None
 
 
+def _resolve_polish_directory_cut(directory: Path) -> tuple[Path, Path | None, str]:
+    """统一使用 `resolve_cut` 解析目录/项目入口的目标 Cut 目录与 `handoff.json`。
+
+    保证写锁目标（`_resolve_orchestrator_lock_dir`）与实际读写目标（`load_polish_input_context`）
+    严格遵循同一套 `state.default_cut` 与多机位 Cut 优先级，绝不出现「锁 A 读 B」。
+    """
+
+    resolved_dir = directory.resolve(strict=False)
+    try:
+        resolved_cut = resolve_cut(resolved_dir)
+    except (OSError, PermissionError, ValueError):
+        return resolved_dir, _find_handoff_in_dir(resolved_dir), "default"
+    handoff_file = resolved_cut.handoff_path
+    if handoff_file is None:
+        handoff_file = _find_handoff_in_dir(resolved_cut.cut_dir)
+    return resolved_cut.cut_dir, handoff_file, resolved_cut.cut_name
+
+
 def load_polish_input_context(
     input_path: str | Path,
     *,
@@ -645,6 +662,7 @@ def load_polish_input_context(
     workdir: str | Path | None = None,
     brand_arg: str | None = None,
     camera_plan_arg: str | Path | None = None,
+    multicam_plan_arg: str | Path | None = None,
     broll_plan_arg: str | Path | None = None,
     overlay_spec_arg: str | Path | None = None,
     sfx_plan_arg: str | Path | None = None,
@@ -657,13 +675,13 @@ def load_polish_input_context(
     target = Path(input_path).expanduser().resolve()
     handoff_file: Path | None = None
     if target.is_dir():
-        cand = _find_handoff_in_dir(target)
-        if cand is None:
-            cand = _find_handoff_in_dir(target / "cuts" / "default")
+        _cut_dir, cand, resolved_cut_name = _resolve_polish_directory_cut(target)
         if cand is not None:
             handoff_file = cand
         else:
-            raise PolishError(f"目录 {target} 中未找到 handoff.json 或 handoff-*.json")
+            raise PolishError(
+                f"目录 {target} (cut={resolved_cut_name}) 中未找到 handoff.json 或 handoff-*.json"
+            )
     elif _is_handoff_json_file(target):
         handoff_file = target
     elif not target.is_file():
@@ -728,6 +746,7 @@ def load_polish_input_context(
 
         # 检查是否含音轨（优先从 handoff.audio 推断，避免无谓阻塞；有 ffprobe 也可按需核验）
         has_audio = bool(handoff.get("audio") is not None)
+        handoff_file_sha = file_sha256(handoff_file)
 
         sidecars = discover_sidecars(
             project_dir,
@@ -735,11 +754,15 @@ def load_polish_input_context(
             brand_arg=brand_arg,
             handoff_brand_id=handoff.get("brand_id"),
             camera_plan_arg=camera_plan_arg,
+            multicam_plan_arg=multicam_plan_arg,
             broll_plan_arg=broll_plan_arg,
             overlay_spec_arg=overlay_spec_arg,
             sfx_plan_arg=sfx_plan_arg,
             bgm_arg=bgm_arg,
             brands_dir=brands_dir,
+            handoff=handoff,
+            handoff_sha256=handoff_file_sha,
+            expected_duration_ms=int(edited["duration_ms"]),
         )
         if legacy_sha_warning:
             sidecars.setdefault("warnings", []).append(legacy_sha_warning)
@@ -751,7 +774,7 @@ def load_polish_input_context(
             project_dir=project_dir,
             polish_dir=polish_dir,
             handoff_path=handoff_file,
-            handoff_sha256=file_sha256(handoff_file),
+            handoff_sha256=handoff_file_sha,
             video_path=vpath,
             video_sha256=actual_video_sha,
             srt_path=resolved_srt,
@@ -776,6 +799,7 @@ def load_polish_input_context(
             needs_transcribe=False,
             discovered_sidecars={
                 "camera_plan": sidecars["camera_plan_path"],
+                "multicam_plan": sidecars["multicam_plan_path"],
                 "broll_plan": sidecars["broll_plan_path"],
                 "overlay_spec": sidecars["overlay_spec_path"],
                 "sfx_plan": sidecars["sfx_plan_path"],
@@ -815,11 +839,13 @@ def load_polish_input_context(
         polish_dir,
         brand_arg=brand_arg,
         camera_plan_arg=camera_plan_arg,
+        multicam_plan_arg=multicam_plan_arg,
         broll_plan_arg=broll_plan_arg,
         overlay_spec_arg=overlay_spec_arg,
         sfx_plan_arg=sfx_plan_arg,
         bgm_arg=bgm_arg,
         brands_dir=brands_dir,
+        expected_duration_ms=int(info["duration_ms"]),
     )
 
     ctx = PolishInputContext(
@@ -868,6 +894,7 @@ def load_polish_input_context(
         needs_transcribe=needs_transcribe,
         discovered_sidecars={
             "camera_plan": sidecars["camera_plan_path"],
+            "multicam_plan": sidecars["multicam_plan_path"],
             "broll_plan": sidecars["broll_plan_path"],
             "overlay_spec": sidecars["overlay_spec_path"],
             "sfx_plan": sidecars["sfx_plan_path"],
@@ -2137,109 +2164,18 @@ def run_machine_qc(
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
 ) -> dict[str, Any]:
-    """执行渲染后全片机器质检：`-xerror` 空解码 + `ebur128` 响度/真峰值 + `bt709` 色彩核验。"""
+    """执行渲染后全片机器质检（委托 `polish.machine_qc`，保留原符号与 mock 兼容）。"""
 
-    vpath = Path(video_path)
-    warnings: list[str] = []
-    info = probe_media_info(vpath, ffprobe_bin=ffprobe_bin)
-
-    # 1. 全片 -xerror 空解码校验
-    dec_cmd = [ffmpeg_bin, "-hide_banner", "-v", "error", "-xerror", "-i", str(vpath), "-f", "null", "-"]
-    dec_proc = subprocess.run(dec_cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
-    decode_ok = dec_proc.returncode == 0
-    if not decode_ok:
-        warnings.append(f"空解码报错: {dec_proc.stderr.strip()[:200]}")
-
-    # 2. 分辨率与色彩空间核验
-    if expected_size is not None and (info["width"], info["height"]) != expected_size:
-        warnings.append(f"输出分辨率 {info['width']}x{info['height']} 与预期 {expected_size[0]}x{expected_size[1]} 不符")
-    color_bt709_ok = info.get("color_primaries") == "bt709" and info.get("color_space") == "bt709"
-    if not color_bt709_ok:
-        warnings.append(f"色彩空间非完整 bt709 (primaries={info.get('color_primaries')}, space={info.get('color_space')})")
-
-    # 3. ebur128 响度与真峰值测量（显式识别可验证全静音；解析失败或真峰超限严格判 fail，绝不误放行）
-    measured_lufs: float | None = None
-    measured_peak: float | None = None
-    audio_lufs_ok = True
-    true_peak_ok = True
-    is_silence = False
-    audio_measurement_failed = False
-    audio_qc_status = "no_audio"
-    if info["has_audio"]:
-        eb_cmd = [
-            ffmpeg_bin,
-            "-hide_banner",
-            "-nostats",
-            "-i",
-            str(vpath),
-            "-vn",
-            "-af",
-            "ebur128=peak=true",
-            "-f",
-            "null",
-            "-",
-        ]
-        eb_proc = subprocess.run(eb_cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
-        stderr_txt = eb_proc.stderr or ""
-        summary_idx = stderr_txt.rfind("Summary:")
-        section = stderr_txt[summary_idx:] if summary_idx != -1 else stderr_txt
-        tp_idx = section.find("True peak:")
-        tp_slice = section[tp_idx:] if tp_idx != -1 else section
-
-        i_matches = _EBUR128_I_RE.findall(section)
-        p_matches = _EBUR128_PEAK_RE.findall(tp_slice)
-        if eb_proc.returncode != 0 or not i_matches or not p_matches:
-            audio_lufs_ok = False
-            true_peak_ok = False
-            audio_measurement_failed = True
-            audio_qc_status = "measurement_failed"
-            warnings.append(f"ebur128 音频响度/真峰值测量失败 (exit={eb_proc.returncode})，拒绝放行")
-        else:
-            raw_i = i_matches[-1].strip().lower()
-            raw_p = p_matches[-1].strip().lower()
-            if raw_p in ("-inf", "inf") or raw_i in ("-inf", "inf"):
-                is_silence = True
-                measured_lufs = None
-                measured_peak = None
-                audio_lufs_ok = True
-                true_peak_ok = True
-                audio_qc_status = "verified_silence"
-            else:
-                measured_lufs = float(raw_i)
-                measured_peak = float(raw_p)
-                audio_qc_status = "measured"
-                tp_ceiling = float(max_true_peak_dbtp)
-                low_lufs = min(float(target_lufs) - 2.0, tp_ceiling - 3.5)
-                high_lufs = float(target_lufs) + 2.0
-                if not (low_lufs <= measured_lufs <= high_lufs):
-                    audio_lufs_ok = False
-                    warnings.append(f"综合响度 {measured_lufs:.1f} LUFS 偏离 {target_lufs:.1f}±2 LUFS 区间")
-                if measured_peak > tp_ceiling + 0.05:
-                    true_peak_ok = False
-                    warnings.append(f"真峰值 {measured_peak:.2f} dBTP 超过 {tp_ceiling:.1f} dBTP 护栏")
-
-    if not decode_ok or not true_peak_ok or audio_measurement_failed:
-        status = "fail"
-    elif warnings:
-        status = "warn"
-    else:
-        status = "pass"
-
-    return {
-        "status": status,
-        "checked_at": _utc_now_iso(),
-        "decode_ok": decode_ok,
-        "audio_lufs_ok": audio_lufs_ok,
-        "true_peak_ok": true_peak_ok,
-        "audio_measurement_failed": audio_measurement_failed,
-        "audio_qc_status": audio_qc_status,
-        "is_silence": is_silence,
-        "color_bt709_ok": color_bt709_ok,
-        "measured_lufs": measured_lufs,
-        "measured_true_peak_dbtp": measured_peak,
-        "video_info": info,
-        "warnings": warnings,
-    }
+    return _run_machine_qc_impl(
+        video_path,
+        expected_size=expected_size,
+        target_lufs=target_lufs,
+        max_true_peak_dbtp=max_true_peak_dbtp,
+        ffmpeg_bin=ffmpeg_bin,
+        ffprobe_bin=ffprobe_bin,
+        media_prober=probe_media_info,
+        subprocess_run=subprocess.run,
+    )
 
 
 # ============ v3 三维风格解析、开场/正文分界与预演辅助 ============
@@ -2905,6 +2841,7 @@ def _compute_auto_overlay_plan_fingerprint(
     speakers: Sequence[Mapping[str, Any]],
     quotes: Sequence[Mapping[str, Any]],
     theme: Mapping[str, Any],
+    multicam_plan: Mapping[str, Any] | None = None,
 ) -> str:
     """计算自动编排 overlay_spec 的规划指纹（严禁纳入 audio 字段，保证仅换 BGM 绝不击穿 Track B 与 -c:v copy 缓存）。"""
 
@@ -2946,6 +2883,7 @@ def _compute_auto_overlay_plan_fingerprint(
             "palette": dict(palette),
         },
         "broll_busy": broll_busy,
+        "multicam_plan": summarize_multicam_plan_for_fingerprint(multicam_plan),
         "theme": dict(theme) if isinstance(theme, Mapping) else {},
         "speakers": [dict(sp) for sp in speakers if isinstance(sp, Mapping)],
         "chapters": [
@@ -3060,27 +2998,38 @@ def _load_locked_subtitle_segments(
     locked_diff_path: Path | None,
     *,
     duration_ms: int | None = None,
+    expected_diff_sha256: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """从 Gate 2 冻结的精校字幕快照恢复可见字幕段与统计（优先保留 diff JSON 中的词级时间信息）。"""
+    """从 Gate 2 冻结的精校字幕快照恢复可见字幕段与统计（消费 diff JSON 前强校验 SHA-256）。"""
 
     stats: dict[str, Any] = {}
     if locked_diff_path is not None and locked_diff_path.is_file():
+        norm_expected = str(expected_diff_sha256 or "").strip().lower()
+        if not norm_expected:
+            raise PolishError(
+                "Gate 2 精校字幕 diff 缺少校验哈希 subtitle_polish_diff_sha256，拒绝消费未校验的 polished_segments"
+            )
+        actual_diff_sha = file_sha256(locked_diff_path)
+        if actual_diff_sha != norm_expected:
+            raise PolishError(
+                f"Gate 2 精校字幕 diff 内容哈希校验失败（期望 {norm_expected[:12]}，实际 {actual_diff_sha[:12]}），拒绝渲染"
+            )
         try:
             diff_doc = read_json(locked_diff_path)
-            if isinstance(diff_doc, Mapping):
-                if isinstance(diff_doc.get("stats"), Mapping):
-                    stats = dict(diff_doc["stats"])
-                raw_segs = diff_doc.get("polished_segments")
-                if isinstance(raw_segs, Sequence) and not isinstance(raw_segs, (str, bytes)):
-                    visible = [
-                        dict(s)
-                        for s in raw_segs
-                        if isinstance(s, Mapping) and not s.get("hidden")
-                    ]
-                    if visible:
-                        return visible, stats
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            raise PolishError(f"Gate 2 精校字幕 diff 文件损坏无法解析: {exc}") from exc
+        if isinstance(diff_doc, Mapping):
+            if isinstance(diff_doc.get("stats"), Mapping):
+                stats = dict(diff_doc["stats"])
+            raw_segs = diff_doc.get("polished_segments")
+            if isinstance(raw_segs, Sequence) and not isinstance(raw_segs, (str, bytes)):
+                visible = [
+                    dict(s)
+                    for s in raw_segs
+                    if isinstance(s, Mapping) and not s.get("hidden")
+                ]
+                if visible:
+                    return visible, stats
     parsed = parse_and_validate_srt(locked_srt_path, duration_ms=duration_ms)
     return parsed, stats
 
@@ -3144,6 +3093,123 @@ def _build_cover_spec_from_copy(
 # ============ 总控编排器 PolishOrchestrator ============
 
 
+def _resolve_orchestrator_lock_dir(input_path: str | Path, workdir: str | Path | None = None) -> Path | None:
+    """推导写锁目标 Cut 目录（与 `load_polish_input_context` 共用 `_resolve_polish_directory_cut`，不提前创建不存在路径）。"""
+
+    target = Path(input_path).expanduser()
+    if not target.exists():
+        return None
+    resolved = target.resolve()
+    if resolved.is_dir():
+        cut_dir, _handoff_file, _cut_name = _resolve_polish_directory_cut(resolved)
+        return cut_dir
+    if _is_handoff_json_file(resolved):
+        return resolved.parent
+    if workdir is not None:
+        return Path(workdir).expanduser().resolve()
+    return resolved.parent / f"{resolved.stem}.talkcut"
+
+
+def _invalidate_manifest_before_video_replace(manifest_path: Path) -> bool:
+    """在原子替换磁盘 `final.mp4` 前先让旧 `polish_manifest.json` 失效并清空旧 Gate 3 审批绑定。
+
+    彻底杜绝替换后至新清单落盘前中断留下「磁盘视频 B + 旧清单 A 仍可被旧审批通过」窗口。
+    """
+
+    if not manifest_path.is_file():
+        return False
+    try:
+        prev = read_json(manifest_path)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(prev, dict):
+        return False
+    qc = prev.get("qc")
+    if not isinstance(qc, dict):
+        qc = {}
+        prev["qc"] = qc
+    qc["human_review"] = {
+        "status": "pending",
+        "board_html_rel_path": None,
+        "reviewed_at": None,
+        "reviewer": None,
+        "decision_json_rel_path": None,
+        "final_video_sha256": None,
+        "notes": "",
+    }
+    outputs = prev.get("outputs")
+    if isinstance(outputs, dict) and isinstance(outputs.get("final_video"), dict):
+        outputs["final_video"]["sha256"] = ""
+    prev["updated_at"] = _utc_now_iso()
+    atomic_write_json(manifest_path, prev)
+    return True
+
+
+def _sync_transitional_manifest_after_video_replace(
+    manifest_path: Path,
+    *,
+    final_video_meta: Mapping[str, Any],
+    machine_qc: Mapping[str, Any],
+) -> None:
+    """紧接 `os.replace` 后立即同步过渡清单的新成片 SHA 与 `human_review=pending`，防止后续阶段异常留下失配清单。"""
+
+    if not manifest_path.is_file():
+        return
+    try:
+        prev = read_json(manifest_path)
+    except (OSError, ValueError):
+        return
+    if not isinstance(prev, dict):
+        return
+    outputs = prev.get("outputs")
+    if not isinstance(outputs, dict):
+        outputs = {}
+        prev["outputs"] = outputs
+    outputs["final_video"] = copy.deepcopy(dict(final_video_meta))
+    qc = prev.get("qc")
+    if not isinstance(qc, dict):
+        qc = {}
+        prev["qc"] = qc
+    qc["machine_qc"] = copy.deepcopy(dict(machine_qc))
+    qc["human_review"] = {
+        "status": "pending",
+        "board_html_rel_path": None,
+        "reviewed_at": None,
+        "reviewer": None,
+        "decision_json_rel_path": None,
+        "final_video_sha256": None,
+        "notes": "",
+    }
+    prev["updated_at"] = _utc_now_iso()
+    atomic_write_json(manifest_path, prev)
+
+
+def _locked_input_op(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """在 `init_project` / `render` 入口统一获取共享 Cut 目录级跨进程写锁。"""
+
+    @functools.wraps(fn)
+    def _wrapper(self: PolishOrchestrator, input_path: str | Path, *args: Any, **kwargs: Any) -> Any:
+        pw = kwargs.get("preview_window")
+        if pw is not None and (isinstance(pw, bool) or float(pw) <= 0.0):
+            raise PolishError(f"preview_window 必须大于 0 秒，当前为: {pw!r}")
+        lock_dir = _resolve_orchestrator_lock_dir(input_path, workdir=kwargs.get("workdir"))
+        with self._acquire_cut_lock(lock_dir):
+            return fn(self, input_path, *args, **kwargs)
+
+    return _wrapper
+
+
+def _locked_ctx_op(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """在基于 `PolishInputContext` 的写操作入口获取共享 Cut 目录级跨进程写锁。"""
+
+    @functools.wraps(fn)
+    def _wrapper(self: PolishOrchestrator, ctx: PolishInputContext, *args: Any, **kwargs: Any) -> Any:
+        with self._acquire_cut_lock(ctx.project_dir):
+            return fn(self, ctx, *args, **kwargs)
+
+    return _wrapper
+
+
 class PolishOrchestrator:
     """`pe polish` 端到端单遍合成与插件调度总控。"""
 
@@ -3154,10 +3220,34 @@ class PolishOrchestrator:
         plugin_runner: PluginRunner | None = None,
         ffmpeg_bin: str = "ffmpeg",
         ffprobe_bin: str = "ffprobe",
+        lock_timeout_s: float = 15.0,
     ) -> None:
         self.plugin_runner = plugin_runner or PluginRunner(repo_root=repo_root)
         self.ffmpeg_bin = ffmpeg_bin
         self.ffprobe_bin = ffprobe_bin
+        self.lock_timeout_s = max(0.0, float(lock_timeout_s))
+
+    @contextmanager
+    def _acquire_cut_lock(
+        self,
+        cut_dir: Path | None,
+        *,
+        timeout_s: float | None = None,
+    ) -> Iterator[Path | None]:
+        """在写/渲染入口获取共享跨进程目录级文件锁，超时转为可读 `PolishError`。"""
+
+        if cut_dir is None:
+            yield None
+            return
+        eff_timeout = self.lock_timeout_s if timeout_s is None else max(0.0, float(timeout_s))
+        try:
+            with cut_write_lock(cut_dir, timeout_s=eff_timeout) as lock_path:
+                yield lock_path
+        except CutLockTimeoutError as exc:
+            raise PolishError(
+                f"无法获取 Cut 目录写锁，请等待另一 Studio 实例或 CLI 渲染/写入任务完成：{exc}",
+                exit_code=1,
+            ) from exc
 
     def _load_state(self, polish_dir: Path) -> dict[str, Any]:
         state_path = polish_dir / ".state.json"
@@ -3252,6 +3342,7 @@ class PolishOrchestrator:
                 error={"code": exc.exit_category.name, "message": exc.message},
             )
 
+    @_locked_input_op
     def init_project(
         self,
         input_path: str | Path,
@@ -3266,6 +3357,7 @@ class PolishOrchestrator:
         srt_path: str | Path | None = None,
         visual_only: bool = False,
         disable_subtitle_polish: bool = False,
+        multicam_plan_path: str | Path | None = None,
         workdir: str | Path | None = None,
         brands_dir: str | Path | None = None,
     ) -> dict[str, Any]:
@@ -3277,6 +3369,7 @@ class PolishOrchestrator:
             visual_only=visual_only,
             workdir=workdir,
             brand_arg=brand,
+            multicam_plan_arg=multicam_plan_path,
             brands_dir=brands_dir,
             ffprobe_bin=self.ffprobe_bin,
         )
@@ -3426,6 +3519,7 @@ class PolishOrchestrator:
             )
             init_visual_segments = sub_polish["visible_segments"] if sub_polish is not None else ctx.segments
             init_copy_hash = _compute_copy_sheet_hash_for_overlay(polish_spec)
+            init_multicam_plan = sidecars.get("multicam_plan")
             init_auto_ov_fp = _compute_auto_overlay_plan_fingerprint(
                 style_id=style_bundle["pack_id"],
                 aspect=norm_aspect,
@@ -3443,6 +3537,7 @@ class PolishOrchestrator:
                 speakers=ctx.speakers,
                 quotes=ctx.quotes,
                 theme=ctx.theme,
+                multicam_plan=init_multicam_plan,
             )
             need_init_auto_plan = (
                 init_overlay_spec is None
@@ -3471,6 +3566,29 @@ class PolishOrchestrator:
                     if init_plan_backend in {"rk", "hyperframes"}
                     else (init_brand_backend if init_brand_backend in {"auto", "rk", "hyperframes"} else "auto")
                 )
+                init_ap_params: dict[str, Any] = {
+                    "handoff": synth_handoff_init,
+                    "effective_plan": effective_plan,
+                    "aspect": norm_aspect,
+                    "style_id": style_bundle["pack_id"],
+                    "preview_window": None,
+                    "copy_hash": init_copy_hash,
+                    "plan_fingerprint": init_auto_ov_fp,
+                    "copy_sheet": polish_spec,
+                    "brand_profile": brand_profile,
+                    "broll_plan": sidecars.get("broll_plan"),
+                    "body_start_ms": init_body_start_ms,
+                    "backend": init_overlay_backend,
+                    "canvas": {
+                        "width": init_target_size[0],
+                        "height": init_target_size[1],
+                        "fps": ctx.fps,
+                        "duration_ms": ctx.duration_ms,
+                    },
+                    "out_spec_path": str(init_auto_spec_target),
+                }
+                if isinstance(init_multicam_plan, Mapping):
+                    init_ap_params["multicam_plan"] = dict(init_multicam_plan)
                 ap_init = self._try_run_plugin(
                     "overlay_bridge",
                     [],
@@ -3478,27 +3596,7 @@ class PolishOrchestrator:
                         "schema_version": "talkcut.plugin_req/v1",
                         "action": "auto_plan",
                         "workdir": str(init_work_dir),
-                        "params": {
-                            "handoff": synth_handoff_init,
-                            "effective_plan": effective_plan,
-                            "aspect": norm_aspect,
-                            "style_id": style_bundle["pack_id"],
-                            "preview_window": None,
-                            "copy_hash": init_copy_hash,
-                            "plan_fingerprint": init_auto_ov_fp,
-                            "copy_sheet": polish_spec,
-                            "brand_profile": brand_profile,
-                            "broll_plan": sidecars.get("broll_plan"),
-                            "body_start_ms": init_body_start_ms,
-                            "backend": init_overlay_backend,
-                            "canvas": {
-                                "width": init_target_size[0],
-                                "height": init_target_size[1],
-                                "fps": ctx.fps,
-                                "duration_ms": ctx.duration_ms,
-                            },
-                            "out_spec_path": str(init_auto_spec_target),
-                        },
+                        "params": init_ap_params,
                     },
                     output_path=init_work_dir / "overlay_auto_plan_init_result.json",
                 )
@@ -3535,6 +3633,7 @@ class PolishOrchestrator:
             srt_rel_path=srt_rel,
             subtitle_polish_diff_md=sub_polish["diff_markdown"] if sub_polish else None,
             subtitle_polished_srt_path=sub_polish["srt_path"] if sub_polish else None,
+            subtitle_polish_diff_path=sub_polish["diff_json_path"] if sub_polish else None,
         )
 
         # 若 auto_activated 且尚无 camera_plan.json，则自动产出 camera_plan
@@ -3575,6 +3674,7 @@ class PolishOrchestrator:
             "needs_transcribe": ctx.needs_transcribe,
         }
 
+    @_locked_ctx_op
     def generate_camera_plan(
         self,
         ctx: PolishInputContext,
@@ -3707,6 +3807,7 @@ class PolishOrchestrator:
             "warnings": warnings,
         }
 
+    @_locked_input_op
     def render(
         self,
         input_path: str | Path,
@@ -3722,6 +3823,7 @@ class PolishOrchestrator:
         srt_path: str | Path | None = None,
         visual_only: bool = False,
         camera_plan_path: str | Path | None = None,
+        multicam_plan_path: str | Path | None = None,
         broll_plan_path: str | Path | None = None,
         overlay_spec_path: str | Path | None = None,
         sfx_plan_path: str | Path | None = None,
@@ -3758,6 +3860,7 @@ class PolishOrchestrator:
             workdir=workdir,
             brand_arg=brand,
             camera_plan_arg=camera_plan_path,
+            multicam_plan_arg=multicam_plan_path,
             broll_plan_arg=broll_plan_path,
             overlay_spec_arg=overlay_spec_path,
             sfx_plan_arg=sfx_plan_path,
@@ -3886,6 +3989,7 @@ class PolishOrchestrator:
         eff_ctx = ctx
         eff_broll_plan = copy.deepcopy(sidecars.get("broll_plan")) if isinstance(sidecars.get("broll_plan"), Mapping) else None
         eff_overlay_spec = copy.deepcopy(sidecars.get("overlay_spec")) if isinstance(sidecars.get("overlay_spec"), Mapping) else None
+        eff_multicam_plan = copy.deepcopy(sidecars.get("multicam_plan")) if isinstance(sidecars.get("multicam_plan"), Mapping) else None
         eff_chapters = [dict(c) for c in (compiled_spec.get("chapters") or ctx.chapters) if isinstance(c, Mapping)]
         if is_preview and preview_window is not None:
             req_dur_ms = max(200, int(round(float(preview_window) * 1000.0)))
@@ -3922,6 +4026,10 @@ class PolishOrchestrator:
             if isinstance(eff_broll_plan, dict) and isinstance(eff_broll_plan.get("slots"), list):
                 eff_broll_plan["slots"] = _retime_span_list(
                     eff_broll_plan["slots"], win_start_ms=win_start_ms, win_dur_ms=actual_dur_ms
+                )
+            if isinstance(eff_multicam_plan, Mapping):
+                eff_multicam_plan = retime_multicam_plan_for_preview(
+                    eff_multicam_plan, win_start_ms=win_start_ms, win_dur_ms=actual_dur_ms
                 )
             if isinstance(eff_overlay_spec, dict):
                 if overlay_spec_path is None and _is_auto_planned_overlay_spec(eff_overlay_spec):
@@ -4001,22 +4109,30 @@ class PolishOrchestrator:
                         "（可能切换了风格/词表或传入了 --no-subtitle-polish）。"
                         "请重新执行 `pe polish init` / 导出并锁版 画面文字编订.md，或显式传 --allow-unconfirmed-copy。"
                     )
-                locked_srt_file = ctx.polish_dir / str(locked_srt_rel or "subtitle_polished.locked.srt")
-                locked_diff_file = (
-                    (ctx.polish_dir / str(locked_diff_rel))
-                    if isinstance(locked_diff_rel, str) and locked_diff_rel.strip()
-                    else None
+                diff_ok, diff_reason, verified_locked_diff, verified_diff_sha = verify_locked_subtitle_diff_integrity(
+                    ctx.polish_dir,
+                    gate2_snapshot,
+                    live_diff_path=probe_sub.get("diff_json_path") if isinstance(probe_sub, Mapping) else None,
                 )
+                if not diff_ok:
+                    raise PolishError(diff_reason)
+                locked_srt_file = ctx.polish_dir / str(locked_srt_rel or "subtitle_polished.locked.srt")
                 canonical_srt = ctx.polish_dir / "subtitle_polished.srt"
                 canonical_diff = ctx.polish_dir / "subtitle_polish_diff.json"
                 if locked_srt_file.is_file():
                     _sync_file_atomic(locked_srt_file, canonical_srt)
-                if locked_diff_file is not None and locked_diff_file.is_file():
-                    _sync_file_atomic(locked_diff_file, canonical_diff)
+                if verified_locked_diff is not None and verified_locked_diff.is_file() and not canonical_diff.is_file():
+                    _sync_file_atomic(verified_locked_diff, canonical_diff)
+                diff_to_consume = (
+                    (canonical_diff if canonical_diff.is_file() else verified_locked_diff)
+                    if verified_locked_diff is not None
+                    else None
+                )
                 locked_vis_segs, locked_stats = _load_locked_subtitle_segments(
                     canonical_srt if canonical_srt.is_file() else locked_srt_file,
-                    canonical_diff if canonical_diff.is_file() else locked_diff_file,
+                    diff_to_consume,
                     duration_ms=eff_ctx.duration_ms,
+                    expected_diff_sha256=verified_diff_sha,
                 )
                 sub_polish = {
                     "enabled": True,
@@ -4024,9 +4140,9 @@ class PolishOrchestrator:
                     "visible_segments": locked_vis_segs,
                     "srt_path": canonical_srt if canonical_srt.is_file() else locked_srt_file,
                     "diff_json_path": (
-                        canonical_diff
-                        if canonical_diff.is_file()
-                        else (locked_diff_file if locked_diff_file and locked_diff_file.is_file() else probe_sub["diff_json_path"])
+                        diff_to_consume
+                        if diff_to_consume is not None and diff_to_consume.is_file()
+                        else probe_sub["diff_json_path"]
                     ),
                     "diff_markdown": probe_sub.get("diff_markdown", "") if isinstance(probe_sub, Mapping) else "",
                     "stats": locked_stats or (dict(probe_sub.get("stats") or {}) if isinstance(probe_sub, Mapping) else {}),
@@ -4254,6 +4370,7 @@ class PolishOrchestrator:
             speakers=eff_ctx.speakers,
             quotes=eff_ctx.quotes,
             theme=eff_ctx.theme,
+            multicam_plan=eff_multicam_plan,
         )
 
         if disable_track_b:
@@ -4313,6 +4430,29 @@ class PolishOrchestrator:
                 auto_plan_out = active_work_dir / (
                     "overlay_auto_plan_preview_result.json" if is_preview else "overlay_auto_plan_result.json"
                 )
+                ap_params: dict[str, Any] = {
+                    "handoff": synth_handoff_for_ov,
+                    "effective_plan": effective_plan,
+                    "aspect": norm_aspect,
+                    "style_id": style_bundle["pack_id"],
+                    "preview_window": float(preview_window) if preview_window is not None else None,
+                    "copy_hash": expected_copy_hash,
+                    "plan_fingerprint": expected_auto_overlay_fp,
+                    "copy_sheet": spec_meta,
+                    "brand_profile": brand_profile,
+                    "broll_plan": eff_broll_plan,
+                    "body_start_ms": resolved_body_start_ms,
+                    "backend": requested_overlay_backend,
+                    "canvas": {
+                        "width": target_w,
+                        "height": target_h,
+                        "fps": eff_ctx.fps,
+                        "duration_ms": eff_ctx.duration_ms,
+                    },
+                    "out_spec_path": str(auto_spec_target),
+                }
+                if isinstance(eff_multicam_plan, Mapping):
+                    ap_params["multicam_plan"] = dict(eff_multicam_plan)
                 ap_res = self._try_run_plugin(
                     "overlay_bridge",
                     [],
@@ -4320,27 +4460,7 @@ class PolishOrchestrator:
                         "schema_version": "talkcut.plugin_req/v1",
                         "action": "auto_plan",
                         "workdir": str(active_work_dir),
-                        "params": {
-                            "handoff": synth_handoff_for_ov,
-                            "effective_plan": effective_plan,
-                            "aspect": norm_aspect,
-                            "style_id": style_bundle["pack_id"],
-                            "preview_window": float(preview_window) if preview_window is not None else None,
-                            "copy_hash": expected_copy_hash,
-                            "plan_fingerprint": expected_auto_overlay_fp,
-                            "copy_sheet": spec_meta,
-                            "brand_profile": brand_profile,
-                            "broll_plan": eff_broll_plan,
-                            "body_start_ms": resolved_body_start_ms,
-                            "backend": requested_overlay_backend,
-                            "canvas": {
-                                "width": target_w,
-                                "height": target_h,
-                                "fps": eff_ctx.fps,
-                                "duration_ms": eff_ctx.duration_ms,
-                            },
-                            "out_spec_path": str(auto_spec_target),
-                        },
+                        "params": ap_params,
                     },
                     output_path=auto_plan_out,
                 )
@@ -4413,37 +4533,40 @@ class PolishOrchestrator:
                     target_h=target_h,
                     duration_ms=eff_ctx.duration_ms,
                 )
+                live_ov_copy_sha_for_cache = compute_overlay_copy_sha256(overlay_spec)
+                win_cache_ok, _win_cache_reason, cached_resolved_wins = verify_overlay_render_windows_cache(
+                    overlay_spec,
+                    existing_wins,
+                    polish_dir=ctx.polish_dir,
+                    project_dir=ctx.project_dir,
+                    backend=resolved_in_spec,
+                    style_id=style_bundle["pack_id"],
+                    target_size=(target_w, target_h),
+                    fps=eff_ctx.fps,
+                    overlay_copy_sha256=live_ov_copy_sha_for_cache,
+                )
                 all_ready = (
                     (not is_preview)
-                    and bool(existing_wins)
                     and backend_matches_cache
                     and canvas_matches_cache
-                    and all(
-                        bool(str(w.get("output_rel_path") or "").strip())
-                        and (
-                            (
-                                (ctx.polish_dir / str(w.get("output_rel_path", ""))).is_file()
-                                and (ctx.polish_dir / str(w.get("output_rel_path", ""))).stat().st_size > 0
-                            )
-                            or (
-                                (ctx.project_dir / str(w.get("output_rel_path", ""))).is_file()
-                                and (ctx.project_dir / str(w.get("output_rel_path", ""))).stat().st_size > 0
-                            )
-                        )
-                        for w in existing_wins
-                    )
+                    and win_cache_ok
                 )
                 if dry_run:
                     overlay_backend_used = resolved_in_spec or requested_overlay_backend
                 elif all_ready and not force:
-                    for w in existing_wins:
-                        p1 = ctx.polish_dir / str(w["output_rel_path"])
-                        p2 = ctx.project_dir / str(w["output_rel_path"])
-                        overlay_windows.append({**w, "path": str(p1 if p1.is_file() else p2)})
-                    overlay_backend_used = resolved_in_spec or "rk"
+                    overlay_windows.extend(cached_resolved_wins)
+                    overlay_backend_used = resolved_in_spec
                     cache_hits.append("overlay_alpha")
                 elif overlay_plugin_available:
                     ov_out = active_work_dir / ("overlay_bridge_preview_result.json" if is_preview else "overlay_bridge_result.json")
+                    ov_render_params: dict[str, Any] = {
+                        "overlay_spec": overlay_spec,
+                        "backend": requested_overlay_backend,
+                        "out_dir": str(active_work_dir / "overlays"),
+                        "force": force,
+                    }
+                    if isinstance(eff_multicam_plan, Mapping):
+                        ov_render_params["multicam_plan"] = dict(eff_multicam_plan)
                     ov_res = self._try_run_plugin(
                         "overlay_bridge",
                         [],
@@ -4451,12 +4574,7 @@ class PolishOrchestrator:
                             "schema_version": "talkcut.plugin_req/v1",
                             "action": "render",
                             "workdir": str(active_work_dir),
-                            "params": {
-                                "overlay_spec": overlay_spec,
-                                "backend": requested_overlay_backend,
-                                "out_dir": str(active_work_dir / "overlays"),
-                                "force": force,
-                            },
+                            "params": ov_render_params,
                         },
                         output_path=ov_out,
                     )
@@ -4479,35 +4597,57 @@ class PolishOrchestrator:
                         for w in ov_res.warnings:
                             if w not in warnings:
                                 warnings.append(w)
-                        # 将已渲染窗口的相对路径与实际后端写回自动编排的 overlay_spec.json，支持二次渲染缓存命中
-                        if (
-                            (overlay_auto_planned or _is_auto_planned_overlay_spec(overlay_spec))
-                            and overlay_spec_path_resolved is not None
-                            and not is_preview
-                        ):
-                            updated_ov = copy.deepcopy(
-                                dict(odata["overlay_spec"])
-                                if isinstance(odata.get("overlay_spec"), Mapping)
-                                else dict(overlay_spec)
+                        # A6：写回带强内容指纹 render_fingerprint 的 render_windows（保留锁版 events 不改写，保障仅换 BGM 命中 -c:v copy 快路径）
+                        local_polish_spec_writable = (
+                            overlay_spec_path_resolved is not None
+                            and not explicit_cli_overlay
+                            and (
+                                overlay_auto_planned
+                                or _is_auto_planned_overlay_spec(overlay_spec)
+                                or overlay_spec_path_resolved.parent.resolve() == ctx.polish_dir.resolve()
                             )
-                            for keep_key in ("source", "plan_fingerprint", "auto_plan_meta", "suppress_ranges"):
-                                if keep_key in overlay_spec and keep_key not in updated_ov:
-                                    updated_ov[keep_key] = copy.deepcopy(overlay_spec[keep_key])
-                            if isinstance(updated_ov.get("backend"), dict):
-                                updated_ov["backend"]["resolved"] = overlay_backend_used
+                        )
+                        if local_polish_spec_writable and overlay_spec_path_resolved is not None and not is_preview:
+                            updated_ov = copy.deepcopy(dict(overlay_spec))
+                            if (
+                                "theme_tokens" not in updated_ov
+                                and isinstance(odata.get("overlay_spec"), Mapping)
+                                and isinstance(odata["overlay_spec"].get("theme_tokens"), Mapping)
+                            ):
+                                updated_ov["theme_tokens"] = copy.deepcopy(dict(odata["overlay_spec"]["theme_tokens"]))
+                            backend_blk = updated_ov.get("backend")
+                            if not isinstance(backend_blk, dict):
+                                backend_blk = {"preferred": requested_overlay_backend}
+                                updated_ov["backend"] = backend_blk
+                            backend_blk["resolved"] = overlay_backend_used
                             if frosted_regions:
                                 updated_ov["frosted_regions"] = copy.deepcopy(frosted_regions)
                             if overlay_suppress_ranges:
                                 updated_ov["suppress_ranges"] = copy.deepcopy(overlay_suppress_ranges)
+                            persisted_ov_copy_sha = compute_overlay_copy_sha256(updated_ov)
                             persisted_wins: list[dict[str, Any]] = []
                             for win_item in overlay_windows:
                                 w_copy = dict(win_item)
                                 w_path_raw = w_copy.get("path")
                                 if w_path_raw and Path(str(w_path_raw)).is_file() and Path(str(w_path_raw)).stat().st_size > 0:
-                                    w_copy["output_rel_path"] = _rel_posix(Path(str(w_path_raw)), ctx.polish_dir)
+                                    w_path_obj = Path(str(w_path_raw))
+                                    w_copy["output_rel_path"] = _rel_posix(w_path_obj, ctx.polish_dir)
+                                    w_copy["output_file_sha256"] = file_sha256(w_path_obj)
+                                    w_copy["render_fingerprint"] = compute_overlay_window_fingerprint(
+                                        w_copy,
+                                        updated_ov,
+                                        backend=overlay_backend_used,
+                                        style_id=style_bundle["pack_id"],
+                                        target_size=(target_w, target_h),
+                                        fps=eff_ctx.fps,
+                                        overlay_copy_sha256=persisted_ov_copy_sha,
+                                    )
+                                    w_copy.pop("path", None)
                                     persisted_wins.append(w_copy)
                             if persisted_wins:
                                 updated_ov["render_windows"] = persisted_wins
+                            else:
+                                updated_ov.pop("render_windows", None)
                             atomic_write_json(overlay_spec_path_resolved, updated_ov)
                             overlay_spec = updated_ov
                         cache_misses.append("overlay_alpha")
@@ -4517,6 +4657,18 @@ class PolishOrchestrator:
                             if ov_res is not None and isinstance(ov_res.error, Mapping)
                             else "渲染失败"
                         )
+                        # A8：正式渲染含 Track B 已确认视觉事件且 overlay_bridge 因 Visual QC 报错拒绝时，严禁静默降级 Track A 吞卡假装成功
+                        if (
+                            not is_preview
+                            and not disable_track_b
+                            and overlay_spec_has_visual_events(overlay_spec)
+                            and is_overlay_visual_qc_rejection(ov_res)
+                        ):
+                            raise PolishError(
+                                f"Track B Visual QC 硬拦截，拒绝静默降级为纯 Track A 吞掉已确认动效卡片 ({ov_err})。"
+                                "请修复动效坐标/安全区/时间重叠后重试，或显式传 --no-track-b 关闭 Track B。",
+                                exit_code=3,
+                            )
                         overlay_windows = []
                         frosted_regions = []
                         warnings.append(f"overlay_bridge 插件不可用 ({ov_err})，已回退纯 Track A 合成并跳过对应毛玻璃框")
@@ -5537,9 +5689,17 @@ class PolishOrchestrator:
                     f"成片音频/解码机器质检硬拦截，已拒绝接收新成片与缓存登记: {'; '.join(mqc_raw['warnings'])}"
                 )
 
+            manifest_filename = "polish_manifest_preview.json" if is_preview else "polish_manifest.json"
+            target_manifest_path = ctx.polish_dir / manifest_filename
+            replaced_final_video = False
+            manifest_invalidated_before_replace = False
             if staging_video_path is not None and staging_video_path.is_file():
+                # Gate 3 原子覆盖顺序：先使旧清单失效并清空旧审批 SHA，再原子替换磁盘视频，
+                # 彻底消除中途崩溃留下「视频 B + 旧清单 A（仍可被旧审批通过）」窗口。
+                manifest_invalidated_before_replace = _invalidate_manifest_before_video_replace(target_manifest_path)
                 os.replace(staging_video_path, final_video_path)
                 staging_video_path = None
+                replaced_final_video = True
                 self._record_stage_cache(state, video_stage, video_sig, [final_video_path])
                 self._record_stage_cache(state, composite_stage, render_sig, [final_video_path])
                 self._save_state(ctx.polish_dir, state)
@@ -5573,6 +5733,12 @@ class PolishOrchestrator:
                 "measured_lufs": mqc_raw["measured_lufs"],
                 "measured_true_peak_dbtp": mqc_raw["measured_true_peak_dbtp"],
             }
+            if replaced_final_video and manifest_invalidated_before_replace:
+                _sync_transitional_manifest_after_video_replace(
+                    target_manifest_path,
+                    final_video_meta=final_video_meta,
+                    machine_qc=machine_qc,
+                )
         else:
             machine_qc = {
                 "status": "pending",
@@ -5914,6 +6080,7 @@ class PolishOrchestrator:
             "filter_complex_path": str(filter_script_path),
             "filter_summary": fg,
             "ffmpeg_command": ffmpeg_cmd,
+            "skipped_sidecars": dict(sidecars["skipped_reasons"]),
             "warnings": warnings,
         }
 

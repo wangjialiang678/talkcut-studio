@@ -1,6 +1,6 @@
 ---
 name: video-polish
-description: "成片视觉包装、声明式风格模板（signature-interview-v1 等）、展示字幕精校、重点动效与胸口真毛玻璃人名条、双人横转竖导播切镜、分幕 BGM/震撼 SFX 终混、无字幕底片三画幅封面、可编辑 NLE 工程导出与零服务离线 HTML 四态验收看板。直接承接 talkcut 的 handoff.json (v1) 或任意外部 MP4+SRT 成片，单遍 FFmpeg 复杂滤镜直出节目级成品，内置 Gate 2 文案与 5 秒 BGM 混听闸门。当用户要给视频套旗舰/口播风格模板、加章节进度条、精校字幕、加金句青蓝闪入或金框盖章动效、加胸口毛玻璃人名条、双人访谈横转竖切特写、铺分幕 BGM 与转场音效、做 3:4/4:3/16:9 封面、导出剪映/达芬奇/FCP 工程或生成离线审片看板时使用。关键词：视频包装、风格模板、signature-interview、章节进度条、字幕精校、花字、动效、毛玻璃人名条、双人切镜、横转竖、加BGM、加音效、做封面、剪映草稿、达芬奇工程、FCPXML、审片看板、video-polish。NOT：删减口播句子/声道级去口癖/多机位同步切镜或原片转码压缩（用 talkcut）；搜索外部空镜素材、截网页/代码例证或维护本地空镜素材库（用 video-broll）；纯 AI 文生视频画面。"
+description: "成片视觉包装、声明式风格模板（signature-interview-v1 等）、展示字幕精校、重点动效与 S4 毛玻璃名牌、横转竖导播切镜、分幕 BGM/SFX 终混、无字幕底片三画幅封面、NLE 工程与离线四态看板，承接 handoff.json 单遍 FFmpeg 直出。NOT：删减口播/声道去口癖/物理多机位同步或原片转码（用 talkcut）；搜空镜/网页例证或管本地空镜库（用 video-broll）；AI 文生视频。"
 version: "3.1.0"
 platform: universal
 category: media
@@ -33,9 +33,11 @@ metadata:
 4. **渲染前必做预演/静帧目检**：启用 Track B 透明动效、新风格或新封面时，先跑 `--preview-window 12` 或抽帧目检，确认无压脸、无越界（9:16 硬锁 `x∈[0.05, 0.85], y∈[0.08, 0.78]`）。
 5. **Gate 3 四态分离，绝不替人勾选**：`machine_qc` 通过绝不等于 `human_review` 通过；弹窗网页验收必须走 `HTTP/1.1` + `Cache-Control: no-cache` 服务或 `$PE studio`，防浏览器缓存旧成片。
 
-## 0. 入口与风格包初始化
+## 0. 入口、上下游交接与风格包初始化
 
-设 `PE="bash <talkcut_skill目录>/scripts/pe.sh"`（或全局 `pe`）。内置 4 套声明式风格包：`signature-interview-v1`（旗舰访谈）、`dense-knowledge-v2`（朝白高密口播）、`ceibs-cinema-restraint`（电影克制）、`supplier-talking-head-v1`（校准单人口播）；用户自建包放 `~/.talkcut/style-packs/` 即刻热加载。
+设 `PE="bash <本skill目录>/scripts/pe.sh"`（或全局 `pe`）。内置 4 套声明式风格包：`signature-interview-v1`（旗舰访谈）、`dense-knowledge-v2`（朝白高密口播）、`ceibs-cinema-restraint`（电影克制）、`supplier-talking-head-v1`（校准单人口播）；用户自建包放 `~/.talkcut/style-packs/` 即刻热加载。
+
+- **当前 Cut / Gate 状态与上下游交接**：上游承接 `talkcut` 定稿 `handoff.json` 与可选 `video-broll` 已锁定 `broll_plan.json`（均可在 `$PE studio <id> --open` 统一核对当前 Cut、产物版本与 Gate 2/3 状态）；发现口播漏剪退回 `talkcut`，需补空镜交 `video-broll`。
 
 ```bash
 $PE brand show --json

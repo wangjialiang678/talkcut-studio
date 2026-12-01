@@ -1,6 +1,6 @@
 ---
 name: video-broll
-description: "口播与课程视频的自动空镜检索、本地私房素材库管理、真实网页/代码例证取证与抽象图解编排台。读取 talkcut 产出的已定稿 handoff.json (v1) 或任意外部 MP4+SRT，按「本地私房库（SQLite FTS5 + 团队共享）→ 免版权图库 API（Pexels/Pixabay/Coverr/Unsplash）+ 百炼 qwen3.7-flash 3 级降级 VLM 质检 → Playwright 真实网页/滚动录屏/终端取证 → 抽象概念图解卡片」四源分流，严格锁死触发词时间戳绝不抢拍，支持 9:16 横屏空镜 letterbox_blur 下沿锁死 y=0.600，经离线 Contact Sheet 人工选片锁定后输出 broll_plan.json 供 video-polish 单遍无损合入。当用户要给视频配空镜、插 B-roll 画面、自动搜配图素材、截取网页/GitHub/文档/真实终端做例证，或扫描归档检索自己的本地空镜库时使用。关键词：配空镜、加空镜、B-roll、broll、插画面、搜视频素材、空镜库、私房素材库、网页取证、录屏例证、选片表、video-broll。NOT：剪辑口播内容/声道级去口癖/转写字幕或压缩原片（用 talkcut）；加风格模板/章节条/字幕精校/动效/BGM音效/封面/离线看板或最终成片渲染导出（用 video-polish）。"
+description: "口播与课程视频的空镜编排与本地私房库管理台。基于已定稿 handoff.json 或 MP4+SRT，按本地 FTS5 私房库 → 免版权 API+VLM → Playwright 网页例证 → 图解卡四源分流，锁触发词时间戳绝不抢拍，经 Contact Sheet 锁定输出 broll_plan.json。NOT：剪口播/去口癖/转写或压缩原片（用 talkcut）；加视觉模板/动效/BGM/封面/看板或渲染（用 video-polish）。"
 version: "3.1.0"
 platform: universal
 category: media
@@ -24,15 +24,16 @@ metadata:
 
 > 素材编导态五条铁律：**本地私房库优先 → 抽象概念出图解绝不硬凑违和空镜 → `start_ms >= trigger_word.start_ms` 绝不抢拍（`trim-fillers` 收缩时间轴后必重对齐）→ 先过 Contact Sheet 人工锁片再下高清原片 → 空镜强制静音且严守 CAPTCHA/登录墙合规底线**。
 
-工具入口：`PE="bash <talkcut_skill目录>/scripts/pe.sh"`（或全局 `pe`；底层通过 `plugins/broll_engine/` 独立 `uv` 沙箱执行，零污染 Layer 1 内核）。
+工具入口：`PE="bash <本skill目录>/scripts/pe.sh"`（或全局 `pe`；底层通过 `plugins/broll_engine/` 独立 `uv` 沙箱执行，零污染 Layer 1 内核）。
 
-## 0. 意图分流与前置自检
+## 0. 意图分流、交接指针与前置自检
 
+- **当前 Cut / Gate 状态与上下游交接**：上游承接 `talkcut` 定稿且完成 `trim-fillers` 后的 `handoff.json`（可在 `$PE studio <项目id> --open` 核对当前 Cut 与 Gate 状态）；本阶段负责 Gate B 选片锁定，完成后交接 `broll_plan.json`（`status: "locked"`, `assets_ready: true`）给 **`video-polish`**。
 - **A. 管理本地/团队私房空镜库**（建库、增量入库、挂载 NAS、检索）→ 第 1 节。
 - **B. 给视频规划并锁定空镜**（承接 `talkcut` 已完成 `trim-fillers` 后的 `<项目id>`，或任意外部 `video.mp4 + .srt`）→ 第 2–4 节。
-- **C. 单次 Playwright 网页/滚动/终端取证** → 第 5 节。
+- **C. 仅规划与执行 Playwright 网页/滚动/终端取证** → 第 5 节。
 
-首次使用先跑 `$PE broll status --doctor --json` 核查 `ffmpeg`、`uv`、本地库素材数、Playwright 与可选 API Key 状态。
+首次使用先跑 `$PE doctor --json` 与 `$PE broll-lib stats --json` 核查 `ffmpeg`、`uv`、本地库素材数与可选 API Key 状态。
 
 ## 1. 本地私房空镜库（个人 + 团队共享）
 
@@ -52,7 +53,7 @@ $PE broll-lib search "程序员 敲代码" --orientation portrait --json
 # 入口 1：承接 talkcut（推荐：必须使用已定稿且完成 trim-fillers 后的 handoff.json）
 $PE broll plan <项目id> --density balanced --json
 # 入口 2：任意外部成片（SRT 自动线性插值 + 120ms 保守缓冲防抢拍）
-$PE broll plan --video edited.mp4 --srt edited.srt --project-dir ./work --json
+$PE broll plan edited.mp4 --srt edited.srt --out ./work/broll_plan.json --json
 ```
 
 - **硬时间、时间轴重对齐与 9:16 构图护栏**：
@@ -85,12 +86,12 @@ $PE broll fetch <项目id> --json
 - **合规底线**：遇到 HTTP `403/429`、登录墙或 CAPTCHA **立即中止抓取、绝不重试或绕过**，槽位标为 `blocked_by_gate`。
 - 完成后交接 `broll_plan.json`（`status: "locked"`, `assets_ready: true`）给 **`video-polish`** 单遍无损合入。
 
-## 5. 单次取证快捷命令与无 Key 优雅降级
+## 5. 仅取证规划（`--sources proof`）与无 Key 优雅降级
 
 ```bash
-$PE broll capture url "https://github.com/..." --out proof.png --highlight-text "33.1ms"
-$PE broll capture scroll "https://docs.example.com" --out scroll.mp4 --duration 4.0
-$PE broll capture term ./real_output.txt --out term.png --title "test" --highlight-error ERROR
+$PE broll plan <项目id> --sources proof --json              # 仅规划 Playwright 网页/滚动/终端例证槽位
+$PE broll review <项目id> --serve --open                    # Gate B 确认并锁定待取证槽位
+$PE broll fetch <项目id> --json                             # 执行已锁定槽位的 Playwright 截图/录屏/终端卡取证
 ```
 
 无 Stock Key 或无 DashScope Key 自动降级为「本地私房库（`--vlm mlx|ollama|none`）+ Playwright 实证 + `graphic` 图解卡」完整离线闭环。

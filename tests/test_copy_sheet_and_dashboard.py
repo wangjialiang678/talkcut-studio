@@ -10,6 +10,7 @@ from cutpoint_lab.contracts import (
     SCHEMA_POLISH_MANIFEST,
     SCHEMA_REVIEW_DECISIONS,
     atomic_write_json,
+    file_sha256,
     read_json,
     validate_contract,
 )
@@ -94,7 +95,7 @@ def _sample_polish_manifest(project_id: str = "20261129-demo", cut_name: str = "
         "mode": "from_handoff",
         "inputs": {"edited_video_sha256": "abc123"},
         "pipeline_config": {"framing_tier": "light-director"},
-        "outputs": {"final_video": {"rel_path": "final.mp4", "sha256": "deadbeef"}},
+        "outputs": {"final_video": {"rel_path": "final.mp4", "sha256": "deadbeef1234"}},
         "qc": {
             "machine_qc": {"status": "pass", "decode_ok": True},
             "semantic_review": {"status": "pass", "issues_found": 0},
@@ -293,8 +294,13 @@ class CopySheetAndDashboardTests(unittest.TestCase):
             self.assertEqual(clip_qc["human_review"]["status"], "pending")
             self.assertFalse(any(clip_qc["human_review"]["checklist"].values()))
 
-            # 4. review_decisions.json 校验与幂等回写 polish_manifest.json
-            pm_path = atomic_write_json(root / "polish_manifest.json", _sample_polish_manifest())
+            # 4. review_decisions.json 校验与幂等回写 polish_manifest.json（附真实磁盘 final.mp4 以通过 Gate 3 真文件 SHA 校验）
+            real_final = root / "final.mp4"
+            real_final.write_bytes(b"rendered-final-mp4-demo-bytes")
+            real_final_sha = file_sha256(real_final)
+            sample_pm = _sample_polish_manifest()
+            sample_pm["outputs"]["final_video"]["sha256"] = real_final_sha
+            pm_path = atomic_write_json(root / "polish_manifest.json", sample_pm)
             decisions_payload = {
                 "schema_version": SCHEMA_REVIEW_DECISIONS,
                 "manifest_sha256": res["manifest_sha256"],
@@ -306,7 +312,7 @@ class CopySheetAndDashboardTests(unittest.TestCase):
                         "clip_id": "01_demo_gap",
                         "project_id": "20261129-demo",
                         "cut_name": "default",
-                        "final_video_sha256": "deadbeef1234",
+                        "final_video_sha256": real_final_sha,
                         "human_review": "approved",
                         "checklist": {
                             "visual_clean": True,

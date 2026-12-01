@@ -1292,21 +1292,24 @@ def mix_audio_master(
 
     use_aac_at = _has_aac_at_encoder(ffmpeg)
     is_wav = out_path.suffix.lower() == ".wav"
+    # alimiter 仅控制样点峰值；AAC 编码及下游片尾 afade 二次 AAC 192k 封装均可能引入 0.4~0.8 dB 采样间真峰抬升，
+    # 因而非 WAV 母带预留更充裕的限幅安全余量，并保留下游再封装安全护栏。
+    aac_headroom = 0.75 if use_aac_at else 0.85
     if limits.get("pre_encode_limiter_dbtp") is not None:
         pre_lim = _safe_finite_float(
             limits.get("pre_encode_limiter_dbtp"),
-            max_tp - 0.35,
+            max_tp - (0.2 if is_wav else aac_headroom),
             field="master_limits.pre_encode_limiter_dbtp",
             min_val=-60.0,
             max_val=-0.5,
         )
-        base_lim_dbtp = min(pre_lim, max_tp - 0.1)
+        base_lim_dbtp = min(pre_lim, max_tp - (0.15 if is_wav else aac_headroom))
     else:
-        headroom = 0.15 if is_wav else (0.35 if use_aac_at else 0.6)
+        headroom = 0.2 if is_wav else aac_headroom
         base_lim_dbtp = max_tp - headroom
 
     if not is_wav and not use_aac_at:
-        effective_lim_dbtp = min(base_lim_dbtp, max_tp - 0.55)
+        effective_lim_dbtp = min(base_lim_dbtp, max_tp - 0.85)
     else:
         effective_lim_dbtp = base_lim_dbtp
 
@@ -1317,8 +1320,9 @@ def mix_audio_master(
     extra_gain_db = 0.0
     retries = 0
     stats: dict[str, Any] = {}
-    max_attempts = 4
+    max_attempts = 5
     effective_min_lufs = min(target_lufs - 1.0, max_tp - 3.5)
+    tp_safe_ceiling = max_tp if is_wav else (max_tp - 0.25)
     audibility_warnings: list[str] = []
 
     for attempt in range(max_attempts):
@@ -1350,8 +1354,10 @@ def mix_audio_master(
 
         lufs = float(stats["integrated_lufs"])
         tp = float(stats["true_peak_dbtp"])
-        ceilings_ok = lufs <= max_lufs and tp <= max_tp
-        too_quiet = lufs < effective_min_lufs and extra_gain_db < (MAX_MASTER_BOOST_DB - 0.1) and tp < (max_tp - 0.4)
+        ceilings_ok = lufs <= max_lufs and tp <= tp_safe_ceiling
+        hard_ceilings_ok = lufs <= max_lufs and tp <= max_tp
+        # alimiter 已在前置硬保护样点峰值，短片带震撼 SFX 时仍允许向上收敛综合响度至目标区间
+        too_quiet = lufs < effective_min_lufs and extra_gain_db < (MAX_MASTER_BOOST_DB - 0.1)
 
         if ceilings_ok and not too_quiet:
             break
@@ -1359,17 +1365,20 @@ def mix_audio_master(
         if attempt < max_attempts - 1:
             if not ceilings_ok:
                 delta_lufs = (target_lufs - 0.2 - lufs) if lufs > max_lufs else 0.0
-                delta_tp = (max_tp - 0.4 - tp) if tp > max_tp else 0.0
-                extra_gain_db = max(MAX_MASTER_CUT_DB, extra_gain_db + min(delta_lufs, delta_tp) - 0.15)
-                if tp > max_tp:
-                    effective_lim_dbtp -= max(0.3, tp - max_tp + 0.2)
+                delta_tp = (tp_safe_ceiling - 0.25 - tp) if tp > tp_safe_ceiling else 0.0
+                if lufs > max_lufs:
+                    extra_gain_db = max(MAX_MASTER_CUT_DB, extra_gain_db + min(delta_lufs, delta_tp) - 0.15)
+                elif tp > tp_safe_ceiling and lufs >= effective_min_lufs:
+                    extra_gain_db = max(MAX_MASTER_CUT_DB, extra_gain_db + delta_tp - 0.1)
+                if tp > tp_safe_ceiling:
+                    effective_lim_dbtp -= max(0.3, tp - tp_safe_ceiling + 0.2)
             else:
                 # 有界向上响度修正（如 -35 LUFS 轻声口播平滑拉升至目标响度，受 MAX_MASTER_BOOST_DB 与真峰限幅双重保护）
                 delta_up = min((target_lufs - 0.2) - lufs, MAX_MASTER_BOOST_DB - extra_gain_db)
                 extra_gain_db = min(MAX_MASTER_BOOST_DB, extra_gain_db + delta_up)
             retries += 1
         else:
-            if not ceilings_ok:
+            if not hard_ceilings_ok:
                 raise AudioQCFailedError(
                     f"混后 ebur128 复测不通过: I={lufs:.2f} LUFS (上限 {max_lufs}), "
                     f"True Peak={tp:.2f} dBTP (上限 {max_tp})"

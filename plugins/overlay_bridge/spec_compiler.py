@@ -389,14 +389,34 @@ def _normalize_event_payload(kind: str, payload: Mapping[str, Any]) -> dict[str,
 
     elif kind == "lowerThird":
         p.setdefault("name", "")
-        p.setdefault("en_name", None)
-        p.setdefault("title", "")
-        p.setdefault("org", None)
+        raw_en = p.get("en_name")
+        p["en_name"] = str(raw_en).strip() if isinstance(raw_en, str) and raw_en.strip() else None
+        raw_title = str(p.get("title") or "").strip()
+        raw_org = str(p.get("org") or "").strip()
+        p["title"] = raw_title
+        p["org"] = raw_org or None
         p.setdefault("side", "left")
-        if "role_badge" not in p and p.get("badge"):
-            p["role_badge"] = p["badge"]
-        if isinstance(p.get("title_lines"), list):
-            p["title_lines"] = [str(line).strip() for line in p["title_lines"] if str(line).strip()][:2]
+        raw_role_badge = str(p.get("role_badge") or "").strip()
+        raw_badge = str(p.get("badge") or "").strip()
+        if raw_role_badge:
+            p["role_badge"] = raw_role_badge
+        elif raw_badge:
+            p["role_badge"] = raw_badge
+        # S4 名牌文案同步规则：当 title/org 与 title_lines 不一致（且未显式锁定自定义分行）时，
+        # 以 title/org 派生显示行，避免残留旧 title_lines 遮盖 Gate 2 修改后的职务/机构。
+        derived_lines = [s for s in (raw_title, raw_org) if s][:2]
+        raw_lines = (
+            [str(line).strip() for line in p["title_lines"] if str(line).strip()][:2]
+            if isinstance(p.get("title_lines"), (list, tuple))
+            else []
+        )
+        lock_custom_lines = bool(p.get("title_lines_locked") or p.get("lock_title_lines"))
+        if derived_lines and not lock_custom_lines:
+            p["title_lines"] = derived_lines
+        elif raw_lines:
+            p["title_lines"] = raw_lines
+        else:
+            p["title_lines"] = []
         if p.get("frosted_backdrop") or p.get("craft_style") == "s4_glass":
             p.setdefault("craft_style", "s4_glass")
             p.setdefault("radius", 14)

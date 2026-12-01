@@ -433,6 +433,7 @@ class PolishV3DualStyleTests(unittest.TestCase):
                     "schema_version": SCHEMA_BROLL_PLAN,
                     "project_id": "dual-style-proj_ceibs",
                     "cut_name": "default",
+                    "handoff_sha256": file_sha256(ceibs_handoff),
                     "status": "locked",
                     "assets_ready": True,
                     "slots": [
@@ -967,6 +968,8 @@ class PolishV3DualStyleTests(unittest.TestCase):
             _make_tone_bgm_wav(bgm_a, freq_hz=3200.0, duration_s=4.0, gain_db=-12.0)
             _make_tone_bgm_wav(bgm_b, freq_hz=2000.0, duration_s=4.0, gain_db=-12.0)
 
+            proj_dir = root / "proj"
+            handoff = _create_handoff_project(proj_dir, video_src=src_vid, duration_ms=4000)
             broll_file = root / "shared_broll.mp4"
             _make_landscape_broll_video(broll_file, duration_s=2.0, width=640, height=360)
             broll_plan = atomic_write_json(
@@ -975,6 +978,7 @@ class PolishV3DualStyleTests(unittest.TestCase):
                     "schema_version": SCHEMA_BROLL_PLAN,
                     "project_id": "test-p111",
                     "cut_name": "default",
+                    "handoff_sha256": file_sha256(handoff),
                     "status": "locked",
                     "assets_ready": True,
                     "slots": [
@@ -991,8 +995,6 @@ class PolishV3DualStyleTests(unittest.TestCase):
                     ],
                 },
             )
-            proj_dir = root / "proj"
-            handoff = _create_handoff_project(proj_dir, video_src=src_vid, duration_ms=4000)
             orch = PolishOrchestrator(repo_root=REPO_ROOT)
 
             with mock.patch.dict(os.environ, {"CUTPOINT_PLUGIN_PYTHON_NLE_EXPORT": sys.executable}):
@@ -1090,12 +1092,15 @@ class PolishV3DualStyleTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
+            proj_dir = root / "proj_113"
+            handoff = _create_handoff_project(proj_dir, video_src=src_vid, duration_ms=4000)
             broll_plan = atomic_write_json(
                 root / "static_broll.json",
                 {
                     "schema_version": SCHEMA_BROLL_PLAN,
                     "project_id": "test-p113",
                     "cut_name": "default",
+                    "handoff_sha256": file_sha256(handoff),
                     "status": "locked",
                     "assets_ready": True,
                     "slots": [
@@ -1112,8 +1117,6 @@ class PolishV3DualStyleTests(unittest.TestCase):
                     ],
                 },
             )
-            proj_dir = root / "proj_113"
-            handoff = _create_handoff_project(proj_dir, video_src=src_vid, duration_ms=4000)
             orch = PolishOrchestrator(repo_root=REPO_ROOT)
             res_113 = orch.render(
                 handoff,

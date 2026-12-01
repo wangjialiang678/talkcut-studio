@@ -1541,8 +1541,8 @@ def _will_use_iso_mics(sync_manifest: Mapping[str, Any]) -> bool:
     )
 
 
-def _compute_plan_sha256(plan: Mapping[str, Any]) -> str:
-    """计算导播计划语义快照的规范化 SHA-256（用于覆写防并发覆盖校验）。"""
+def compute_plan_sha256(plan: Mapping[str, Any]) -> str:
+    """计算导播计划语义快照的规范化 SHA-256（用于覆写防并发覆盖与微切指纹刷新校验）。"""
 
     core = {
         "project_id": plan.get("project_id"),
@@ -1556,6 +1556,10 @@ def _compute_plan_sha256(plan: Mapping[str, Any]) -> str:
         "redaction_zones": plan.get("redaction_zones") or [],
     }
     return canonical_sha256(core, strip_volatile=True)
+
+
+def _compute_plan_sha256(plan: Mapping[str, Any]) -> str:
+    return compute_plan_sha256(plan)
 
 
 def _mint_unique_shot_id(base_id: str, suffix: str, used_ids: set[str]) -> str:
@@ -2434,6 +2438,7 @@ def build_multicam_plan(
         "edit_sha256": edit_sha,
         "revision": next_revision,
         "plan_revision": next_revision,
+        "plan_version": next_revision,
         "fps_num": fps_num,
         "fps_den": fps_den,
         "output_duration_ms": int(output_duration_ms),
@@ -2456,7 +2461,9 @@ def build_multicam_plan(
     if uniform_speed is not None:
         plan["pacing_speed"] = uniform_speed
         plan["speed"] = uniform_speed
-    plan["plan_sha256"] = _compute_plan_sha256(plan)
+    plan_sha = _compute_plan_sha256(plan)
+    plan["plan_sha256"] = plan_sha
+    plan["plan_fingerprint"] = plan_sha
 
     plan_errors = validate_contract(plan, SCHEMA_MULTICAM_PLAN)
     if plan_errors:
@@ -2481,7 +2488,9 @@ def apply_shot_override(
     lock: bool = True,
     expect_edit_sha: str | None = None,
     expect_plan_revision: int | None = None,
+    expect_plan_version: int | None = None,
     expect_plan_sha: str | None = None,
+    expect_plan_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """人工指定目标镜头或时间区间的机位并重新编译 `pieces[]`，附带版本哈希、单调修订号与缺口可用性校验。"""
 
@@ -2496,11 +2505,25 @@ def apply_shot_override(
             f"plan_revision 冲突：期望 {expect_plan_revision!r}，当前计划为 {cur_plan_rev!r}，拒绝应用过期锁镜覆盖"
         )
 
+    cur_plan_ver = int(plan.get("plan_version", cur_plan_rev))
+    if expect_plan_version is not None and cur_plan_ver != int(expect_plan_version):
+        raise ValueError(
+            f"plan_version 冲突：期望 {expect_plan_version!r}，当前计划为 {cur_plan_ver!r}，拒绝应用过期锁镜覆盖"
+        )
+
+    live_plan_sha = _compute_plan_sha256(plan)
     if expect_plan_sha is not None:
-        cur_plan_sha = str(plan.get("plan_sha256") or _compute_plan_sha256(plan))
-        if str(expect_plan_sha) != cur_plan_sha:
+        stored_plan_sha = str(plan.get("plan_sha256") or live_plan_sha)
+        if str(expect_plan_sha) != stored_plan_sha or str(expect_plan_sha) != live_plan_sha:
             raise ValueError(
-                f"plan_sha256 冲突：期望 {expect_plan_sha!r}，当前计划为 {cur_plan_sha!r}，拒绝应用过期锁镜覆盖"
+                f"plan_sha256 冲突：期望 {expect_plan_sha!r}，当前计划为 {live_plan_sha!r} (stored={stored_plan_sha!r})，拒绝应用过期锁镜覆盖"
+            )
+
+    if expect_plan_fingerprint is not None:
+        stored_plan_fp = str(plan.get("plan_fingerprint") or plan.get("plan_sha256") or live_plan_sha)
+        if str(expect_plan_fingerprint) != stored_plan_fp or str(expect_plan_fingerprint) != live_plan_sha:
+            raise ValueError(
+                f"plan_fingerprint 冲突：期望 {expect_plan_fingerprint!r}，当前计划为 {live_plan_sha!r} (stored={stored_plan_fp!r})，拒绝应用过期锁镜覆盖"
             )
 
     angles_by_id = {str(a["camera_id"]): a for a in (sync_manifest.get("angles") or []) if isinstance(a, Mapping)}
@@ -2658,12 +2681,15 @@ def apply_shot_override(
     updated["shots"] = new_shots
     updated["revision"] = next_rev
     updated["plan_revision"] = next_rev
+    updated["plan_version"] = next_rev
     updated["summary"] = _compute_plan_summary(
         new_shots,
         updated.get("splices") or [],
         updated.get("redaction_zones") or [],
     )
-    updated["plan_sha256"] = _compute_plan_sha256(updated)
+    new_plan_sha = _compute_plan_sha256(updated)
+    updated["plan_sha256"] = new_plan_sha
+    updated["plan_fingerprint"] = new_plan_sha
 
     errs = validate_contract(updated, SCHEMA_MULTICAM_PLAN)
     if errs:
@@ -2675,4 +2701,5 @@ __all__ = [
     "MulticamDirectorPolicy",
     "apply_shot_override",
     "build_multicam_plan",
+    "compute_plan_sha256",
 ]

@@ -1,13 +1,15 @@
-# Playwright 真实网页 / 滚动录屏 / 终端例证取证（`pe broll capture`）
+# Playwright 真实网页 / 滚动录屏 / 终端例证取证（`--sources proof`）
+
+通过 `$PE broll plan <project_id> --sources proof --json` 规划取证槽位、经 `$PE broll review <project_id> --serve --open`（Gate B）锁定后，由 `$PE broll fetch <project_id> --json` 驱动 `plugins/broll_engine/` 沙箱执行 Playwright 取证。
 
 ## 1. 四种取证子模式
 
-| 子模式 | 独立调用命令 | 输出产物 | 核心能力 |
+| 子模式 | 触发入口 | 输出产物 | 核心能力 |
 |---|---|---|---|
-| **`url-shot`** | `pe broll capture url <URL> --out x.png [--selector ...] [--highlight-text ...]` | 2× 高 DPI PNG + `.meta.json` | 支持精准裁取单元素（如 GitHub README 卡片、Benchmark 表）、`--wait-selector`、`--wait-ms`、`--press` |
-| **`url-scroll`** | `pe broll capture scroll <URL> --out x.mp4 --duration 4.0` | **恒定 30fps `bt709` 静音 H.264 MP4** | 按 `easeInOutCubic` 缓动平滑滚动（首尾各停 `0.5s`），经 FFmpeg 强制转 CFR `30fps`、`yuv420p`、`-an`，彻底规避 VFR 掉帧 |
-| **`term-card`** | `pe broll capture term <output.txt> --out x.png [--title ...] [--highlight-error ...]` | 2× macOS 风格终端/代码卡 PNG | **真实性铁律：只接受真实命令输出文件或真实代码文件，严禁编造虚假终端结果**；支持错误红/警告琥珀/品牌荧光行高亮 |
-| **`batch`** | `pe broll fetch <project_id>` 自动触发 | 批量生成全部已锁定 `proof` 槽位 | 单槽异常隔离，失败清单汇总 JSON 输出，支持 `--force` 重抓 |
+| **`url-shot`** | `pe broll plan <id> --sources proof --json` → `pe broll fetch <id> --json` | 2× 高 DPI PNG + `.meta.json` | 支持精准裁取单元素（如 GitHub README 卡片、Benchmark 表）、高亮框坐标回传与弹窗净化 |
+| **`url-scroll`** | `pe broll plan <id> --sources proof --json` → `pe broll fetch <id> --json` | **恒定 30fps `bt709` 静音 H.264 MP4** | 按 `easeInOutCubic` 缓动平滑滚动（首尾各停 `0.5s`），经 FFmpeg 强制转 CFR `30fps`、`yuv420p`、`-an`，彻底规避 VFR 掉帧 |
+| **`term-card`** | `pe broll plan <id> --sources proof --json` → `pe broll fetch <id> --json` | 2× macOS 风格终端/代码卡 PNG | **真实性铁律：只接受真实命令输出文件或真实代码文件，严禁编造虚假终端结果**；支持错误红/警告琥珀/品牌荧光行高亮 |
+| **`batch`** | `pe broll fetch <project_id> --json` 自动触发 | 批量生成全部已锁定 `proof` 槽位 | 单槽异常隔离，失败清单汇总 JSON 输出 |
 
 ## 2. DOM 框选高亮与品牌外壳联动
 

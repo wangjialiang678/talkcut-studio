@@ -4,7 +4,7 @@
 
 ## 1. 自动毫秒探针与 HDR→SDR 红线
 
-- `pe transcribe` 默认启用 `--auto-hdr auto`：先用 `ffprobe`（40–90ms）检测 `DOVI configuration record`（iPhone Profile 8.4）、`arib-std-b67`（HLG）或 `smpte2084`（PQ）。
+- `pe transcribe` 支持 `--auto-prep` 自动前置清洗：先用 `ffprobe`（40–90ms）检测 `DOVI configuration record`（iPhone Profile 8.4）、`arib-std-b67`（HLG）或 `smpte2084`（PQ）。
 - **路由策略**：
   - macOS 遇 Dolby Vision（`dovi`）优先走系统原生 `avconvert --preset PresetHighestQuality`（完整应用 RPU 动态色调映射与旋转矩阵）；
   - HLG / PQ 或非 macOS 环境走 FFmpeg `zscale + tonemap=hable` 转 `bt709` SDR（非 macOS 遇到 `dovi` 会在 `warnings` 中明确告警）。
@@ -62,21 +62,26 @@ $PE multicam override multicam_plan.json --shot shot_0002 --cam cam_c --json
 # 5) 零 CDN 离线 HTML 审看与切镜页（Gate 1 默认紧凑纯文字，不批量抽 45 张大图）
 $PE multicam review multicam_plan.json --out multicam_review.html --open --json
 
-# 6) 锁死母带音频分段并行渲染（默认开启 --trim-fillers 5 类声道口癖 RMS 谷底微切，可 --no-trim-fillers 关闭）
+# 6) 锁死母带音频分段并行渲染（默认开启 --trim-fillers 5 类声道口癖 RMS 谷底微切，可显式 --no-trim-fillers 关闭）
 $PE multicam render multicam_plan.json --out final.mp4 --handoff-out handoff.json \
   --color-match off --purpose publish --json
 
-# 6b) 独立快捷命令：对已有 Cut 单独执行声道级口癖微切并输出新 Cut（不覆盖原 Cut）
+# 6b) 独立快捷命令：先 --dry-run 预演待切口癖清单，确认后再输出新 Cut（不覆盖原 Cut）
+$PE multicam trim-fillers <project_id> --cut <cut> --dry-run --json
 $PE multicam trim-fillers <project_id> --cut <cut> --out-cut <new_cut> --json
 
 # 7) 导出堆叠多机位 NLE 工程（OTIO / FCPXML / Premiere xmeml v5 / EDL / 剪映 6.0+）+ compatibility_report.json
 $PE multicam export-nle multicam_plan.json --format all --layout stacked --include-sync-map --json
 
-# 8) 一键串联全流程（sync -> plan -> review -> render -> export-nle）
+# 8) 一键串联全流程（sync -> plan -> review -> render -> export-nle；同样支持 --no-trim-fillers）
 $PE multicam run --cam host=a.mp4 --cam guest=b.mp4 --cam wide=c.mp4 \
   --audio-iso host=mic_a.wav --audio-iso guest=mic_b.wav \
   --out final.mp4 --review-html --export-nle otio,xmeml,jianying --json
 ```
+
+### 微切后重验清单（必查）
+- **时间轴一致性**：微切后须确认成片 `final.mp4`、`edited.srt`、`handoff.json` 与重映射后的 `multicam_plan.json` 处于同一输出时间轴；若需导出 NLE，必须使用微切后的计划文件。
+- **下游重锚定**：凡执行 `trim-fillers` 导致时间轴收缩，旧 `broll_plan.json` 必须重跑 `$PE broll plan` 重新对齐触发词时间戳，旧 Gate 2 / Gate 3 产物不可跨版本复用。
 
 ### 五条硬不变量
 - **锁死母带音频（Master Audio Lock）**：`iso_mics` / `mixed_audio` 拓扑下相机内录音频仅用于声学同步，成片音频 100% 取自 `audio_routing.program_tracks`，换机位切镜不改变母带 PCM 一比特。

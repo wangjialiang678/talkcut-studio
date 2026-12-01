@@ -27,6 +27,7 @@ import tempfile
 from typing import Any
 
 from ..contracts import atomic_write_json, canonical_sha256, file_sha256, read_json
+from .gate2_snapshot import verify_locked_subtitle_diff_integrity
 
 
 COPY_STATUS_PENDING = "needs-user-review"
@@ -40,6 +41,7 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _BASE_SHA_RE = re.compile(r"<!--\s*base-sha256:\s*([0-9a-fA-F]{16,64})\s*-->")
 _STATUS_RE = re.compile(r"<!--\s*copy-status:\s*([a-zA-Z0-9_-]+)\s*-->")
 _SUBTITLE_POLISHED_SHA_RE = re.compile(r"<!--\s*subtitle-polished-sha256:\s*([0-9a-fA-F]{16,64})\s*-->")
+_SUBTITLE_POLISH_DIFF_SHA_RE = re.compile(r"<!--\s*subtitle-polish-diff-sha256:\s*([0-9a-fA-F]{16,64})\s*-->")
 _OVERLAY_COPY_SHA_RE = re.compile(r"<!--\s*overlay-copy-sha256:\s*([0-9a-fA-F]{16,64})\s*-->")
 _TIME_WINDOW_RE = re.compile(
     r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*[-–—~]\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*$"
@@ -54,7 +56,15 @@ _OVERLAY_TEXT_FIELDS: dict[str, tuple[tuple[str, str, int | None], ...]] = {
     "slam": (("text", "冲击大字", 8), ("lead_in_text", "银白引导句", 16), ("subtext", "冲击副文", 24)),
     "stamp": (("label", "盖章印文", 10), ("text", "盖章印文", 10)),
     "qaCard": (("question", "提问卡问题", 42), ("badge", "提问卡角标", 12)),
-    "lowerThird": (("name", "人名条姓名", 16), ("title", "人名条职务", 28), ("org", "人名条机构", 24)),
+    "lowerThird": (
+        ("name", "人名条姓名", 16),
+        ("en_name", "人名条英文名", 32),
+        ("role_badge", "人名条角色角标", 16),
+        ("badge", "人名条角标", 16),
+        ("title", "人名条职务", 28),
+        ("org", "人名条机构", 24),
+        ("title_lines", "人名条职务分行", 28),
+    ),
     "chapterCard": (("title", "章节卡主标题", 24), ("subtitle", "章节卡副标题", 36), ("badge", "章节卡标签", 16)),
     "dataCounter": (("label", "数据卡说明", 24), ("prefix", "数据前缀", 8), ("suffix", "数据后缀", 8)),
     "graphicCard": (("title", "图解卡标题", 28), ("footnote", "图解卡脚注", 40)),
@@ -238,6 +248,39 @@ def _atomic_copy_file(src: Path, dst: Path) -> Path:
             tmp_path.unlink(missing_ok=True)
 
 
+def _normalize_title_lines(raw_val: Any) -> list[str]:
+    """将 `lowerThird.title_lines` 规范化为最多 2 行的非空字符串列表。"""
+
+    if raw_val is None:
+        return []
+    if isinstance(raw_val, str):
+        parts = [ln.strip() for ln in raw_val.splitlines() if ln.strip()]
+        return parts[:2]
+    if isinstance(raw_val, Sequence) and not isinstance(raw_val, (str, bytes)):
+        parts = [str(item).strip() for item in raw_val if str(item or "").strip()]
+        return parts[:2]
+    return []
+
+
+def _normalize_highlights_for_hash(raw_hl: Any) -> list[dict[str, str]]:
+    """规范化动效 `highlights` 列表供内容哈希与漂移校验使用。"""
+
+    if not isinstance(raw_hl, Sequence) or isinstance(raw_hl, (str, bytes)):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw_hl:
+        if isinstance(item, Mapping):
+            term = str(item.get("text") or "").strip()
+            col = str(item.get("color") or "").strip().upper()
+            if term:
+                out.append({"text": term, "color": col})
+        else:
+            term = str(item or "").strip()
+            if term:
+                out.append({"text": term, "color": ""})
+    return out
+
+
 def compute_overlay_copy_sha256(overlay_spec: Mapping[str, Any] | None) -> str | None:
     """计算 Track B 动效可见文案的内容哈希（与画幅坐标解耦，专用于 Gate 2 防文案漂移校验）。"""
 
@@ -252,13 +295,34 @@ def compute_overlay_copy_sha256(overlay_spec: Mapping[str, Any] | None) -> str |
         payload = ev.get("payload")
         if not eid or not isinstance(payload, Mapping):
             continue
-        fields: dict[str, str] = {}
+        fields: dict[str, Any] = {}
         for field_name, _label, _max_chars in _OVERLAY_TEXT_FIELDS.get(kind, ()):
             raw_v = payload.get(field_name)
+            if kind == "lowerThird" and field_name == "title_lines":
+                norm_lines = _normalize_title_lines(raw_v)
+                if norm_lines:
+                    fields["title_lines"] = norm_lines
+                continue
             if (raw_v is None or not str(raw_v).strip()) and kind == "slam" and field_name == "lead_in_text":
                 raw_v = payload.get("lead_text")
             if raw_v is not None and str(raw_v).strip():
                 fields[field_name] = str(raw_v).strip()
+        if kind == "lowerThird" and (
+            fields
+            or bool(payload.get("title_lines_locked") or payload.get("lock_title_lines"))
+        ):
+            fields["title_lines_locked"] = bool(
+                payload.get("title_lines_locked") or payload.get("lock_title_lines")
+            )
+        if kind == "slam":
+            raw_lead_alias = payload.get("lead_text")
+            if raw_lead_alias is not None and str(raw_lead_alias).strip():
+                alias_clean = str(raw_lead_alias).strip()
+                if fields.get("lead_in_text") != alias_clean:
+                    fields["lead_text"] = alias_clean
+        norm_hl = _normalize_highlights_for_hash(payload.get("highlights"))
+        if norm_hl:
+            fields["highlights"] = norm_hl
         if fields:
             rows.append({"event_id": eid, "kind": kind, "fields": fields})
     if not rows:
@@ -365,6 +429,23 @@ def _extract_rows_for_clip(
             field_specs = _OVERLAY_TEXT_FIELDS.get(kind, ())
             for field_name, zh_label, max_chars in field_specs:
                 raw_val = payload.get(field_name)
+                if kind == "lowerThird" and field_name == "badge":
+                    # 若已有同值 role_badge，避免在同一名牌里重复输出两个完全相同的角标行
+                    rb_val = str(payload.get("role_badge") or "").strip()
+                    if rb_val and str(raw_val or "").strip() == rb_val:
+                        continue
+                if kind == "lowerThird" and field_name == "title_lines":
+                    norm_lines = _normalize_title_lines(raw_val)
+                    if norm_lines:
+                        limit_note = f"（≤{max_chars}字）" if max_chars else ""
+                        rows.append(
+                            (
+                                f"overlay.{eid}.{field_name}",
+                                f"动效 {kind} · {zh_label}{limit_note}",
+                                "\n".join(norm_lines),
+                            )
+                        )
+                    continue
                 if (raw_val is None or not str(raw_val).strip()) and kind == "slam" and field_name == "lead_in_text":
                     raw_val = payload.get("lead_text")
                 if raw_val is not None and str(raw_val).strip():
@@ -410,6 +491,7 @@ def generate_copy_sheet_markdown(
     status: str = COPY_STATUS_PENDING,
     subtitle_polish_diff_md: str | None = None,
     subtitle_polished_sha256: str | None = None,
+    subtitle_polish_diff_sha256: str | None = None,
 ) -> str:
     """生成 Gate 2 `画面文字编订.md`（纯文本 Markdown，支持单切片或批量多切片，并附带字幕精校与动效文案校验头）。"""
 
@@ -429,6 +511,8 @@ def generate_copy_sheet_markdown(
     ]
     if isinstance(subtitle_polished_sha256, str) and subtitle_polished_sha256.strip():
         lines.append(f"<!-- subtitle-polished-sha256: {subtitle_polished_sha256.strip()} -->")
+    if isinstance(subtitle_polish_diff_sha256, str) and subtitle_polish_diff_sha256.strip():
+        lines.append(f"<!-- subtitle-polish-diff-sha256: {subtitle_polish_diff_sha256.strip()} -->")
     if isinstance(ov_copy_sha, str) and ov_copy_sha.strip():
         lines.append(f"<!-- overlay-copy-sha256: {ov_copy_sha.strip()} -->")
     lines.append("")
@@ -467,8 +551,10 @@ def export_copy_sheet(
     subtitle_polish_diff_md: str | None = None,
     subtitle_polished_srt_path: str | Path | None = None,
     subtitle_polished_sha256: str | None = None,
+    subtitle_polish_diff_path: str | Path | None = None,
+    subtitle_polish_diff_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """生成并落盘 `画面文字编订.md`，返回路径、基准哈希与精校字幕/动效文案哈希。"""
+    """生成并落盘 `画面文字编订.md`，返回路径、基准哈希与精校字幕/diff/动效文案哈希。"""
 
     resolved_psrt_sha = subtitle_polished_sha256
     if not resolved_psrt_sha and subtitle_polished_srt_path is not None:
@@ -480,6 +566,19 @@ def export_copy_sheet(
         if sibling_psrt.is_file():
             resolved_psrt_sha = file_sha256(sibling_psrt)
 
+    resolved_pdiff_sha = subtitle_polish_diff_sha256
+    if not resolved_pdiff_sha and subtitle_polish_diff_path is not None:
+        p_diff = Path(subtitle_polish_diff_path)
+        if p_diff.is_file():
+            resolved_pdiff_sha = file_sha256(p_diff)
+    if not resolved_pdiff_sha and (
+        (isinstance(subtitle_polish_diff_md, str) and subtitle_polish_diff_md.strip())
+        or bool(resolved_psrt_sha)
+    ):
+        sibling_diff = Path(out_path).with_name("subtitle_polish_diff.json")
+        if sibling_diff.is_file():
+            resolved_pdiff_sha = file_sha256(sibling_diff)
+
     md_text = generate_copy_sheet_markdown(
         polish_spec,
         overlay_spec=overlay_spec,
@@ -487,6 +586,7 @@ def export_copy_sheet(
         status=COPY_STATUS_PENDING,
         subtitle_polish_diff_md=subtitle_polish_diff_md,
         subtitle_polished_sha256=resolved_psrt_sha,
+        subtitle_polish_diff_sha256=resolved_pdiff_sha,
     )
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -496,6 +596,7 @@ def export_copy_sheet(
         "base_sha256": compute_base_spec_sha256(polish_spec, overlay_spec=overlay_spec),
         "copy_sheet_sha256": file_sha256(target),
         "subtitle_polished_sha256": resolved_psrt_sha,
+        "subtitle_polish_diff_sha256": resolved_pdiff_sha,
         "overlay_copy_sha256": compute_overlay_copy_sha256(overlay_spec),
         "status": COPY_STATUS_PENDING,
     }
@@ -538,10 +639,12 @@ def parse_copy_sheet(markdown_text: str) -> dict[str, Any]:
     sha_match = _BASE_SHA_RE.search(markdown_text)
     status_match = _STATUS_RE.search(markdown_text)
     psrt_sha_match = _SUBTITLE_POLISHED_SHA_RE.search(markdown_text)
+    pdiff_sha_match = _SUBTITLE_POLISH_DIFF_SHA_RE.search(markdown_text)
     ov_copy_sha_match = _OVERLAY_COPY_SHA_RE.search(markdown_text)
     base_sha = sha_match.group(1).lower() if sha_match else None
     copy_status = status_match.group(1).strip() if status_match else None
     subtitle_polished_sha = psrt_sha_match.group(1).lower() if psrt_sha_match else None
+    subtitle_polish_diff_sha = pdiff_sha_match.group(1).lower() if pdiff_sha_match else None
     overlay_copy_sha = ov_copy_sha_match.group(1).lower() if ov_copy_sha_match else None
 
     clips: dict[str, dict[str, str]] = {}
@@ -604,6 +707,7 @@ def parse_copy_sheet(markdown_text: str) -> dict[str, Any]:
         "base_sha256": base_sha,
         "copy_status": copy_status,
         "subtitle_polished_sha256": subtitle_polished_sha,
+        "subtitle_polish_diff_sha256": subtitle_polish_diff_sha,
         "overlay_copy_sha256": overlay_copy_sha,
         "clips": clips,
         "sheet_sha256": hashlib.sha256(markdown_text.encode("utf-8")).hexdigest(),
@@ -732,12 +836,19 @@ def _apply_clip_edits(
     compiled["highlight_keywords"] = split_kw
 
     # 5. Track B 动效文案 overlay.<id>.<field>
+    orig_overlay_events = (
+        copy.deepcopy(updated_overlay.get("events"))
+        if isinstance(updated_overlay, Mapping)
+        else None
+    )
+    orig_overlay_copy_sha = compute_overlay_copy_sha256(updated_overlay)
     overlay_events_by_id: dict[str, dict[str, Any]] = {}
     if updated_overlay is not None and isinstance(updated_overlay.get("events"), list):
         for ev in updated_overlay["events"]:
             if isinstance(ev, dict) and ev.get("event_id"):
                 overlay_events_by_id[str(ev["event_id"])] = ev
 
+    edits_by_event: dict[str, dict[str, str]] = {}
     for key, val in edited_fields.items():
         m = _OVERLAY_KEY_RE.match(key)
         if not m:
@@ -747,43 +858,102 @@ def _apply_clip_edits(
         if not cleaned:
             errors.append(f"[{clip_label}] {key}: 动效文案不能为空")
             continue
+        edits_by_event.setdefault(eid, {})[field_name] = cleaned
+
+    for eid, ev_edits in edits_by_event.items():
         ev = overlay_events_by_id.get(eid)
-        if ev is not None:
-            kind = str(ev.get("kind") or "")
-            # 检查单行字数上限（如 slam <= 8 字）
+        if ev is None:
+            continue
+        kind = str(ev.get("kind") or "")
+        payload = ev.setdefault("payload", {})
+
+        # 检查单行字数上限（如 slam <= 8 字）
+        for field_name, cleaned in ev_edits.items():
             for fname, _zhl, max_chars in _OVERLAY_TEXT_FIELDS.get(kind, ()):
                 if fname == field_name and max_chars is not None:
-                    # 按单行最宽行计算字数
                     max_line_len = max((len(part.strip()) for part in cleaned.splitlines()), default=0)
                     if max_line_len > max_chars:
                         errors.append(
-                            f"[{clip_label}] {key}: {kind}.{field_name} 单行长度 {max_line_len} 超过上限 {max_chars} 字"
+                            f"[{clip_label}] overlay.{eid}.{field_name}: {kind}.{field_name} 单行长度 {max_line_len} 超过上限 {max_chars} 字"
                         )
-            payload = ev.setdefault("payload", {})
-            payload[field_name] = cleaned
-            if kind == "slam" and field_name in ("lead_in_text", "lead_text"):
-                payload["lead_in_text"] = cleaned
-                payload["lead_text"] = cleaned
-            elif kind == "popIn" and field_name == "text":
-                # Gate 2 改字后自动重算并校验 highlights，杜绝残留旧词导致整句纯白无撞色
-                is_emphasis_pop = (
-                    payload.get("role") == "opening_hook"
-                    or payload.get("craft_style") in {"editorial_hook", "liuqin_hook_burst"}
-                    or payload.get("emphasis_preset") == "liuqin-hook-burst"
-                    or "highlights" in payload
-                )
-                if is_emphasis_pop:
-                    ev_style = ev.get("style") if isinstance(ev.get("style"), Mapping) else {}
-                    accent_col = str(
-                        payload.get("accent_color")
-                        or ev_style.get("accent_color")
-                        or "#2EC9F3"
+
+        if kind == "lowerThird":
+            orig_title = str(payload.get("title") or "").strip()
+            orig_org = str(payload.get("org") or "").strip()
+            orig_title_lines = _normalize_title_lines(payload.get("title_lines"))
+            orig_role_badge = str(payload.get("role_badge") or "").strip()
+            orig_badge = str(payload.get("badge") or "").strip()
+
+            for field_name, cleaned in ev_edits.items():
+                if field_name == "title_lines":
+                    continue
+                payload[field_name] = cleaned
+
+            # 同步 role_badge / badge 别名，避免残留旧角标覆盖 Gate 2 修改
+            role_badge_changed = "role_badge" in ev_edits and ev_edits["role_badge"] != orig_role_badge
+            badge_changed = "badge" in ev_edits and ev_edits["badge"] != orig_badge
+            if role_badge_changed and not badge_changed and "badge" in payload:
+                payload["badge"] = ev_edits["role_badge"]
+            elif badge_changed and not role_badge_changed and "role_badge" in payload:
+                payload["role_badge"] = ev_edits["badge"]
+
+            # 冻结跨模块共享契约：改 title/org 时同步重建 title_lines；若用户显式改了 title_lines 则以显式为准并反填
+            explicit_lines = _normalize_title_lines(ev_edits["title_lines"]) if "title_lines" in ev_edits else None
+            title_lines_changed = explicit_lines is not None and explicit_lines != orig_title_lines
+            title_changed = "title" in ev_edits and ev_edits["title"] != orig_title
+            org_changed = "org" in ev_edits and ev_edits["org"] != orig_org
+
+            if title_lines_changed and explicit_lines is not None:
+                payload["title_lines"] = list(explicit_lines)
+                payload["title_lines_locked"] = True
+                payload["title"] = explicit_lines[0] if len(explicit_lines) >= 1 else ""
+                if len(explicit_lines) >= 2:
+                    payload["org"] = explicit_lines[1]
+                elif "org" in payload and not org_changed:
+                    payload["org"] = ""
+            elif title_changed or org_changed:
+                new_title = str(payload.get("title") or "").strip()
+                new_org = str(payload.get("org") or "").strip()
+                payload["title_lines"] = [s for s in (new_title, new_org) if s][:2]
+                payload.pop("title_lines_locked", None)
+                payload.pop("lock_title_lines", None)
+            elif explicit_lines is not None:
+                payload["title_lines"] = list(explicit_lines)
+        else:
+            for field_name, cleaned in ev_edits.items():
+                payload[field_name] = cleaned
+                if kind == "slam" and field_name in ("lead_in_text", "lead_text"):
+                    payload["lead_in_text"] = cleaned
+                    payload["lead_text"] = cleaned
+                elif kind == "popIn" and field_name == "text":
+                    # Gate 2 改字后自动重算并校验 highlights，杜绝残留旧词导致整句纯白无撞色
+                    is_emphasis_pop = (
+                        payload.get("role") == "opening_hook"
+                        or payload.get("craft_style") in {"editorial_hook", "liuqin_hook_burst"}
+                        or payload.get("emphasis_preset") == "liuqin-hook-burst"
+                        or "highlights" in payload
                     )
-                    payload["highlights"] = ensure_valid_highlights(
-                        cleaned,
-                        payload.get("highlights"),
-                        accent_color=accent_col,
-                    )
+                    if is_emphasis_pop:
+                        ev_style = ev.get("style") if isinstance(ev.get("style"), Mapping) else {}
+                        accent_col = str(
+                            payload.get("accent_color")
+                            or ev_style.get("accent_color")
+                            or "#2EC9F3"
+                        )
+                        payload["highlights"] = ensure_valid_highlights(
+                            cleaned,
+                            payload.get("highlights"),
+                            accent_color=accent_col,
+                        )
+
+    # A6 闭环：改写任何 overlay 文案、高亮、引导句或名牌字段后，必须清除旧 render_windows 缓存路径，杜绝「锁 B 渲 A」
+    if updated_overlay is not None:
+        overlay_mutated = (
+            updated_overlay.get("events") != orig_overlay_events
+            or compute_overlay_copy_sha256(updated_overlay) != orig_overlay_copy_sha
+        )
+        if overlay_mutated:
+            updated_overlay.pop("render_windows", None)
 
     # 6. 封面文案
     cover = dict(compiled.get("cover") or {}) if isinstance(compiled.get("cover"), Mapping) else {}
@@ -924,6 +1094,18 @@ def apply_copy_sheet(
                 f"当前 subtitle_polished.srt 为 {actual_psrt_sha[:12]}，请重新导出编订表"
             )
 
+    if parsed.get("subtitle_polish_diff_sha256"):
+        if cand_pdiff is None:
+            raise CopySheetError(
+                "精校字幕 diff 漂移拦截：编订表包含 subtitle-polish-diff-sha256 但同目录缺少 subtitle_polish_diff.json，请重新导出编订表"
+            )
+        actual_pdiff_sha = file_sha256(cand_pdiff)
+        if actual_pdiff_sha != parsed["subtitle_polish_diff_sha256"]:
+            raise CopySheetError(
+                f"精校字幕 diff 漂移拦截：编订表基于 {parsed['subtitle_polish_diff_sha256'][:12]}，"
+                f"当前 subtitle_polish_diff.json 为 {actual_pdiff_sha[:12]}，请重新导出编订表"
+            )
+
     # 2. 校验 copy-status 门禁（沉默不是同意）
     status = parsed["copy_status"]
     if not accept_default and status != COPY_STATUS_CONFIRMED:
@@ -1005,9 +1187,11 @@ def apply_copy_sheet(
         locked_srt_dst.unlink(missing_ok=True)
 
     locked_pdiff_rel: str | None = None
+    locked_pdiff_sha: str | None = None
     if cand_pdiff is not None and cand_pdiff.is_file():
         _atomic_copy_file(cand_pdiff, locked_diff_dst)
         locked_pdiff_rel = locked_diff_dst.name
+        locked_pdiff_sha = file_sha256(locked_diff_dst)
     elif locked_diff_dst.exists():
         locked_diff_dst.unlink(missing_ok=True)
 
@@ -1036,6 +1220,7 @@ def apply_copy_sheet(
         "subtitle_polished_srt_rel_path": locked_psrt_rel,
         "subtitle_polished_sha256": locked_psrt_sha,
         "subtitle_polish_diff_rel_path": locked_pdiff_rel,
+        "subtitle_polish_diff_sha256": locked_pdiff_sha,
         "overlay_spec_locked_rel_path": locked_ov_rel,
         "overlay_spec_sha256": locked_ov_sha,
         "overlay_copy_sha256": locked_ov_copy_sha,
@@ -1068,6 +1253,7 @@ def apply_copy_sheet(
         "base_spec_sha256": expected_base_sha,
         "srt_sha256": srt_sha,
         "subtitle_polished_sha256": locked_psrt_sha,
+        "subtitle_polish_diff_sha256": locked_pdiff_sha,
         "overlay_copy_sha256": locked_ov_copy_sha,
         "gate2_snapshot": gate2_snapshot,
         "copy_confirmation": "confirmed",
@@ -1081,6 +1267,7 @@ def verify_copy_confirmation(
     sheet_path: str | Path | None = None,
     *,
     expected_subtitle_polished_sha256: str | None = None,
+    expected_subtitle_polish_diff_sha256: str | None = None,
     expected_overlay_copy_sha256: str | None = None,
     check_snapshot_files: bool = True,
 ) -> dict[str, Any]:
@@ -1137,6 +1324,18 @@ def verify_copy_confirmation(
                     "copy_sheet_sha256": recorded_sha or None,
                 }
 
+        diff_ok, diff_reason, _diff_path, _diff_sha = verify_locked_subtitle_diff_integrity(
+            cpath.parent,
+            snapshot,
+        )
+        if not diff_ok:
+            return {
+                "status": "stale",
+                "ok": False,
+                "reason": diff_reason,
+                "copy_sheet_sha256": recorded_sha or None,
+            }
+
         locked_ov_rel = snapshot.get("overlay_spec_locked_rel_path")
         locked_ov_copy_sha = snapshot.get("overlay_copy_sha256")
         if isinstance(locked_ov_rel, str) and locked_ov_rel.strip() and isinstance(locked_ov_copy_sha, str) and locked_ov_copy_sha.strip():
@@ -1167,6 +1366,16 @@ def verify_copy_confirmation(
                 "status": "stale",
                 "ok": False,
                 "reason": "渲染期精校字幕内容与 Gate 2 锁版快照不一致，请重新导出并确认 画面文字编订.md",
+                "copy_sheet_sha256": recorded_sha or None,
+            }
+
+    if expected_subtitle_polish_diff_sha256 is not None and snapshot is not None:
+        locked_diff_sha = snapshot.get("subtitle_polish_diff_sha256")
+        if locked_diff_sha != expected_subtitle_polish_diff_sha256:
+            return {
+                "status": "stale",
+                "ok": False,
+                "reason": "渲染期精校字幕 diff 与 Gate 2 锁版快照不一致，请重新导出并确认 画面文字编订.md",
                 "copy_sheet_sha256": recorded_sha or None,
             }
 

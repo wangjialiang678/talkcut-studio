@@ -9,6 +9,7 @@ import { captureSnapshot, pushHistory } from "./history.js";
 const NUDGE_LIMIT_MS = 1000;
 const SEAM_WINDOW_MS = 1500;
 const PREROLL_MS = 1200;
+const MIN_AUDIO_CUT_MS = 140;
 
 const seamUi = {
   seams: [],
@@ -98,12 +99,50 @@ export function rowCutMs(row, edge) {
   return row.tokens[end].end_ms + (nudge.end_ms || 0);
 }
 
-export function applySuggestedCuts(row) {
+function suggestedSpanDurationMs(row, span) {
+  if (typeof span?.duration_ms === "number" && Number.isFinite(span.duration_ms)) {
+    return span.duration_ms;
+  }
+  if (typeof span?.start_ms === "number" && typeof span?.end_ms === "number") {
+    return Math.max(0, span.end_ms - span.start_ms);
+  }
+  const tokens = row?.tokens || [];
+  const start = Number(span?.start_token);
+  const end = Number(span?.end_token);
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= tokens.length) {
+    return null;
+  }
+  let minStart = null;
+  let maxEnd = null;
+  for (let i = start; i <= end; i += 1) {
+    const t = tokens[i];
+    if (typeof t?.start_ms === "number" && typeof t?.end_ms === "number" && t.end_ms >= t.start_ms) {
+      if (minStart === null || t.start_ms < minStart) minStart = t.start_ms;
+      if (maxEnd === null || t.end_ms > maxEnd) maxEnd = t.end_ms;
+    }
+  }
+  if (minStart === null || maxEnd === null) return null;
+  return maxEnd - minStart;
+}
+
+export function isSafeAudioCutSuggestion(row, span, minAudioCutMs = MIN_AUDIO_CUT_MS) {
+  if (!span) return false;
+  if (span.is_subtoken === true) return false;
+  if (span.cut_mode === "text_only") return false;
+  if (span.safe_audio_cut === false) return false;
+  const threshold = Math.max(1, Number(span.min_audio_cut_ms ?? minAudioCutMs) || MIN_AUDIO_CUT_MS);
+  const durationMs = suggestedSpanDurationMs(row, span);
+  if (durationMs === null) return false;
+  return durationMs >= threshold;
+}
+
+export function applySuggestedCuts(row, { minAudioCutMs = MIN_AUDIO_CUT_MS } = {}) {
   const suggestions = row.suggested_cuts || [];
   if (!suggestions.length) return 0;
   const struck = struckSet(row);
   let applied = 0;
   for (const span of suggestions) {
+    if (!isSafeAudioCutSuggestion(row, span, minAudioCutMs)) continue;
     let fresh = false;
     for (let i = span.start_token; i <= span.end_token; i += 1) {
       if (!struck.has(i)) { struck.add(i); fresh = true; }

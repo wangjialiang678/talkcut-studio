@@ -1373,26 +1373,21 @@ _HYPERFRAMES_RUNTIME_JS = r"""
       const titleFont = st.font_family || THEME.title_font_family || "Songti SC";
       const fadeOutS = Math.max(0.18, Number(p.fade_out_ms || 420) / 1000);
 
-      // 拆分为至多 2 行清晰无衬线头衔（绝不挤成一长串）
+      // 拆分为至多 2 行清晰无衬线头衔：当 title/org 与 title_lines 不一致（且未显式锁定自定义分行）时优先以 title/org 同步
+      const titleStrRaw = p.title != null ? String(p.title).trim() : "";
+      const orgStrRaw = p.org != null ? String(p.org).trim() : "";
+      const derivedLines = [titleStrRaw, orgStrRaw].filter(Boolean).slice(0, 2);
+      const rawTitleLines = Array.isArray(p.title_lines)
+        ? p.title_lines.map(function (x) { return String(x || "").trim(); }).filter(Boolean).slice(0, 2)
+        : [];
+      const lockCustomLines = !!(p.title_lines_locked || p.lock_title_lines);
       let roleLines = [];
-      if (Array.isArray(p.title_lines) && p.title_lines.length > 0) {
-        roleLines = p.title_lines.map(function (x) { return String(x || "").trim(); }).filter(Boolean).slice(0, 2);
+      if (derivedLines.length > 0 && !lockCustomLines) {
+        roleLines = derivedLines;
+      } else if (rawTitleLines.length > 0) {
+        roleLines = rawTitleLines;
       } else {
-        const rawParts = [];
-        if (p.title) {
-          String(p.title).split(/\s*[·•|/｜；;]\s*/).forEach(function (seg) {
-            const trimmed = seg.trim();
-            if (trimmed) rawParts.push(trimmed);
-          });
-        }
-        if (p.org) {
-          String(p.org).split(/\s*[·•|/｜；;]\s*/).forEach(function (seg) {
-            const trimmed = seg.trim();
-            if (trimmed && rawParts.indexOf(trimmed) < 0) rawParts.push(trimmed);
-          });
-        }
-        if (rawParts.length <= 2) roleLines = rawParts;
-        else roleLines = [rawParts[0], rawParts.slice(1).join(" · ")];
+        roleLines = derivedLines;
       }
       const role1 = roleLines[0] || "";
       const role2 = roleLines[1] || "";
@@ -2608,11 +2603,19 @@ def _render_pillow_frame(
                 width=1,
             )
 
-            # 2 行清晰无衬线头衔
+            # 2 行清晰无衬线头衔（当 title/org 与 title_lines 不一致且未显式锁定自定义分行时以 title/org 同步）
+            derived_lines = [
+                str(v).strip() for v in (p.get("title"), p.get("org")) if str(v or "").strip()
+            ][:2]
             raw_lines = p.get("title_lines") if isinstance(p.get("title_lines"), (list, tuple)) else []
-            title_lines = [str(x).strip() for x in raw_lines if str(x).strip()][:2]
-            if not title_lines:
-                title_lines = [str(v).strip() for v in (p.get("title"), p.get("org")) if str(v or "").strip()][:2]
+            cleaned_raw = [str(x).strip() for x in raw_lines if str(x).strip()][:2]
+            lock_custom_lines = bool(p.get("title_lines_locked") or p.get("lock_title_lines"))
+            if derived_lines and not lock_custom_lines:
+                title_lines = derived_lines
+            elif cleaned_raw:
+                title_lines = cleaned_raw
+            else:
+                title_lines = derived_lines
             sub_fs = 28 if is_portrait else 23
             cur_ty = div_y + (12 if is_portrait else 9)
             for idx_l, line_txt in enumerate(title_lines):
