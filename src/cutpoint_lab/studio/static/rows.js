@@ -8,7 +8,7 @@
 
 import { el, state, pb, fmtClock, fmtTimecode, escapeHtml, markActive, setStatus, api, putJson, toast, normalizeSpeakerId } from "./shared.js";
 import { icon } from "./icons.js";
-import { rangeIndexForRow, auditionRange, segmentBaseId } from "./player.js";
+import { rangeIndexForRow, auditionRange, segmentBaseId, stopSliceAudition } from "./player.js";
 import { scheduleAutosave } from "./plan.js";
 import { toggleTrimPanel, applySuggestedCuts, struckSet, applyStruck, getSeams, focusSeam } from "./trim.js";
 import { openIssuesBySegment, acceptIssue, ignoreIssue } from "./quality.js";
@@ -399,6 +399,19 @@ function tokenIssues(row) {
     && !/^[\x00-\x7F]+$/.test(issue.span.text || ""));
 }
 
+function formatCutSpanTooltip(span) {
+  const hasDb = span && span.valley_contrast_db !== null && span.valley_contrast_db !== undefined
+    && Number.isFinite(Number(span.valley_contrast_db));
+  const dbPart = hasDb ? `（谷峰比 ${Number(span.valley_contrast_db).toFixed(1)} dB）` : "";
+  if (span?.mode === "subtitle_only") {
+    return `连读防吃字：仅净字幕、保留原音${dbPart}· Alt+单击恢复 · Shift+Alt+单击强制切音`;
+  }
+  if (span?.mode === "force_audio_cut") {
+    return `物理切音${dbPart}· Alt+单击恢复 · Shift+Alt+单击切回仅净字幕`;
+  }
+  return `物理切音${dbPart}· Alt+单击恢复`;
+}
+
 /* 词级连续文本流渲染（永不切换成 <textarea> 造成跳变！） */
 function renderRowText(row, slot, collapsed) {
   slot.innerHTML = "";
@@ -425,6 +438,15 @@ function renderRowText(row, slot, collapsed) {
     const view = document.createElement("div");
     view.className = "row-text render";
     const struck = struckSet(row);
+    const cutSpanByToken = new Map();
+    for (const span of row.cuts || []) {
+      const s = Number(span?.start_token);
+      const e = Number(span?.end_token);
+      if (!Number.isInteger(s) || !Number.isInteger(e)) continue;
+      for (let i = s; i <= e; i += 1) {
+        cutSpanByToken.set(i, span);
+      }
+    }
     const suggested = new Set();
     for (const span of row.suggested_cuts || []) {
       for (let i = span.start_token; i <= span.end_token; i += 1) suggested.add(i);
@@ -435,22 +457,37 @@ function renderRowText(row, slot, collapsed) {
         if (!issueByToken.has(i)) issueByToken.set(i, issue);
       }
     }
+    let renderedTokens = 0;
     row.tokens.forEach((token, index) => {
-      if (index > 0 && needsAsciiSpace(row.tokens[index - 1].text, token.text)) {
-        view.appendChild(document.createTextNode(" "));
+      if (!String(token.text ?? "")) return;
+      renderedTokens += 1;
+      if (index > 0) {
+        const prevText = String(row.tokens[index - 1]?.text ?? "");
+        const currText = String(token.text ?? "");
+        const rawCombined = `${prevText.trim()}${currText.trim()}`;
+        const joinedInOriginal = rawCombined && String(row.text || "").includes(rawCombined);
+        if (prevText && !joinedInOriginal && needsAsciiSpace(prevText, currText)) {
+          view.appendChild(document.createTextNode(" "));
+        }
       }
       const tok = document.createElement("span");
       const issue = issueByToken.get(index);
+      const cutSpan = cutSpanByToken.get(index);
+      const isStruck = struck.has(index);
+      const isSubOnly = isStruck && cutSpan?.mode === "subtitle_only";
       const classes = ["tok"];
-      if (struck.has(index)) classes.push("cut", "is-cut");
+      if (isSubOnly) classes.push("cut-sub-only", "is-cut");
+      else if (isStruck) classes.push("cut", "is-cut");
       else if (suggested.has(index)) classes.push("suggest", "is-filler-hint");
       else if (issue) classes.push(issue.kind === "ref_mismatch" ? "ref" : "suspect", "is-quality-issue");
       tok.className = classes.join(" ");
       tok.dataset.seg = row.id;
       tok.dataset.ti = String(index);
+      if (cutSpan?.mode) tok.dataset.cutMode = cutSpan.mode;
       tok.textContent = token.text;
-      if (issue && !struck.has(index)) tok.title = `校对建议：${issue.reason || issue.kind}（点击查看）`;
-      else tok.title = "单击跳播 · 拖拽/Shift 划选 · Alt+单击快剪 · 双击改字";
+      if (isStruck) tok.title = formatCutSpanTooltip(cutSpan);
+      else if (issue) tok.title = `校对建议：${issue.reason || issue.kind}（点击查看）`;
+      else tok.title = "单击直接改字 · 拖拽/Shift 划选 · Alt+单击快删/恢复词";
 
       tok.addEventListener("pointerdown", (event) => {
         if (event.button !== 0) return;
@@ -468,6 +505,33 @@ function renderRowText(row, slot, collapsed) {
         event.stopPropagation();
         if (dragSel && dragSel.moved) return;
         markActive(row.id);
+        // Shift + Alt/Option + Click：在「仅净字幕（subtitle_only）」与「强制物理切音（force_audio_cut）」之间切换
+        if (event.altKey && event.shiftKey) {
+          clearWordSelection();
+          if (cutSpan) {
+            const before = captureSnapshot([row.id]);
+            const nextMode = cutSpan.mode === "subtitle_only" ? "force_audio_cut" : "subtitle_only";
+            cutSpan.mode = nextMode;
+            cutSpan.cutability_reason = nextMode === "force_audio_cut" ? "user_forced" : "user_subtitle_only";
+            pushHistory(
+              nextMode === "force_audio_cut" ? `强制切音「${token.text}」` : `改为仅净字幕「${token.text}」`,
+              before,
+              captureSnapshot([row.id]),
+            );
+            renderRowText(row, slot, false);
+            scheduleAutosave();
+            toast(
+              nextMode === "force_audio_cut"
+                ? `「${token.text}」已切为强制物理切音`
+                : `「${token.text}」已切为仅净字幕（保留原音）`,
+              "info",
+              2200,
+            );
+          } else {
+            toast("仅句内已删口癖支持 Shift+Alt 切换切音模式", "info", 2000);
+          }
+          return;
+        }
         // Shift + Click：跨词/跨句选区
         if (event.shiftKey && state.selectionAnchor) {
           selectTokenRange(state.selectionAnchor, { rowId: row.id, ti: index });
@@ -486,40 +550,72 @@ function renderRowText(row, slot, collapsed) {
         clearWordSelection();
         state.selectionAnchor = { rowId: row.id, ti: index };
         // 质检波浪词优先弹改词气泡
-        if (issue && !struck.has(index)) {
+        if (issue && !isStruck) {
           showIssuePopover(tok, issue);
           return;
         }
-        // 单击词立即跳播该词 start_ms
-        seekToToken(row, token);
+        // 单击文本直接原地进入编辑，光标精准落在鼠标点击字符处
+        const clickOffset = getClickOffsetInElement(view, event.clientX, event.clientY);
+        const viewText = view.textContent || "";
+        seekPlayheadSilently(row, token?.start_ms);
+        openInlineTextEditor(row, tok, { clickOffset, viewText });
       });
 
       tok.addEventListener("dblclick", (event) => {
         event.stopPropagation();
-        clearWordSelection();
-        openInlineTextEditor(row, tok);
       });
 
       view.appendChild(tok);
     });
+    if (renderedTokens === 0) {
+      const placeholder = document.createElement("span");
+      placeholder.className = "tok tok-empty-placeholder";
+      placeholder.dataset.seg = row.id;
+      placeholder.textContent = "（空句，单击输入文字）";
+      placeholder.title = "单击输入文字";
+      placeholder.addEventListener("click", (event) => {
+        event.stopPropagation();
+        clearWordSelection();
+        markActive(row.id);
+        seekPlayheadSilently(row, row.start_ms);
+        openInlineTextEditor(row, placeholder, { clickOffset: 0, viewText: "" });
+      });
+      view.appendChild(placeholder);
+    }
     slot.appendChild(view);
     return;
   }
 
   const plain = document.createElement("div");
-  plain.className = "row-plain-text";
-  plain.textContent = row.text;
-  plain.title = "单击跳播 · 双击改字";
+  const isEmptyPlain = !String(row.text ?? "");
+  plain.className = isEmptyPlain ? "row-plain-text tok-empty-placeholder" : "row-plain-text";
+  plain.textContent = isEmptyPlain ? "（空句，单击输入文字）" : row.text;
+  plain.title = "单击直接就地改字";
   plain.addEventListener("click", (event) => {
     event.stopPropagation();
     markActive(row.id);
-    seekToRow(row);
+    const clickOffset = isEmptyPlain ? 0 : getClickOffsetInElement(plain, event.clientX, event.clientY);
+    const viewText = isEmptyPlain ? "" : (plain.textContent || "");
+    seekPlayheadSilently(row, row.start_ms);
+    openInlineTextEditor(row, plain, { clickOffset, viewText });
   });
   plain.addEventListener("dblclick", (event) => {
     event.stopPropagation();
-    openInlineTextEditor(row, plain);
   });
   slot.appendChild(plain);
+}
+
+function seekPlayheadSilently(row, startMs) {
+  stopSliceAudition();
+  const targetMs = Number.isFinite(startMs) ? startMs : row.start_ms;
+  if (pb.mode === "edited" && row.checked) {
+    pb.audition = null;
+    const idx = rangeIndexForRow(row);
+    if (idx >= 0) pb.rangeIndex = idx;
+  }
+  if (el.video && Number.isFinite(targetMs)) {
+    el.video.currentTime = targetMs / 1000;
+  }
 }
 
 function seekToToken(row, token) {
@@ -528,6 +624,7 @@ function seekToToken(row, token) {
     auditionRange(startMs, row.end_ms, `试听已删除句（从「${token.text}」起）`);
     return;
   }
+  stopSliceAudition();
   pb.audition = null;
   if (pb.mode === "edited") {
     const idx = rangeIndexForRow(row);
@@ -540,6 +637,7 @@ function seekToToken(row, token) {
 function seekToRow(row) {
   if (pb.mode === "edited") {
     if (row.checked) {
+      stopSliceAudition();
       pb.audition = null;
       const index = rangeIndexForRow(row);
       if (index >= 0) {
@@ -559,6 +657,7 @@ function seekToRow(row) {
       auditionRange(row.start_ms, row.end_ms, "试听已删除句：播完自动停，按空格回到成片。");
     }
   } else {
+    stopSliceAudition();
     el.video.currentTime = row.start_ms / 1000;
     el.video.play();
   }
@@ -759,56 +858,365 @@ window.addEventListener("pointerup", () => {
   setTimeout(() => { dragSel = null; }, 0);
 });
 
-// ---------- 就地内联改字浮框 + 改一处提示改全部 ----------
+// ---------- 就地原地改字（光标直落鼠标处） + 改一处提示改全部 ----------
 
-function openInlineTextEditor(row, anchorEl) {
+function getClickOffsetInElement(container, clientX, clientY) {
+  if (!container || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
+  let node = null;
+  let offset = 0;
+  if (typeof document.caretPositionFromPoint === "function") {
+    const pos = document.caretPositionFromPoint(clientX, clientY);
+    if (pos && container.contains(pos.offsetNode)) {
+      node = pos.offsetNode;
+      offset = pos.offset;
+    }
+  } else if (typeof document.caretRangeFromPoint === "function") {
+    const r = document.caretRangeFromPoint(clientX, clientY);
+    if (r && container.contains(r.startContainer)) {
+      node = r.startContainer;
+      offset = r.startOffset;
+    }
+  }
+  if (!node) return null;
+  try {
+    const prefix = document.createRange();
+    prefix.selectNodeContents(container);
+    prefix.setEnd(node, offset);
+    return prefix.toString().length;
+  } catch {
+    return null;
+  }
+}
+
+function mapRenderedOffsetToRaw(renderedText, rawText, renderedOffset) {
+  const raw = String(rawText ?? "");
+  if (renderedOffset == null || !Number.isFinite(renderedOffset)) return raw.length;
+  const rendered = String(renderedText ?? "");
+  if (rendered === raw) return Math.max(0, Math.min(raw.length, renderedOffset));
+  const prefix = rendered.slice(0, Math.max(0, renderedOffset));
+  const targetNonWs = prefix.replace(/\s+/g, "").length;
+  if (targetNonWs === 0) return 0;
+  let seen = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    if (!/\s/.test(raw[i])) {
+      seen += 1;
+      if (seen === targetNonWs) return i + 1;
+    }
+  }
+  return raw.length;
+}
+
+function placeCaretAtOffset(editable, offset) {
+  editable.focus();
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = document.createRange();
+  const textNode = editable.firstChild;
+  if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+    const clamped = Math.max(0, Math.min(textNode.length, offset));
+    range.setStart(textNode, clamped);
+    range.collapse(true);
+  } else {
+    range.selectNodeContents(editable);
+    range.collapse(false);
+  }
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+/* 基于最长公共子串的局部字符 diff，输出互不相交、按 i1 递增的 opcodes（与 Python SequenceMatcher 语义一致）。 */
+function findLongestCommonSubstring(a, aLo, aHi, b, bLo, bHi) {
+  let bestI = aLo;
+  let bestJ = bLo;
+  let bestLen = 0;
+  const bLen = bHi - bLo;
+  if (aHi <= aLo || bLen <= 0) return { i: bestI, j: bestJ, size: 0 };
+  let prev = new Int32Array(bLen + 1);
+  let curr = new Int32Array(bLen + 1);
+  for (let i = aLo; i < aHi; i += 1) {
+    const chA = a[i];
+    curr.fill(0);
+    for (let j = bLo; j < bHi; j += 1) {
+      if (chA === b[j]) {
+        const k = prev[j - bLo] + 1;
+        curr[j - bLo + 1] = k;
+        if (k > bestLen) {
+          bestLen = k;
+          bestI = i - k + 1;
+          bestJ = j - k + 1;
+        }
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return { i: bestI, j: bestJ, size: bestLen };
+}
+
+function computeDiffOpcodes(oldStr, newStr) {
+  const ops = [];
+  let prefix = 0;
+  while (prefix < oldStr.length && prefix < newStr.length && oldStr[prefix] === newStr[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < oldStr.length - prefix
+    && suffix < newStr.length - prefix
+    && oldStr[oldStr.length - 1 - suffix] === newStr[newStr.length - 1 - suffix]
+  ) suffix += 1;
+
+  const aMidEnd = oldStr.length - suffix;
+  const bMidEnd = newStr.length - suffix;
+  if (prefix > 0) ops.push({ tag: "equal", i1: 0, i2: prefix, j1: 0, j2: prefix });
+
+  // 递归收集 [prefix, aMidEnd) 与 [prefix, bMidEnd) 之间的公共锚点块（长文本自动保护防 O(N^2)）
+  const matches = [];
+  const collectMatches = (aLo, aHi, bLo, bHi) => {
+    if (aLo >= aHi || bLo >= bHi) return;
+    if ((aHi - aLo) * (bHi - bLo) > 250000) return;
+    const hit = findLongestCommonSubstring(oldStr, aLo, aHi, newStr, bLo, bHi);
+    if (hit.size <= 0) return;
+    collectMatches(aLo, hit.i, bLo, hit.j);
+    matches.push(hit);
+    collectMatches(hit.i + hit.size, aHi, hit.j + hit.size, bHi);
+  };
+  collectMatches(prefix, aMidEnd, prefix, bMidEnd);
+  matches.push({ i: aMidEnd, j: bMidEnd, size: 0 });
+
+  let ai = prefix;
+  let bj = prefix;
+  for (const m of matches) {
+    if (ai < m.i || bj < m.j) {
+      const tag = ai < m.i && bj < m.j ? "replace" : (ai < m.i ? "delete" : "insert");
+      ops.push({ tag, i1: ai, i2: m.i, j1: bj, j2: m.j });
+    }
+    if (m.size > 0) {
+      ops.push({ tag: "equal", i1: m.i, i2: m.i + m.size, j1: m.j, j2: m.j + m.size });
+    }
+    ai = m.i + m.size;
+    bj = m.j + m.size;
+  }
+  if (suffix > 0) {
+    ops.push({ tag: "equal", i1: aMidEnd, i2: oldStr.length, j1: bMidEnd, j2: newStr.length });
+  }
+  return ops;
+}
+
+/* 将句级改字按局部 diff 精确投影回未删 row.tokens（保住中间未改 token、删词线与 start_ms/end_ms 不偏移）。 */
+export function syncRowTokensWithText(row, nextText, prevText = null) {
+  const target = String(nextText ?? "");
+  if (!Array.isArray(row?.tokens) || !row.tokens.length) return;
+  const refText = String(prevText ?? row.text ?? "");
+  const struck = struckSet(row);
+  const useKeptOnly = struck.size > 0 && struck.size < row.tokens.length;
+
+  const spans = [];
+  let joined = "";
+  let prevNonEmpty = "";
+  for (let i = 0; i < row.tokens.length; i += 1) {
+    if (useKeptOnly && struck.has(i)) continue;
+    const t = String(row.tokens[i]?.text ?? "");
+    const rawCombined = `${prevNonEmpty.trim()}${t.trim()}`;
+    const joinedInOriginal = rawCombined && refText.includes(rawCombined);
+    if (t && prevNonEmpty && !joinedInOriginal && needsAsciiSpace(prevNonEmpty, t)) joined += " ";
+    const start = joined.length;
+    joined += t;
+    const end = joined.length;
+    spans.push({ index: i, start, end, text: t });
+    if (t) prevNonEmpty = t;
+  }
+  if (!spans.length) return;
+  if (joined === target || joined.replace(/\s+/g, "") === target.replace(/\s+/g, "")) return;
+
+  const ops = computeDiffOpcodes(joined, target);
+  const working = new Map(spans.map((sp) => [sp.index, sp.text]));
+
+  // 从右到左（倒序）局部投影每个变更块，避免同一 token 上多次命中导致偏移漂移
+  for (let idx = ops.length - 1; idx >= 0; idx -= 1) {
+    const op = ops[idx];
+    if (op.tag === "equal") continue;
+    const newPiece = target.slice(op.j1, op.j2);
+
+    // 情况 1：纯插入
+    if (op.i1 === op.i2) {
+      const anchor = spans.find((sp) => sp.start <= op.i1 && op.i1 <= sp.end)
+        || spans.find((sp) => sp.end >= op.i1)
+        || spans[spans.length - 1];
+      if (!anchor) continue;
+      const rel = Math.max(0, Math.min(anchor.text.length, op.i1 - anchor.start));
+      const cur = working.get(anchor.index) ?? "";
+      working.set(anchor.index, cur.slice(0, rel) + newPiece + cur.slice(rel));
+      continue;
+    }
+
+    const affected = spans.filter((sp) => sp.end > op.i1 && sp.start < op.i2);
+    if (!affected.length) {
+      if (newPiece) {
+        const anchor = spans.find((sp) => sp.end >= op.i1) || spans[spans.length - 1];
+        if (anchor) {
+          const rel = Math.max(0, Math.min(anchor.text.length, op.i1 - anchor.start));
+          const cur = working.get(anchor.index) ?? "";
+          working.set(anchor.index, cur.slice(0, rel) + newPiece + cur.slice(rel));
+        }
+      }
+      continue;
+    }
+
+    // 情况 2：局部等长替换 → 逐 token 精准覆盖，完全不改变切分边界
+    if (op.i2 - op.i1 === newPiece.length) {
+      for (let k = affected.length - 1; k >= 0; k -= 1) {
+        const sp = affected[k];
+        const ovStart = Math.max(sp.start, op.i1);
+        const ovEnd = Math.min(sp.end, op.i2);
+        const relStart = ovStart - sp.start;
+        const relEnd = ovEnd - sp.start;
+        const repl = newPiece.slice(ovStart - op.i1, ovEnd - op.i1);
+        const cur = working.get(sp.index) ?? "";
+        working.set(sp.index, cur.slice(0, relStart) + repl + cur.slice(relEnd));
+      }
+      continue;
+    }
+
+    // 情况 3：局部不等长替换或删除 → 仅收缩该局部块覆盖的 token，不动中间未改 token
+    const first = affected[0];
+    const last = affected[affected.length - 1];
+    const relStart = Math.max(0, op.i1 - first.start);
+    const relEnd = Math.min(last.text.length, op.i2 - last.start);
+    if (affected.length === 1) {
+      const cur = working.get(first.index) ?? "";
+      working.set(first.index, cur.slice(0, relStart) + newPiece + cur.slice(relEnd));
+    } else {
+      const firstCur = working.get(first.index) ?? "";
+      const lastCur = working.get(last.index) ?? "";
+      const headKeep = firstCur.slice(0, relStart);
+      const tailKeep = lastCur.slice(relEnd);
+      working.set(first.index, headKeep + newPiece + tailKeep);
+      for (let k = 1; k < affected.length; k += 1) {
+        working.set(affected[k].index, "");
+      }
+    }
+  }
+
+  for (const sp of spans) {
+    row.tokens[sp.index].text = working.get(sp.index) ?? "";
+  }
+}
+
+function openInlineTextEditor(row, anchorEl, options = {}) {
   document.querySelector(".inline-edit-popover")?.remove();
-  const pop = document.createElement("div");
-  pop.className = "inline-edit-popover";
-  pop.innerHTML = `
-    <label>修改第 #${row.index} 句字幕（不破坏词级时间戳流）</label>
-    <textarea id="inlineEditTextarea" spellcheck="false"></textarea>
-    <div class="inline-edit-actions">
-      <span class="inline-edit-hint"><kbd>⌘Enter</kbd> 保存 · <kbd>Esc</kbd> 取消</span>
-      <div style="display:flex;gap:6px">
-        <button class="btn btn-sm" type="button" data-act="cancel">取消</button>
-        <button class="btn btn-sm btn-primary" type="button" data-act="save">保存改字</button>
-      </div>
-    </div>`;
-  document.body.appendChild(pop);
-  const ta = pop.querySelector("#inlineEditTextarea");
-  ta.value = row.text;
+  // 先提交其它行可能正打开的原地编辑器
+  const prevOpen = el.rows?.querySelector(".row-inline-editable");
+  if (prevOpen && prevOpen.dataset.rowId === row.id) {
+    prevOpen.focus();
+    return;
+  }
+  if (prevOpen) prevOpen.blur();
 
-  const rect = anchorEl?.getBoundingClientRect?.() || { left: 260, bottom: 200 };
-  const popRect = pop.getBoundingClientRect();
-  pop.style.left = `${Math.min(window.innerWidth - popRect.width - 16, Math.max(16, rect.left))}px`;
-  pop.style.top = `${Math.min(window.innerHeight - popRect.height - 16, Math.max(54, rect.bottom + 8))}px`;
-  ta.focus();
-  ta.select();
+  let rowEl = anchorEl?.closest?.(".subtitle-row")
+    || el.rows?.querySelector(`.subtitle-row[data-id="${CSS.escape(row.id)}"]`);
+  if (!rowEl) return;
 
-  const close = () => { pop.remove(); document.removeEventListener("pointerdown", outside, true); };
-  const outside = (ev) => { if (!pop.contains(ev.target)) close(); };
-  document.addEventListener("pointerdown", outside, true);
+  // 若该句处于折叠态，先展开再原地编辑
+  if (state.collapsedRows.has(row.id)) {
+    state.collapsedRows.delete(row.id);
+    renderRows();
+    rowEl = el.rows?.querySelector(`.subtitle-row[data-id="${CSS.escape(row.id)}"]`);
+    if (!rowEl) return;
+  }
+
+  const slot = rowEl.querySelector(".row-text-slot");
+  if (!slot) return;
+
+  const beforeText = String(row.text ?? "");
+  const targetOffset = mapRenderedOffsetToRaw(options.viewText ?? beforeText, beforeText, options.clickOffset);
+
+  slot.innerHTML = "";
+  const editable = document.createElement("div");
+  editable.className = "row-inline-editable";
+  editable.contentEditable = "true";
+  editable.spellcheck = false;
+  editable.dataset.rowId = row.id;
+  editable.setAttribute("role", "textbox");
+  editable.setAttribute("aria-label", `直接编辑第 #${row.index} 句字幕`);
+  editable.textContent = beforeText;
+
+  const hint = document.createElement("div");
+  hint.className = "row-inline-edit-hint";
+  hint.textContent = "Enter 保存 · Esc 取消 · 点击别处自动保存";
+
+  slot.appendChild(editable);
+  slot.appendChild(hint);
+
+  let finished = false;
+  let composing = false;
+
+  const finishRestore = () => {
+    renderRowText(row, slot, false);
+  };
+
+  const cancel = () => {
+    if (finished) return;
+    finished = true;
+    finishRestore();
+  };
 
   const commit = () => {
-    const beforeText = row.text;
-    const afterText = ta.value;
-    close();
-    if (afterText === beforeText) return;
+    if (finished) return;
+    finished = true;
+    const afterText = (editable.textContent ?? "").replace(/\r?\n/g, "");
+    if (afterText === beforeText) {
+      finishRestore();
+      return;
+    }
     const before = captureSnapshot([row.id]);
     row.text = afterText;
+    syncRowTokensWithText(row, afterText, beforeText);
     pushHistory(`改字 #${row.index}`, before, captureSnapshot([row.id]));
-    renderRows();
+    finishRestore();
     scheduleAutosave();
     offerReplaceEverywhere(row, beforeText, afterText);
   };
 
-  pop.querySelector('[data-act="cancel"]')?.addEventListener("click", close);
-  pop.querySelector('[data-act="save"]')?.addEventListener("click", commit);
-  ta.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") { ev.preventDefault(); close(); }
-    else if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") { ev.preventDefault(); commit(); }
+  editable.addEventListener("compositionstart", () => { composing = true; });
+  editable.addEventListener("compositionend", () => { composing = false; });
+
+  editable.addEventListener("paste", (ev) => {
+    ev.preventDefault();
+    const text = (ev.clipboardData || window.clipboardData)?.getData("text/plain") || "";
+    const clean = text.replace(/\r?\n/g, " ");
+    if (!clean) return;
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    range.deleteContents();
+    const node = document.createTextNode(clean);
+    range.insertNode(node);
+    range.setStartAfter(node);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
   });
+
+  editable.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || composing || ev.keyCode === 229) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancel();
+      return;
+    }
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      commit();
+    }
+  });
+
+  editable.addEventListener("blur", () => {
+    commit();
+  });
+
+  placeCaretAtOffset(editable, targetOffset);
 }
 
 const WORD_CHAR = /[\p{Script=Han}A-Za-z0-9]/u;
@@ -825,27 +1233,58 @@ function extractReplacementCandidates(before, after) {
   const oldCore = before.slice(prefix, before.length - suffix);
   const newCore = after.slice(prefix, after.length - suffix);
   if (!oldCore.trim() || !newCore.trim()) return [];
-  const left = prefix > 0 && WORD_CHAR.test(before[prefix - 1]) ? before[prefix - 1] : "";
-  const right = suffix > 0 && WORD_CHAR.test(before[before.length - suffix]) ? before[before.length - suffix] : "";
+  const takeLeft = (n) => {
+    let out = "";
+    for (let k = 1; k <= n && prefix - k >= 0; k += 1) {
+      const ch = before[prefix - k];
+      if (!WORD_CHAR.test(ch)) break;
+      out = ch + out;
+    }
+    return out;
+  };
+  const takeRight = (n) => {
+    let out = "";
+    const start = before.length - suffix;
+    for (let k = 0; k < n && start + k < before.length; k += 1) {
+      const ch = before[start + k];
+      if (!WORD_CHAR.test(ch)) break;
+      out += ch;
+    }
+    return out;
+  };
+  const left2 = takeLeft(2);
+  const left1 = takeLeft(1);
+  const right1 = takeRight(1);
+  const right2 = takeRight(2);
+  const seen = new Set();
   const candidates = [];
   const push = (o, n) => {
     if (!o.trim() || !n.trim() || o === n) return;
     if (o.length > 20 || n.length > 20) return;
     if (/\n/.test(o) || /\n/.test(n)) return;
+    const key = `${o}\0${n}`;
+    if (seen.has(key)) return;
+    seen.add(key);
     candidates.push({ oldWord: o, newWord: n });
   };
-  push(left + oldCore + right, left + newCore + right);
-  push(left + oldCore, left + newCore);
-  push(oldCore + right, newCore + right);
+  // 优先构造 2–4 字完整专名（如 超级胶子→超级交子）
+  push(left2 + oldCore + right1, left2 + newCore + right1);
+  push(left1 + oldCore + right1, left1 + newCore + right1);
+  push(left2 + oldCore, left2 + newCore);
+  push(left1 + oldCore + right2, left1 + newCore + right2);
+  push(left1 + oldCore, left1 + newCore);
+  push(oldCore + right1, newCore + right1);
   push(oldCore, newCore);
   return candidates;
 }
 
 function offerReplaceEverywhere(editedRow, before, after) {
-  let pair = null;
+  const candidates = extractReplacementCandidates(before, after);
+  if (!candidates.length) return;
+  let pair = candidates[0];
   let others = [];
   let count = 0;
-  for (const candidate of extractReplacementCandidates(before, after)) {
+  for (const candidate of candidates) {
     const hits = state.rows.filter((row) => row.id !== editedRow.id && row.text.includes(candidate.oldWord));
     if (!hits.length) continue;
     pair = candidate;
@@ -853,51 +1292,85 @@ function offerReplaceEverywhere(editedRow, before, after) {
     count = hits.reduce((sum, row) => sum + row.text.split(candidate.oldWord).length - 1, 0);
     break;
   }
-  if (!pair || !count) return;
   const bar = el.replaceBar;
   bar.hidden = false;
-  bar.innerHTML = `
-    <span>「<b>${escapeHtml(pair.oldWord)}</b>」在其他句还出现 ${count} 处，全部改为「<b>${escapeHtml(pair.newWord)}</b>」？</span>
-    <button class="btn btn-sm btn-primary" data-act="all" type="button">全部替换</button>
-    <button class="btn btn-sm" data-act="dict" type="button">替换并加入纠错词典</button>
-    <button class="btn btn-sm btn-ghost" data-act="dismiss" type="button">忽略</button>`;
   const close = () => { bar.hidden = true; bar.innerHTML = ""; };
+
+  const addHotword = async (termText) => {
+    const term = String(termText || "").trim();
+    if (!term) { toast("热词不能为空", "warn"); return; }
+    try {
+      const vocab = await api("/api/settings/vocabulary");
+      const items = vocab.items || [];
+      if (!items.some((item) => item.text === term)) items.push({ text: term, weight: 4 });
+      const body = vocab.exists === false ? { items, create: true } : { items };
+      await putJson("/api/settings/vocabulary", body);
+      toast(`「${term}」已加入云端 ASR 热词表`, "ok");
+    } catch (error) {
+      setStatus(`加入热词表失败：${error.message}`, "warn");
+    }
+  };
+
+  const addCorrection = async (oldWord, newWord) => {
+    const dict = await api("/api/settings/corrections");
+    const pairs = dict.pairs || [];
+    const hit = pairs.find((item) => item.right === newWord);
+    if (hit) { if (!hit.wrong.includes(oldWord)) hit.wrong.push(oldWord); }
+    else pairs.push({ wrong: [oldWord], right: newWord, is_term: true });
+    await putJson("/api/settings/corrections", { pairs });
+    toast(`已加入纠错词典：${oldWord} → ${newWord}`, "ok");
+  };
+
   const replaceAll = () => {
+    if (!others.length) return;
     const ids = others.map((r) => r.id);
     const snap = captureSnapshot(ids);
-    for (const row of others) row.text = row.text.split(pair.oldWord).join(pair.newWord);
+    for (const row of others) {
+      const prev = row.text;
+      row.text = row.text.split(pair.oldWord).join(pair.newWord);
+      syncRowTokensWithText(row, row.text, prev);
+    }
     pushHistory(`批量替换「${pair.oldWord}」→「${pair.newWord}」`, snap, captureSnapshot(ids));
     renderRows();
     scheduleAutosave();
     toast(`已替换其余 ${count} 处「${pair.oldWord}」`, "ok");
   };
+
+  if (count > 0) {
+    bar.innerHTML = `
+      <span>「<b>${escapeHtml(pair.oldWord)}</b>」在其他句还出现 ${count} 处，全部改为「<b>${escapeHtml(pair.newWord)}</b>」？</span>
+      <button class="btn btn-sm btn-primary" data-act="all" type="button">全部替换</button>
+      <button class="btn btn-sm" data-act="dict" type="button">替换并加入纠错词典</button>
+      <button class="btn btn-sm" data-act="hotword-now" type="button">直接加入热词表</button>
+      <button class="btn btn-sm btn-ghost" data-act="dismiss" type="button">忽略</button>`;
+  } else {
+    bar.innerHTML = `
+      <span>已改字「<b>${escapeHtml(pair.oldWord)}</b> → <b>${escapeHtml(pair.newWord)}</b>」</span>
+      <input type="text" class="settings-input" data-role="term-input" value="${escapeHtml(pair.newWord)}" style="width:128px;padding:3px 7px;font-size:12px" title="可微调要入库的热词词条">
+      <button class="btn btn-sm btn-primary" data-act="dict" type="button">加入纠错词典</button>
+      <button class="btn btn-sm" data-act="hotword-now" type="button">加入热词表</button>
+      <button class="btn btn-sm btn-ghost" data-act="dismiss" type="button">忽略</button>`;
+  }
+
+  const getTermValue = () => bar.querySelector('[data-role="term-input"]')?.value?.trim() || pair.newWord;
   bar.querySelector('[data-act="all"]')?.addEventListener("click", () => { replaceAll(); close(); });
   bar.querySelector('[data-act="dismiss"]')?.addEventListener("click", close);
+  bar.querySelector('[data-act="hotword-now"]')?.addEventListener("click", async () => {
+    await addHotword(getTermValue());
+    close();
+  });
   bar.querySelector('[data-act="dict"]')?.addEventListener("click", async () => {
-    replaceAll();
+    if (count > 0) replaceAll();
+    const chosenNew = getTermValue();
     try {
-      const dict = await api("/api/settings/corrections");
-      const pairs = dict.pairs || [];
-      const hit = pairs.find((item) => item.right === pair.newWord);
-      if (hit) { if (!hit.wrong.includes(pair.oldWord)) hit.wrong.push(pair.oldWord); }
-      else pairs.push({ wrong: [pair.oldWord], right: pair.newWord, is_term: true });
-      await putJson("/api/settings/corrections", { pairs });
+      await addCorrection(pair.oldWord, chosenNew);
       bar.innerHTML = `
-        <span>已加入纠错词典（${escapeHtml(pair.oldWord)} → ${escapeHtml(pair.newWord)}）。是否同步加入 ASR 热词表？</span>
+        <span>已加入纠错词典（${escapeHtml(pair.oldWord)} → ${escapeHtml(chosenNew)}）。是否同步加入云端 ASR 热词表？</span>
         <button class="btn btn-sm btn-primary" data-act="hotword" type="button">加入热词表</button>
         <button class="btn btn-sm btn-ghost" data-act="dismiss2" type="button">不用了</button>`;
       bar.querySelector('[data-act="dismiss2"]')?.addEventListener("click", close);
       bar.querySelector('[data-act="hotword"]')?.addEventListener("click", async () => {
-        try {
-          const vocab = await api("/api/settings/vocabulary");
-          const items = vocab.items || [];
-          if (!items.some((item) => item.text === pair.newWord)) items.push({ text: pair.newWord, weight: 4 });
-          const body = vocab.exists === false ? { items, create: true } : { items };
-          await putJson("/api/settings/vocabulary", body);
-          toast(`「${pair.newWord}」已加入热词表`, "ok");
-        } catch (error) {
-          setStatus(`加入热词表失败：${error.message}`, "warn");
-        }
+        await addHotword(chosenNew);
         close();
       });
     } catch (error) {
@@ -1114,7 +1587,7 @@ function rowNode(row, meta = {}) {
   });
 
   div.addEventListener("click", (event) => {
-    if (event.target.closest("button, input, .row-semantic-callout")) return;
+    if (event.target.closest("button, input, .row-semantic-callout, .row-inline-editable, .row-inline-edit-hint")) return;
     markActive(row.id);
     seekToRow(row);
   });
@@ -1372,4 +1845,19 @@ document.addEventListener("row-struck-changed", (event) => {
   if (!row || !node) return;
   renderRowText(row, node.querySelector(".row-text-slot"), false);
   refreshStats();
+});
+document.addEventListener("row-cuts-metadata-synced", (event) => {
+  if (!el.rows || el.rows.querySelector(".row-inline-editable")) return;
+  const ids = event.detail?.rowIds || [];
+  for (const id of ids) {
+    const row = state.rows.find((item) => item.id === id);
+    const node = el.rows.querySelector(`.subtitle-row[data-id="${CSS.escape(id)}"]`);
+    if (!row || !node) continue;
+    const isCollapsed = state.collapsedRows.has(row.id)
+      || (state.foldAllDropped && !row.checked && !state.collapsedRows.has(`!${row.id}`));
+    if (isCollapsed) continue;
+    const slot = node.querySelector(".row-text-slot");
+    if (!slot || slot.querySelector(".row-inline-editable")) continue;
+    renderRowText(row, slot, false);
+  }
 });

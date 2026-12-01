@@ -89,9 +89,13 @@ function mergeSuggestions(suggestions) {
       (span) => span.start_token <= end && span.end_token >= start,
     );
     if (overlaps) continue;
+    const merged = { start_token: start, end_token: end, kind: "ai", text: String(item.text || "") };
+    for (const key of ["mode", "cutability_reason", "valley_contrast_db", "snapped_start_ms", "snapped_end_ms"]) {
+      if (item[key] !== undefined) merged[key] = item[key];
+    }
     row.suggested_cuts = [
       ...(row.suggested_cuts || []),
-      { start_token: start, end_token: end, kind: "ai", text: String(item.text || "") },
+      merged,
     ];
     added += 1;
   }

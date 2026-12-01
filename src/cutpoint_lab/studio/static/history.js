@@ -14,6 +14,7 @@ function cloneRowFields(row) {
     id: row.id,
     checked: Boolean(row.checked),
     text: row.text,
+    tokenTexts: Array.isArray(row.tokens) ? row.tokens.map((t) => String(t?.text ?? "")) : undefined,
     trim: row.trim ? { ...row.trim } : undefined,
     nudge: row.nudge ? { ...row.nudge } : undefined,
     cuts: Array.isArray(row.cuts) ? row.cuts.map((c) => ({ ...c })) : undefined,
@@ -27,6 +28,11 @@ function restoreRowFields(snapshot) {
   if (!row) return;
   row.checked = snapshot.checked;
   row.text = snapshot.text;
+  if (Array.isArray(snapshot.tokenTexts) && Array.isArray(row.tokens)) {
+    for (let i = 0; i < row.tokens.length && i < snapshot.tokenTexts.length; i += 1) {
+      row.tokens[i].text = snapshot.tokenTexts[i];
+    }
+  }
   if (snapshot.trim) row.trim = { ...snapshot.trim };
   else delete row.trim;
   if (snapshot.nudge) row.nudge = { ...snapshot.nudge };

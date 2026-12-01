@@ -4,6 +4,8 @@
 import { $, el, state, pb, api, postJson, escapeHtml, setStatus, activateInspectorTab, toast } from "./shared.js";
 import { icon } from "./icons.js";
 import { showEditor } from "./editor.js";
+import { clearHistory } from "./history.js";
+import { flushPlanNow } from "./plan.js";
 
 export async function loadCuts() {
   if (!state.projectId) return;
@@ -22,20 +24,46 @@ function cutLabel(cut) {
   return cut.label || cut.name;
 }
 
+function cutDisplayLabel(cut, labelCounts) {
+  const base = cutLabel(cut);
+  if ((labelCounts.get(base) || 0) > 1 && cut.name && cut.name !== base) {
+    return `${base} (${cut.name})`;
+  }
+  return base;
+}
+
+function cutTooltip(cut) {
+  const label = cutLabel(cut);
+  const idPart = cut.name && cut.name !== label ? ` [${cut.name}]` : "";
+  const exportPart = cut.has_export ? " · 已导出" : "";
+  return `${label}${idPart}${exportPart}（右键：更名 / 复制 / 删除）`;
+}
+
 export function renderCutBar() {
   if (!el.cutBar) return;
   if (!state.projectId) { el.cutBar.innerHTML = ""; return; }
-  const pills = state.cuts.map((cut) => `
-    <button class="cut-pill ${cut.name === state.cutName ? "active" : ""}" type="button" data-cut="${escapeHtml(cut.name)}" title="${escapeHtml(cutLabel(cut))}（右键：更名 / 复制 / 删除）">
-      <span>${escapeHtml(cutLabel(cut))}</span>
+  const labelCounts = new Map();
+  for (const cut of state.cuts) {
+    const lbl = cutLabel(cut);
+    labelCounts.set(lbl, (labelCounts.get(lbl) || 0) + 1);
+  }
+  const pills = state.cuts.map((cut) => {
+    const display = cutDisplayLabel(cut, labelCounts);
+    const tip = cutTooltip(cut);
+    return `
+    <button class="cut-pill ${cut.name === state.cutName ? "active" : ""}" type="button" data-cut="${escapeHtml(cut.name)}" title="${escapeHtml(tip)}">
+      <span class="cut-pill-label">${escapeHtml(display)}</span>
       ${cut.has_export ? icon("check-circle", 11) : ""}
-    </button>`).join("");
+    </button>`;
+  }).join("");
   el.cutBar.innerHTML = `${pills}
     <button class="cut-pill cut-new" id="cutNewMenuBtn" type="button" title="创建新方案">${icon("plus", 11)}<span>新方案</span></button>`;
 
   el.cutBar.querySelectorAll(".cut-pill[data-cut]").forEach((pill) => {
     pill.addEventListener("click", async () => {
       if (pill.dataset.cut === state.cutName) return;
+      try { await flushPlanNow(); } catch { /* 切换前尽力刷盘，失败不阻断切方案 */ }
+      clearHistory();
       state.cutName = pill.dataset.cut;
       state.order = [];
       state.viewOriginal = false;
@@ -86,6 +114,7 @@ function openNewPlanMenu() {
     try {
       await postJson(`/api/projects/${encodeURIComponent(state.projectId)}/cuts`,
         { name: name.trim(), label: name.trim(), from: `copy:${state.cutName}` });
+      clearHistory();
       state.cutName = name.trim();
       state.order = [];
       await loadCuts();
@@ -137,6 +166,7 @@ function openCutContextMenu(cutName, x, y) {
     try {
       await postJson(`/api/projects/${encodeURIComponent(state.projectId)}/cuts`,
         { name: name.trim(), label: name.trim(), from: `copy:${cutName}` });
+      clearHistory();
       state.cutName = name.trim();
       state.order = [];
       await loadCuts();
@@ -153,6 +183,7 @@ function openCutContextMenu(cutName, x, y) {
     try {
       await api(`/api/projects/${encodeURIComponent(state.projectId)}/cuts/${encodeURIComponent(cutName)}`, { method: "DELETE" });
       if (state.cutName === cutName) {
+        clearHistory();
         state.cutName = "default";
         state.order = [];
         await showEditor();
@@ -197,6 +228,7 @@ export function openScriptDialog() {
       const report = result.report || {};
       const stats = report.stats || {};
       const unmatched = (report.paragraphs || []).filter((p) => p.status === "unmatched");
+      clearHistory();
       state.cutName = (result.cut && result.cut.name) || (typeof result.cut === "string" ? result.cut : name);
       state.order = [];
       await loadCuts();

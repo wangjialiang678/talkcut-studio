@@ -35,6 +35,8 @@ class BoundaryRange:
     media_duration_ms: int | None = None
     start_floor_ms: int | None = None
     end_ceiling_ms: int | None = None
+    explicit_start_guarded: bool = False
+    explicit_end_guarded: bool = False
 
     @property
     def original_start_ms(self) -> int:
@@ -157,7 +159,17 @@ class VadSnapStrategy(TokenPaddingStrategy):
                 continue
             start, end = completed
             cuts.append(_with_adjusted_bounds(fallback, start, end, "snapped_to_vad_gap", 0.82, boundary.duration_ms))
-        return ClipPlan(strategy=self.name, ranges=_merge_cut_overlaps(cuts, self.config))
+        no_merge_after = {seg.id for seg in transcript.segments if seg.explicit_end_ceiling_ms is not None}
+        no_merge_before = {seg.id for seg in transcript.segments if seg.explicit_start_floor_ms is not None}
+        return ClipPlan(
+            strategy=self.name,
+            ranges=_merge_cut_overlaps(
+                cuts,
+                self.config,
+                no_merge_after_ids=no_merge_after,
+                no_merge_before_ids=no_merge_before,
+            ),
+        )
 
 
 class AnchoredRmsValleyStrategy(TokenPaddingStrategy):
@@ -255,33 +267,35 @@ def _valley_cut(strategy, boundary: BoundaryRange, candidate_fn) -> CutRange:
     if not strategy.frames:
         return fallback
 
-    start_anchor = boundary.first_token_start_ms or boundary.original_start_ms
-    end_anchor = boundary.last_token_end_ms or boundary.original_end_ms
+    start_anchor = (
+        boundary.first_token_start_ms
+        if boundary.first_token_start_ms is not None
+        else boundary.original_start_ms
+    )
+    end_anchor = (
+        boundary.last_token_end_ms
+        if boundary.last_token_end_ms is not None
+        else boundary.original_end_ms
+    )
     start_window = _candidate_window(boundary, start_anchor, strategy.config, is_start=True)
     end_window = _candidate_window(boundary, end_anchor, strategy.config, is_start=False)
-    start_candidate = (
-        candidate_fn(
-            strategy.frames,
-            start_anchor,
-            start_window[0],
-            start_window[1],
-            strategy.config,
-            is_start=True,
-        )
-        if start_window is not None
-        else None
+    start_candidate = _resolve_valley_candidate(
+        candidate_fn,
+        strategy.frames,
+        start_anchor,
+        start_window,
+        strategy.config,
+        is_start=True,
+        allow_unguarded=boundary.explicit_start_guarded,
     )
-    end_candidate = (
-        candidate_fn(
-            strategy.frames,
-            end_anchor,
-            end_window[0],
-            end_window[1],
-            strategy.config,
-            is_start=False,
-        )
-        if end_window is not None
-        else None
+    end_candidate = _resolve_valley_candidate(
+        candidate_fn,
+        strategy.frames,
+        end_anchor,
+        end_window,
+        strategy.config,
+        is_start=False,
+        allow_unguarded=boundary.explicit_end_guarded,
     )
     completed = _complete_locked_snap(
         boundary,
@@ -292,6 +306,12 @@ def _valley_cut(strategy, boundary: BoundaryRange, candidate_fn) -> CutRange:
     if completed is None:
         return fallback
     start, end = completed
+    if boundary.explicit_start_guarded and boundary.start_floor_ms is not None:
+        start = max(start, boundary.start_floor_ms)
+    if boundary.explicit_end_guarded and boundary.end_ceiling_ms is not None:
+        end = min(end, boundary.end_ceiling_ms)
+    if end <= start:
+        return fallback
     confidences = [
         candidate.confidence
         for candidate in (start_candidate, end_candidate)
@@ -305,6 +325,43 @@ def _valley_cut(strategy, boundary: BoundaryRange, candidate_fn) -> CutRange:
         strategy.adjustment_reason,
         confidence,
         boundary.duration_ms,
+    )
+
+
+def _resolve_valley_candidate(
+    candidate_fn,
+    frames: list[AudioFrame],
+    anchor_ms: int,
+    window: tuple[int, int] | None,
+    config: StrategyConfig,
+    *,
+    is_start: bool,
+    allow_unguarded: bool,
+) -> ValleyCandidate | None:
+    if window is None:
+        return None
+    window_start, window_end = window
+    candidate = candidate_fn(
+        frames,
+        anchor_ms,
+        window_start,
+        window_end,
+        config,
+        is_start=is_start,
+    )
+    if candidate is not None or not allow_unguarded:
+        return candidate
+    # 句首/句尾显式删词导致外侧硬锁时，放宽 anchor guard 允许在
+    # [explicit_start_floor_ms, kept_start_ms + search_after_start_ms] 或
+    # [kept_end_ms - search_before_end_ms, explicit_end_ceiling_ms] 窗内微调至真实声学谷底。
+    return candidate_fn(
+        frames,
+        anchor_ms,
+        window_start,
+        window_end,
+        config,
+        is_start=is_start,
+        enforce_anchor_guard=False,
     )
 
 
@@ -348,12 +405,24 @@ def _complete_locked_snap(
 
 
 def _start_boundary_locked(boundary: BoundaryRange) -> bool:
-    anchor = boundary.first_token_start_ms or boundary.original_start_ms
+    if boundary.explicit_start_guarded:
+        return True
+    anchor = (
+        boundary.first_token_start_ms
+        if boundary.first_token_start_ms is not None
+        else boundary.original_start_ms
+    )
     return boundary.start_floor_ms is not None and boundary.start_floor_ms >= anchor
 
 
 def _end_boundary_locked(boundary: BoundaryRange) -> bool:
-    anchor = boundary.last_token_end_ms or boundary.original_end_ms
+    if boundary.explicit_end_guarded:
+        return True
+    anchor = (
+        boundary.last_token_end_ms
+        if boundary.last_token_end_ms is not None
+        else boundary.original_end_ms
+    )
     return boundary.end_ceiling_ms is not None and boundary.end_ceiling_ms <= anchor
 
 
@@ -386,6 +455,8 @@ def _speaker_adjusted_boundary(
         media_duration_ms=boundary.media_duration_ms,
         start_floor_ms=start_floor,
         end_ceiling_ms=end_ceiling,
+        explicit_start_guarded=boundary.explicit_start_guarded,
+        explicit_end_guarded=boundary.explicit_end_guarded,
     )
 
 
@@ -397,6 +468,7 @@ def _speaker_safe_hybrid_candidate(
     config: StrategyConfig,
     *,
     is_start: bool,
+    enforce_anchor_guard: bool = True,
 ) -> ValleyCandidate | None:
     return _hybrid_valley_candidate(
         frames,
@@ -405,6 +477,7 @@ def _speaker_safe_hybrid_candidate(
         window_end_ms,
         config,
         is_start=is_start,
+        enforce_anchor_guard=enforce_anchor_guard,
     )
 
 
@@ -416,6 +489,7 @@ def _rms_valley_candidate(
     config: StrategyConfig,
     *,
     is_start: bool,
+    enforce_anchor_guard: bool = True,
 ) -> ValleyCandidate | None:
     window_frames = _frames_in_window(frames, window_start_ms, window_end_ms)
     profile = _energy_profile(window_frames, config)
@@ -426,7 +500,9 @@ def _rms_valley_candidate(
     candidates: list[ValleyCandidate] = []
     for frame in window_frames:
         center = _frame_center_ms(frame)
-        if not _passes_anchor_guard(center, anchor_ms, config, is_start=is_start):
+        if center < window_start_ms or center > window_end_ms:
+            continue
+        if enforce_anchor_guard and not _passes_anchor_guard(center, anchor_ms, config, is_start=is_start):
             continue
         level = _normalized_energy(frame.rms_db, floor_db, speech_db)
         if level > 0.45 and frame.rms_db > floor_db + config.low_energy_margin_db * 2:
@@ -448,6 +524,7 @@ def _visual_waveform_valley_candidate(
     config: StrategyConfig,
     *,
     is_start: bool,
+    enforce_anchor_guard: bool = True,
 ) -> ValleyCandidate | None:
     window_frames = _frames_in_window(frames, window_start_ms, window_end_ms)
     profile = _energy_profile(window_frames, config)
@@ -461,7 +538,9 @@ def _visual_waveform_valley_candidate(
     candidates: list[ValleyCandidate] = []
     for index, column in enumerate(columns):
         time_ms, level = column
-        if not _passes_anchor_guard(time_ms, anchor_ms, config, is_start=is_start):
+        if time_ms < window_start_ms or time_ms > window_end_ms:
+            continue
+        if enforce_anchor_guard and not _passes_anchor_guard(time_ms, anchor_ms, config, is_start=is_start):
             continue
         left_level = columns[index - 1][1] if index > 0 else level
         right_level = columns[index + 1][1] if index < len(columns) - 1 else level
@@ -485,6 +564,7 @@ def _hybrid_valley_candidate(
     config: StrategyConfig,
     *,
     is_start: bool,
+    enforce_anchor_guard: bool = True,
 ) -> ValleyCandidate | None:
     rms = _rms_valley_candidate(
         frames,
@@ -493,6 +573,7 @@ def _hybrid_valley_candidate(
         window_end_ms,
         config,
         is_start=is_start,
+        enforce_anchor_guard=enforce_anchor_guard,
     )
     visual = _visual_waveform_valley_candidate(
         frames,
@@ -501,6 +582,7 @@ def _hybrid_valley_candidate(
         window_end_ms,
         config,
         is_start=is_start,
+        enforce_anchor_guard=enforce_anchor_guard,
     )
     if rms is None and visual is None:
         return None
@@ -596,6 +678,8 @@ def _selected_ranges(transcript: Transcript, config: StrategyConfig) -> list[Bou
         if (
             segment.start_ms - prev.end_ms <= config.merge_gap_ms
             and not _is_subsplit_boundary(prev.id, segment.id)
+            and prev.explicit_end_ceiling_ms is None
+            and segment.explicit_start_floor_ms is None
         ):
             current.append(segment)
             continue
@@ -608,6 +692,8 @@ def _selected_ranges(transcript: Transcript, config: StrategyConfig) -> list[Bou
             transcript.duration_ms,
             start_floor_ms=_start_floor_for_group(group, ordered_segments, selected_set, config),
             end_ceiling_ms=_end_ceiling_for_group(group, ordered_segments, selected_set, config),
+            explicit_start_guarded=group[0].explicit_start_floor_ms is not None,
+            explicit_end_guarded=group[-1].explicit_end_ceiling_ms is not None,
         )
         for group in selected_ranges
     ]
@@ -619,19 +705,30 @@ def _start_floor_for_group(
     selected_set: set[str],
     config: StrategyConfig,
 ) -> int | None:
-    first_id = group[0].id
+    first_segment = group[0]
+    first_id = first_segment.id
+    neighbor_floor: int | None = None
     for index, segment in enumerate(ordered_segments):
         if segment.id != first_id:
             continue
-        if index == 0:
-            return None
-        previous = ordered_segments[index - 1]
-        if _is_subsplit_boundary(previous.id, segment.id):
-            return segment.start_ms
-        if previous.id in selected_set:
-            return None
-        return previous.end_ms + config.unselected_neighbor_guard_ms
-    return None
+        if index > 0:
+            previous = ordered_segments[index - 1]
+            if _is_subsplit_boundary(previous.id, segment.id):
+                neighbor_floor = segment.start_ms
+            elif previous.deleted_tail_end_ms is not None:
+                # 前一句句尾已显式删词：阻止本句向前 padding 吞回前句已删尾词
+                neighbor_floor = previous.deleted_tail_end_ms + config.unselected_neighbor_guard_ms
+            elif previous.explicit_end_ceiling_ms is not None:
+                neighbor_floor = previous.end_ms + config.unselected_neighbor_guard_ms
+            elif previous.id not in selected_set:
+                neighbor_floor = previous.end_ms + config.unselected_neighbor_guard_ms
+        break
+    explicit_floor = first_segment.explicit_start_floor_ms
+    if neighbor_floor is None:
+        return explicit_floor
+    if explicit_floor is None:
+        return neighbor_floor
+    return max(neighbor_floor, explicit_floor)
 
 
 def _end_ceiling_for_group(
@@ -640,22 +737,39 @@ def _end_ceiling_for_group(
     selected_set: set[str],
     config: StrategyConfig,
 ) -> int | None:
-    last_id = group[-1].id
+    last_segment = group[-1]
+    last_id = last_segment.id
+    neighbor_ceiling: int | None = None
     for index, segment in enumerate(ordered_segments):
         if segment.id != last_id:
             continue
-        if index >= len(ordered_segments) - 1:
-            return None
-        next_segment = ordered_segments[index + 1]
-        if _is_subsplit_boundary(segment.id, next_segment.id):
-            return segment.end_ms
-        if next_segment.id in selected_set:
-            return None
-        return next_segment.start_ms - config.unselected_neighbor_guard_ms
-    return None
+        if index < len(ordered_segments) - 1:
+            next_segment = ordered_segments[index + 1]
+            if _is_subsplit_boundary(segment.id, next_segment.id):
+                neighbor_ceiling = segment.end_ms
+            elif next_segment.deleted_head_start_ms is not None:
+                # 后一句句首已显式删词：阻止本句向后 padding 吞回后句已删首词
+                neighbor_ceiling = max(0, next_segment.deleted_head_start_ms - config.unselected_neighbor_guard_ms)
+            elif next_segment.explicit_start_floor_ms is not None:
+                neighbor_ceiling = max(0, next_segment.start_ms - config.unselected_neighbor_guard_ms)
+            elif next_segment.id not in selected_set:
+                neighbor_ceiling = max(0, next_segment.start_ms - config.unselected_neighbor_guard_ms)
+        break
+    explicit_ceiling = last_segment.explicit_end_ceiling_ms
+    if neighbor_ceiling is None:
+        return explicit_ceiling
+    if explicit_ceiling is None:
+        return neighbor_ceiling
+    return min(neighbor_ceiling, explicit_ceiling)
 
 
-def _merge_cut_overlaps(cuts: list[CutRange], config: StrategyConfig) -> list[CutRange]:
+def _merge_cut_overlaps(
+    cuts: list[CutRange],
+    config: StrategyConfig,
+    *,
+    no_merge_after_ids: set[str] | None = None,
+    no_merge_before_ids: set[str] | None = None,
+) -> list[CutRange]:
     if not cuts:
         return []
     merged = [cuts[0]]
@@ -664,6 +778,8 @@ def _merge_cut_overlaps(cuts: list[CutRange], config: StrategyConfig) -> list[Cu
         if (
             cut.start_ms - prev.end_ms > config.merge_gap_ms
             or _is_subsplit_boundary(prev.source_segment_ids[-1], cut.source_segment_ids[0])
+            or (no_merge_after_ids and prev.source_segment_ids[-1] in no_merge_after_ids)
+            or (no_merge_before_ids and cut.source_segment_ids[0] in no_merge_before_ids)
         ):
             merged.append(cut)
             continue
@@ -788,10 +904,15 @@ def _vad_gaps(vad: VadData | None, config: StrategyConfig) -> list[tuple[int, in
 def _snap_start(
     boundary: BoundaryRange, gaps: list[tuple[int, int]], config: StrategyConfig, require_gap_guard: bool = False
 ) -> int | None:
-    anchor = boundary.first_token_start_ms or boundary.original_start_ms
+    anchor = (
+        boundary.first_token_start_ms
+        if boundary.first_token_start_ms is not None
+        else boundary.original_start_ms
+    )
     window_start = max(0, anchor - config.search_before_start_ms)
     window_end = anchor + config.search_after_start_ms
-    if _start_boundary_locked(boundary):
+    locked = _start_boundary_locked(boundary) and boundary.start_floor_ms is not None
+    if locked:
         window_start = max(window_start, int(boundary.start_floor_ms))
     candidates = _overlapping_gaps(gaps, window_start, window_end, config)
     if not candidates:
@@ -801,6 +922,8 @@ def _snap_start(
         if require_gap_guard and gap_end > anchor:
             continue
         cut = max(gap_start, gap_end - config.pre_roll_ms)
+        if locked:
+            cut = max(cut, int(boundary.start_floor_ms))
         if cut <= anchor - config.start_guard_ms:
             safe_candidates.append((gap_start, gap_end, cut))
     if not safe_candidates:
@@ -812,10 +935,15 @@ def _snap_start(
 def _snap_end(
     boundary: BoundaryRange, gaps: list[tuple[int, int]], config: StrategyConfig, require_gap_guard: bool = False
 ) -> int | None:
-    anchor = boundary.last_token_end_ms or boundary.original_end_ms
+    anchor = (
+        boundary.last_token_end_ms
+        if boundary.last_token_end_ms is not None
+        else boundary.original_end_ms
+    )
     window_start = max(0, anchor - config.search_before_end_ms)
     window_end = anchor + config.search_after_end_ms
-    if _end_boundary_locked(boundary):
+    locked = _end_boundary_locked(boundary) and boundary.end_ceiling_ms is not None
+    if locked:
         window_end = min(window_end, int(boundary.end_ceiling_ms))
     candidates = _overlapping_gaps(gaps, window_start, window_end, config)
     if not candidates:
@@ -825,6 +953,8 @@ def _snap_end(
         if require_gap_guard and gap_start < anchor:
             continue
         cut = min(gap_end, gap_start + config.post_roll_ms)
+        if locked:
+            cut = min(cut, int(boundary.end_ceiling_ms))
         if cut >= anchor + config.end_guard_ms:
             safe_candidates.append((gap_start, gap_end, cut))
     if not safe_candidates:

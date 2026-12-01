@@ -6415,6 +6415,7 @@ def _handle_studio(args: argparse.Namespace) -> int:
         default_asr_runner as studio_default_asr_runner,
     )
 
+    workspace = Workspace(args.workspace)
     app_kwargs: dict[str, Any] = {
         "prompts_dir": Path(args.prompts_dir),
         "asr_runner": studio_default_asr_runner(),
@@ -6423,8 +6424,40 @@ def _handle_studio(args: argparse.Namespace) -> int:
     }
     if getattr(args, "auth_token", None):
         app_kwargs["auth_token"] = args.auth_token
+    if str(getattr(args, "host", "127.0.0.1") or "").strip().lower() in {"127.0.0.1", "localhost", "::1"}:
+        # 本机回环 Studio 自动放行工作区既有 CLI 项目的原片所在目录，防止命令行转写的外部视频预览 403 黑屏。
+        media_roots: list[Path] = []
+        seen_roots: set[Path] = set()
+        for item in workspace.list_projects():
+            raw_src = None
+            if isinstance(item, dict):
+                src_meta = item.get("source")
+                if isinstance(src_meta, dict):
+                    raw_src = src_meta.get("path")
+                if not raw_src and item.get("id"):
+                    try:
+                        p_obj = workspace.get(str(item["id"]))
+                        raw_src = str(p_obj.source_path) if p_obj.source_path else None
+                    except Exception:
+                        raw_src = None
+            else:
+                src_attr = getattr(item, "source_path", None)
+                raw_src = str(src_attr) if src_attr else None
+            if not raw_src:
+                continue
+            try:
+                resolved_src = Path(str(raw_src)).expanduser().resolve()
+            except OSError:
+                continue
+            if resolved_src.is_file():
+                parent = resolved_src.parent
+                if parent not in seen_roots:
+                    seen_roots.add(parent)
+                    media_roots.append(parent)
+        if media_roots:
+            app_kwargs["allowed_import_roots"] = media_roots
     app = StudioApplication(
-        Workspace(args.workspace),
+        workspace,
         **app_kwargs,
     )
     server, actual_port = bind_server(app, host=args.host, port=args.port)

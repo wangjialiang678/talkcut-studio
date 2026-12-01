@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..features import AudioFrame
-from ..models import SpeakerData, Transcript, VadData
+from ..models import SpeakerData, Transcript, TranscriptSegment, VadData
 from ..paper_edit.state import _strategy as make_strategy, segment_subsplits
 
 MIN_SILENCE_GAP_MS = 300
@@ -96,7 +96,8 @@ def build_ordered_plan(
     """
     if not ordered_groups:
         raise ValueError("ordered_groups 不能为空")
-    known = {segment.id for segment in transcript.segments}
+    segments_by_id = {segment.id: segment for segment in transcript.segments}
+    known = set(segments_by_id)
     subsplits = segment_subsplits(transcript)
     optimizer = make_strategy(
         strategy=strategy,
@@ -136,7 +137,7 @@ def build_ordered_plan(
         group_plan = optimizer.optimize(group_transcript).to_dict()
         group_ranges = group_plan.get("ranges") or []
         for item in group_ranges:
-            item = dict(item)
+            item = _enforce_explicit_segment_guards(dict(item), segments_by_id)
             item["group_index"] = index
             item["group_purpose"] = str(group.get("purpose") or "")
             ranges.append(item)
@@ -157,3 +158,33 @@ def build_ordered_plan(
         "source_video": transcript.source_video,
         "segment_subsplits": subsplits,
     }
+
+
+def _enforce_explicit_segment_guards(
+    item: dict[str, Any],
+    segments_by_id: dict[str, TranscriptSegment],
+) -> dict[str, Any]:
+    """防御性守卫：确保有序分组产物绝不侵入首尾段已删句首/句尾词的显式硬边界。"""
+    source_ids = item.get("source_segment_ids") or []
+    if not source_ids:
+        return item
+    start_ms = int(item["start_ms"])
+    end_ms = int(item["end_ms"])
+    first_seg = segments_by_id.get(str(source_ids[0]))
+    last_seg = segments_by_id.get(str(source_ids[-1]))
+    if first_seg is not None and first_seg.explicit_start_floor_ms is not None:
+        start_ms = max(start_ms, first_seg.explicit_start_floor_ms)
+    if last_seg is not None and last_seg.explicit_end_ceiling_ms is not None:
+        end_ms = min(end_ms, last_seg.explicit_end_ceiling_ms)
+    if end_ms < start_ms:
+        if first_seg is not None and last_seg is not None:
+            start_ms = max(first_seg.start_ms, first_seg.explicit_start_floor_ms or 0)
+            end_ms = (
+                min(last_seg.end_ms, last_seg.explicit_end_ceiling_ms)
+                if last_seg.explicit_end_ceiling_ms is not None
+                else last_seg.end_ms
+            )
+        end_ms = max(end_ms, start_ms)
+    item["start_ms"] = start_ms
+    item["end_ms"] = end_ms
+    return item

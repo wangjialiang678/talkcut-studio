@@ -47,14 +47,16 @@ $PE doctor --json
 
 ## 2. 按场景选择工作流
 
-### 路径 A：标准单机口播 / 专访精剪
+### 路径 A：标准单机口播 / 专访精剪（默认 3–5 分钟 + 金句置顶）
 ```bash
 $PE transcribe 视频.mp4 --asr-mode auto --json
-$PE select <id> --brief "保留高光，去口癖重复" --redline --json
-$PE semantic-review <id> --json
-$PE review <id> --serve --open          # Gate 1 轻量确认页（或 $PE studio <id> --open）
-$PE export <id> --max-gap 280 --speed 1.1 --json
-$PE qa <id> --asr-mode auto --json
+# 默认启用全套 3–5 分钟短视频筛选与金句置顶（hook_first + 6 条默认意图；纯保守顺叙删句才改用 select）
+$PE plan <id> --no-split --duration 3-5 --json
+$PE semantic-review <id> --cut ai-plan --auto-apply --json
+# Gate 1 硬规矩：必须拉起交互网页并自动打开浏览器让用户逐条勾选，严禁只发静态 HTML 路径
+$PE studio <id> --open                   # 或 $PE review <id> --cut ai-plan --serve --open
+$PE export <id> --cut ai-plan --max-gap 280 --speed 1.1 --json
+$PE qa <id> --cut ai-plan --asr-mode auto --json
 ```
 
 ### 路径 B：物理 2–4 机位双人访谈自动导播（v3.1 主路径）

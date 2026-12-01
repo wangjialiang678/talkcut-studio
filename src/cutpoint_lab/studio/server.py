@@ -15,10 +15,13 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
+import wave
 import webbrowser
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -66,7 +69,7 @@ from ..export.pacing import (
 from ..export.subtitles import write_srt
 from ..export.video import export_video_plan, ffprobe_duration_ms
 from ..features import AudioFrame, load_rms_frames
-from ..hw_encoder import pick_video_encoder
+from ..hw_encoder import filter_complex_script_flag, pick_video_encoder
 from ..io import load_transcript, load_vad, read_json, write_json
 from ..models import Transcript, TranscriptSegment, TranscriptToken
 from ..paper_edit.gap_compact import GapCompactConfig, compact_plan_gaps
@@ -95,10 +98,14 @@ from ..planning import (
 )
 from ..planning.budget import EDL_ROLES
 from ..planning.pipeline import (
+    CUT_SCHEME_PRESETS,
     CutNameConflict,
     INTENT_PRESETS,
     PlanPipelineError,
     generate_plans,
+    get_cut_scheme_preset,
+    next_cut_label,
+    next_cut_name,
     validate_plan_request,
 )
 from ..plugin_runner import run_plugin
@@ -612,6 +619,13 @@ class NotFoundError(ValueError):
 
 class GoneError(ValueError):
     """请求的旧能力已经被新管线替代。"""
+
+
+class PayloadTooLargeError(ValueError):
+    """请求体超出安全上限（HTTP 413）。"""
+
+
+_MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
 
 
 class StudioApplication:
@@ -1297,6 +1311,7 @@ class StudioApplication:
                         row["nudge"] = copy.deepcopy(update["nudge"])
                     if "cuts" in update:
                         row["cuts"] = copy.deepcopy(update["cuts"])
+                    self._sync_row_tokens_with_text(row, row["text"])
                     role = update.get("role")
                     if role in EDL_ROLES:
                         row["role"] = role
@@ -1309,6 +1324,7 @@ class StudioApplication:
                 row["ai_keep"] = decision.get("keep")
                 row["ai_reason"] = decision.get("reason")
                 row["ai_labels"] = decision.get("labels") or []
+        self._annotate_rows_cutability(project, rows)
         return rows
 
     def _load_transcript_for_project(self, project: Project, *, cut: str = "default") -> tuple[Transcript, str]:
@@ -1411,6 +1427,7 @@ class StudioApplication:
                 else []
             )
         edl = self._apply_saved_selection(project, state["rows"], cut=cut)
+        self._annotate_rows_cutability(project, state["rows"])
         cached_plan = self._current_clip_plan(project, cut=cut)
         return {
             "project": self.project_detail(project, cut=cut),
@@ -1505,6 +1522,12 @@ class StudioApplication:
                     if isinstance(row, dict):
                         row["checked"] = str(row.get("id")) in selected
 
+            cutability_stats = self._annotate_rows_cutability(
+                project,
+                edl["rows"],
+                transcript=transcript,
+            )
+
             # 可选 v2 参数：pacing.speed & gap_compact
             speed = 1.0
             pacing_in = payload.get("pacing")
@@ -1549,6 +1572,8 @@ class StudioApplication:
                         "ok": True,
                         "cached": True,
                         "plan": cached_plan,
+                        "rows": copy.deepcopy(edl["rows"]),
+                        "cutability": cutability_stats,
                         "paths": {"clip_plan": str(clip_plan_path), "subtitle": str(srt_path)},
                     }
 
@@ -1611,7 +1636,13 @@ class StudioApplication:
                 write_retimed_srt(edited, plan, srt_path, speed=speed)
             else:
                 write_srt(edited, plan, srt_path)
-        return {"ok": True, "plan": plan, "paths": {"clip_plan": str(clip_plan_path), "subtitle": str(srt_path)}}
+        return {
+            "ok": True,
+            "plan": plan,
+            "rows": copy.deepcopy(edl["rows"]),
+            "cutability": cutability_stats,
+            "paths": {"clip_plan": str(clip_plan_path), "subtitle": str(srt_path)},
+        }
 
     def list_cuts(self, project: Project) -> dict[str, Any]:
         return {"cuts": project.list_cuts()}
@@ -1716,7 +1747,135 @@ class StudioApplication:
 
     # ---------- V2 内容规划 ----------
     def plan_intents(self) -> dict[str, Any]:
-        return {"intents": copy.deepcopy(list(INTENT_PRESETS))}
+        return {
+            "intents": copy.deepcopy(list(INTENT_PRESETS)),
+            "presets": copy.deepcopy(list(CUT_SCHEME_PRESETS)),
+        }
+
+    def _create_instant_preset_cut(
+        self,
+        project: Project,
+        preset: dict[str, Any],
+        request: dict[str, Any],
+    ) -> dict[str, Any]:
+        """秒出方案（raw_polish / full_clean）：纯本地同步生成 Cut，不依赖 LLM Key。"""
+        transcript = self._transcript_with_source(project)
+        if not transcript.segments:
+            raise ValueError("字幕没有可用于出方案的句子")
+        mode = str(preset.get("mode") or "")
+        preset_key = str(preset["key"])
+        base_name = preset_key.replace("_", "-")
+        rows: list[dict[str, Any]] = []
+        total_cuts = 0
+        prev_text: str | None = None
+
+        for seg in transcript.segments:
+            row: dict[str, Any] = {
+                "id": seg.id,
+                "checked": True,
+                "text": seg.text,
+            }
+            if mode == "instant_clean" and seg.valid_tokens:
+                tok_dicts = [
+                    {"text": tok.text, "start_ms": tok.start_ms, "end_ms": tok.end_ms}
+                    for tok in seg.valid_tokens
+                ]
+                detected = detect_filler_cuts(tok_dicts, prev_segment_text=prev_text)
+                if detected:
+                    resolved = _resolve_post_cut_duplicates(tok_dicts, detected)
+                    safe_spans: list[dict[str, Any]] = []
+                    for sp in resolved:
+                        try:
+                            st = int(sp["start_token"])
+                            en = int(sp["end_token"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if st > en:
+                            st, en = en, st
+                        if st < 0 or en >= len(tok_dicts):
+                            continue
+                        if st == 0 and en == len(tok_dicts) - 1:
+                            continue
+                        safe_spans.append(
+                            {
+                                "start_token": st,
+                                "end_token": en,
+                                "kind": str(sp.get("kind") or "filler"),
+                                "text": join_tokens(tok_dicts[st : en + 1]),
+                            }
+                        )
+                    if safe_spans:
+                        row["cuts"] = safe_spans
+                        total_cuts += len(safe_spans)
+            rows.append(row)
+            prev_text = seg.text
+
+        cutability_stats = {"audio_cut": 0, "subtitle_only": 0, "forced": 0}
+        if mode == "instant_clean" and total_cuts > 0:
+            cutability_stats = self._annotate_rows_cutability(
+                project,
+                rows,
+                transcript=transcript,
+            )
+
+        current_sha = self._transcript_sha256(project)
+        with self._planning_io_lock:
+            existing_cuts = project.list_cuts()
+            existing_names = [item["name"] for item in existing_cuts]
+            existing_labels = [item.get("label") for item in existing_cuts]
+            cut_name = next_cut_name(base_name, existing_names)
+            label = next_cut_label(str(preset["short_label"]), existing_labels)
+            edl: dict[str, Any] = {
+                "label": label,
+                "rows": rows,
+                "order": [],
+                "brief": {
+                    "claim": label,
+                    "preset_key": preset_key,
+                    "intent": list(request["intent"]),
+                    "intent_extra": request["intent_extra"],
+                    "title_suggestions": [],
+                },
+                "source": f"preset_{mode}",
+            }
+            if current_sha:
+                edl["transcript_sha256"] = current_sha
+            project.create_cut(cut_name, label, edl)
+
+        project.update_state(
+            plan_ai={
+                "status": "done",
+                "instant": True,
+                "preset_key": preset_key,
+                "stage": "select",
+                "detail": f"已秒出方案「{label}」",
+                "topics_total": 1,
+                "topics_done": 1,
+                "cuts": [cut_name],
+                "warnings": [],
+                "error": None,
+                "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+        )
+        logger.info(
+            "instant preset plan done: project=%s preset=%s cut=%s label=%s filler_cuts=%s",
+            project.id,
+            preset_key,
+            cut_name,
+            label,
+            total_cuts,
+        )
+        return {
+            "ok": True,
+            "status": "done",
+            "instant": True,
+            "cut": cut_name,
+            "cuts": [cut_name],
+            "label": label,
+            "preset_key": preset_key,
+            "filler_cuts_count": total_cuts,
+            "cutability": cutability_stats,
+        }
 
     def start_plan_generation(
         self,
@@ -1725,9 +1884,12 @@ class StudioApplication:
     ) -> dict[str, Any]:
         if not project.transcript_ready():
             raise ValueError("字幕尚未就绪")
+        request = validate_plan_request(payload)
+        preset = get_cut_scheme_preset(request.get("preset_key"))
+        if preset is not None and preset.get("mode") in {"instant_raw", "instant_clean"}:
+            return self._create_instant_preset_cut(project, preset, request)
         if not self.quality_llm.available():
             raise ValueError("缺少 LLM API Key，无法生成剪辑方案")
-        request = validate_plan_request(payload)
         initial_stage = "topics" if request["split_topics"] else "quotes"
         initial_total = 0 if request["split_topics"] else 1
         initial_detail = (
@@ -1761,6 +1923,10 @@ class StudioApplication:
             with self._planning_io_lock:
                 return [item["name"] for item in project.list_cuts()]
 
+        def _list_cut_labels() -> list[str | None]:
+            with self._planning_io_lock:
+                return [item.get("label") for item in project.list_cuts()]
+
         def _write_content_map(document: dict[str, Any]) -> None:
             with self._planning_io_lock:
                 project.write_content_map(document)
@@ -1778,6 +1944,7 @@ class StudioApplication:
                     chat_json_fn=self.quality_llm.chat_json,
                     assemble_prompt_fn=self.prompt_store.assemble,
                     list_cut_names_fn=_list_cut_names,
+                    list_cut_labels_fn=_list_cut_labels,
                     create_cut_fn=_create_cut,
                     write_content_map_fn=_write_content_map,
                     write_quote_candidates_fn=_write_quotes,
@@ -2716,6 +2883,30 @@ class StudioApplication:
                 if rows:
                     raw = self.quality_llm.chat_json(system, user)
                     suggestions, dropped = self._parse_filler_sweep(raw, rows)
+                    if suggestions and project.analysis_wav_path.is_file():
+                        frames = self._try_frames_for(project)
+                        if frames:
+                            rows_by_id = {str(r["id"]): r for r in rows}
+                            grouped: dict[str, list[dict[str, Any]]] = {}
+                            for item in suggestions:
+                                sid = str(item.get("segment_id") or "")
+                                if sid in rows_by_id:
+                                    grouped.setdefault(sid, []).append(item)
+                            hydrated = [
+                                {
+                                    "id": sid,
+                                    "tokens": rows_by_id[sid]["tokens"],
+                                    "cuts": spans,
+                                }
+                                for sid, spans in grouped.items()
+                            ]
+                            if hydrated:
+                                _annotate_row_cuts_cutability(
+                                    hydrated,
+                                    frames,
+                                    min_duration_ms=120,
+                                    min_valley_contrast_db=12.0,
+                                )
                 else:
                     suggestions, dropped = [], 0
                 done = {
@@ -4948,9 +5139,17 @@ class StudioApplication:
             raise ValueError("AI 气口复核返回值必须包含 cuts 数组")
 
         rows_by_id = {str(row["id"]): row for row in rows}
-        occupied_by_id = {
-            segment_id: self._filler_sweep_occupied_tokens(row)
+        occupied_parts_by_id = {
+            segment_id: self._filler_sweep_occupied_parts(row)
             for segment_id, row in rows_by_id.items()
+        }
+        base_occupied_by_id = {
+            segment_id: trim_occ | cuts_occ
+            for segment_id, (trim_occ, cuts_occ) in occupied_parts_by_id.items()
+        }
+        occupied_by_id = {
+            segment_id: set(occupied)
+            for segment_id, occupied in base_occupied_by_id.items()
         }
         coverage_by_id: dict[str, set[int]] = {
             segment_id: set()
@@ -5016,14 +5215,84 @@ class StudioApplication:
             dropped += removed_count
             blocked_segment_ids.add(segment_id)
 
+        if suggestions:
+            grouped_by_seg: dict[str, list[dict[str, Any]]] = {}
+            seg_order: list[str] = []
+            for suggestion in suggestions:
+                sid = str(suggestion["segment_id"])
+                if sid not in grouped_by_seg:
+                    grouped_by_seg[sid] = []
+                    seg_order.append(sid)
+                grouped_by_seg[sid].append(suggestion)
+
+            final_suggestions: list[dict[str, Any]] = []
+            for sid in seg_order:
+                row = rows_by_id[sid]
+                tokens = row["tokens"]
+                trim_occ, cuts_occ = occupied_parts_by_id[sid]
+                base_occupied = base_occupied_by_id[sid]
+                resolved_spans = _resolve_post_cut_duplicates(tokens, grouped_by_seg[sid])
+                seg_suggestions: list[dict[str, Any]] = []
+                seg_occupied: set[int] = set(base_occupied)
+                seg_coverage: set[int] = set()
+                for span in resolved_spans:
+                    if not isinstance(span, dict):
+                        dropped += 1
+                        continue
+                    try:
+                        st = int(span["start_token"])
+                        en = int(span["end_token"])
+                    except (KeyError, TypeError, ValueError):
+                        dropped += 1
+                        continue
+                    if st > en:
+                        st, en = en, st
+                    if st < 0 or en >= len(tokens):
+                        dropped += 1
+                        continue
+                    if st == 0 and en == len(tokens) - 1:
+                        dropped += 1
+                        continue
+                    span_indexes = set(range(st, en + 1))
+                    # 扩张后严禁侵入既有 trim/cuts 或与同句其他建议重叠
+                    if span_indexes & seg_occupied:
+                        dropped += 1
+                        continue
+                    seg_occupied.update(span_indexes)
+                    seg_coverage.update(span_indexes)
+                    seg_suggestions.append(
+                        {
+                            "segment_id": sid,
+                            "start_token": st,
+                            "end_token": en,
+                            "kind": "ai",
+                            "text": join_tokens(tokens[st : en + 1]),
+                        }
+                    )
+                if not seg_suggestions:
+                    continue
+                active_token_count = len(tokens) - len(trim_occ)
+                total_active_cuts = seg_coverage | (cuts_occ - trim_occ)
+                # 扩张后重验总删词覆盖率 <= 50% 守卫，并严禁删光全部幸存词
+                if (
+                    len(seg_coverage) * 2 > len(tokens)
+                    or (active_token_count > 0 and len(total_active_cuts) * 2 > active_token_count)
+                    or len(seg_occupied) >= len(tokens)
+                ):
+                    dropped += len(seg_suggestions)
+                    continue
+                final_suggestions.extend(seg_suggestions)
+            suggestions = final_suggestions
+
         return suggestions, dropped
 
     @staticmethod
-    def _filler_sweep_occupied_tokens(row: dict[str, Any]) -> set[int]:
+    def _filler_sweep_occupied_parts(row: dict[str, Any]) -> tuple[set[int], set[int]]:
         token_count = len(row.get("tokens") or [])
-        occupied: set[int] = set()
+        trim_occupied: set[int] = set()
+        cuts_occupied: set[int] = set()
         if token_count <= 0:
-            return occupied
+            return trim_occupied, cuts_occupied
 
         trim = row.get("trim")
         if isinstance(trim, dict):
@@ -5035,8 +5304,8 @@ class StudioApplication:
             trim_start = max(0, trim_start)
             trim_end = min(token_count - 1, trim_end)
             if trim_start <= trim_end:
-                occupied.update(range(0, trim_start))
-                occupied.update(range(trim_end + 1, token_count))
+                trim_occupied.update(range(0, trim_start))
+                trim_occupied.update(range(trim_end + 1, token_count))
 
         for cut in row.get("cuts") or []:
             if not isinstance(cut, dict):
@@ -5050,8 +5319,13 @@ class StudioApplication:
                 start, end = end, start
             start = max(0, min(token_count - 1, start))
             end = max(0, min(token_count - 1, end))
-            occupied.update(range(start, end + 1))
-        return occupied
+            cuts_occupied.update(range(start, end + 1))
+        return trim_occupied, cuts_occupied
+
+    @staticmethod
+    def _filler_sweep_occupied_tokens(row: dict[str, Any]) -> set[int]:
+        trim_occ, cuts_occ = StudioApplication._filler_sweep_occupied_parts(row)
+        return trim_occ | cuts_occ
 
     def _corrections_path(self) -> Path:
         return self.workspace.root / "_settings" / "corrections.json"
@@ -5136,6 +5410,187 @@ class StudioApplication:
             overview["modes"][mode] = entry or {"status": "idle"}
         return overview
 
+    @staticmethod
+    def _build_token_text_spans(
+        tokens: list[Any],
+        *,
+        skip_indices: set[int] | None = None,
+    ) -> tuple[str, list[tuple[int, int, int, str]]]:
+        spans: list[tuple[int, int, int, str]] = []
+        joined_parts: list[str] = []
+        joined_len = 0
+        prev_non_empty = ""
+        skipped = skip_indices or set()
+        for idx, tok in enumerate(tokens):
+            if idx in skipped or not isinstance(tok, dict):
+                continue
+            t = str(tok.get("text") or "")
+            if (
+                t
+                and prev_non_empty
+                and prev_non_empty[-1].isascii()
+                and prev_non_empty[-1].isalnum()
+                and t[0].isascii()
+                and t[0].isalnum()
+            ):
+                joined_parts.append(" ")
+                joined_len += 1
+            start = joined_len
+            joined_parts.append(t)
+            joined_len += len(t)
+            spans.append((idx, start, joined_len, t))
+            if t:
+                prev_non_empty = t
+        return "".join(joined_parts), spans
+
+    @staticmethod
+    def _pick_insert_anchor(
+        spans: list[tuple[int, int, int, str]],
+        pos: int,
+    ) -> tuple[int, int, int, str]:
+        for sp in spans:
+            if sp[1] < pos < sp[2]:
+                return sp
+        for sp in spans:
+            if sp[1] == pos and sp[2] > sp[1]:
+                return sp
+        for sp in reversed(spans):
+            if sp[2] == pos and sp[2] > sp[1]:
+                return sp
+        for sp in spans:
+            if sp[1] >= pos and sp[2] > sp[1]:
+                return sp
+        for sp in reversed(spans):
+            if sp[2] <= pos and sp[2] > sp[1]:
+                return sp
+        return spans[0] if pos <= 0 else spans[-1]
+
+    @staticmethod
+    def _sync_row_tokens_with_text(row: dict[str, Any], next_text: str) -> None:
+        """用 SequenceMatcher 按操作块局部将句级改字投影回 row['tokens']，保住中间词与已删词槽位。"""
+        tokens = row.get("tokens")
+        if not isinstance(tokens, list) or not tokens:
+            return
+        target = str(next_text or "")
+        struck = StudioApplication._filler_sweep_occupied_tokens(row)
+        joined_all, all_spans = StudioApplication._build_token_text_spans(tokens)
+        if not all_spans:
+            return
+
+        if struck:
+            joined_kept, kept_spans = StudioApplication._build_token_text_spans(
+                tokens,
+                skip_indices=struck,
+            )
+            if (
+                joined_kept == target
+                or "".join(joined_kept.split()) == "".join(target.split())
+                or joined_all == target
+                or "".join(joined_all.split()) == "".join(target.split())
+            ):
+                return
+            if not kept_spans:
+                return
+            sm_kept = SequenceMatcher(None, joined_kept, target, autojunk=False)
+            sm_all = SequenceMatcher(None, joined_all, target, autojunk=False)
+            use_all = False
+            all_opcodes: list[tuple[str, int, int, int, int]] = []
+            if sm_all.ratio() > sm_kept.ratio():
+                all_opcodes = sm_all.get_opcodes()
+                kept_opcodes = sm_kept.get_opcodes()
+                struck_spans = [sp for sp in all_spans if sp[0] in struck]
+                touches_struck = False
+                for tag, i1, i2, _j1, _j2 in all_opcodes:
+                    if tag == "equal":
+                        continue
+                    if tag == "insert":
+                        anchor = StudioApplication._pick_insert_anchor(all_spans, i1)
+                        if anchor[0] in struck:
+                            touches_struck = True
+                            break
+                    elif any(sp[2] > i1 and sp[1] < i2 for sp in struck_spans):
+                        touches_struck = True
+                        break
+                if not touches_struck:
+                    all_deleted_kept = sum(
+                        1
+                        for tag, i1, i2, _j1, _j2 in all_opcodes
+                        if tag == "delete"
+                        for sp in all_spans
+                        if sp[0] not in struck and sp[2] > sp[1] and sp[1] >= i1 and sp[2] <= i2
+                    )
+                    kept_deleted_kept = sum(
+                        1
+                        for tag, i1, i2, _j1, _j2 in kept_opcodes
+                        if tag == "delete"
+                        for sp in kept_spans
+                        if sp[2] > sp[1] and sp[1] >= i1 and sp[2] <= i2
+                    )
+                    if all_deleted_kept <= kept_deleted_kept:
+                        use_all = True
+            if use_all:
+                joined, active_spans, opcodes = joined_all, all_spans, all_opcodes
+            else:
+                joined, active_spans, opcodes = joined_kept, kept_spans, sm_kept.get_opcodes()
+        else:
+            if joined_all == target or "".join(joined_all.split()) == "".join(target.split()):
+                return
+            joined = joined_all
+            active_spans = all_spans
+            opcodes = SequenceMatcher(None, joined, target, autojunk=False).get_opcodes()
+
+        pieces: dict[int, list[str]] = {sp[0]: [] for sp in active_spans}
+        for tag, i1, i2, j1, j2 in opcodes:
+            if tag == "equal":
+                for tok_idx, s_start, s_end, _t in active_spans:
+                    if s_end <= i1 or s_start >= i2:
+                        continue
+                    ov_start = max(i1, s_start)
+                    ov_end = min(i2, s_end)
+                    if ov_end > ov_start:
+                        pieces[tok_idx].append(joined[ov_start:ov_end])
+            elif tag == "delete":
+                continue
+            elif tag == "insert":
+                new_chunk = target[j1:j2]
+                if not new_chunk:
+                    continue
+                anchor = StudioApplication._pick_insert_anchor(active_spans, i1)
+                pieces[anchor[0]].append(new_chunk)
+            elif tag == "replace":
+                new_chunk = target[j1:j2]
+                affected = [sp for sp in active_spans if sp[2] > i1 and sp[1] < i2]
+                if not affected:
+                    if new_chunk:
+                        anchor = StudioApplication._pick_insert_anchor(active_spans, i1)
+                        pieces[anchor[0]].append(new_chunk)
+                    continue
+                if i2 - i1 == len(new_chunk):
+                    can_map_one_to_one = True
+                    cursor = i1
+                    for _tok_idx, s_start, s_end, _t in affected:
+                        ov_start = max(i1, s_start)
+                        ov_end = min(i2, s_end)
+                        if ov_start > cursor and new_chunk[cursor - i1 : ov_start - i1].strip():
+                            can_map_one_to_one = False
+                            break
+                        cursor = max(cursor, ov_end)
+                    if can_map_one_to_one and cursor < i2:
+                        if new_chunk[cursor - i1 : i2 - i1].strip():
+                            can_map_one_to_one = False
+                    if can_map_one_to_one:
+                        for tok_idx, s_start, s_end, _t in affected:
+                            ov_start = max(i1, s_start)
+                            ov_end = min(i2, s_end)
+                            if ov_end > ov_start:
+                                pieces[tok_idx].append(new_chunk[ov_start - i1 : ov_end - i1])
+                        continue
+                # 局部不等长替换：仅作用于本 opcode 覆盖的 token，避免置空两处改动之间的中间 token
+                pieces[affected[0][0]].append(new_chunk)
+
+        for tok_idx, parts in pieces.items():
+            tokens[tok_idx]["text"] = "".join(parts)
+
     def _apply_saved_selection(
         self,
         project: Project,
@@ -5188,11 +5643,12 @@ class StudioApplication:
                     )
                     row["text"] = str(update.get("text", row["text"]))
                     if update.get("trim"):
-                        row["trim"] = update["trim"]
+                        row["trim"] = copy.deepcopy(update["trim"])
                     if update.get("nudge"):
-                        row["nudge"] = update["nudge"]
+                        row["nudge"] = copy.deepcopy(update["nudge"])
                     if "cuts" in update:
-                        row["cuts"] = update["cuts"]
+                        row["cuts"] = copy.deepcopy(update["cuts"])
+                    self._sync_row_tokens_with_text(row, row["text"])
                     role = update.get("role")
                     if role in EDL_ROLES:
                         row["role"] = role
@@ -5305,12 +5761,963 @@ class StudioApplication:
             "values": [round(value / peak, 4) for value in amplitudes],
         }
 
+    def _try_frames_for(self, project: Project) -> list[AudioFrame] | None:
+        if not project.analysis_wav_path.is_file():
+            return None
+        try:
+            return self._frames_for(project)
+        except (OSError, ValueError):
+            return None
+
+    def _annotate_rows_cutability(
+        self,
+        project: Project,
+        rows: list[dict[str, Any]],
+        *,
+        transcript: Transcript | None = None,
+    ) -> dict[str, int]:
+        frames = self._try_frames_for(project)
+        if not frames or not rows:
+            return {"audio_cut": 0, "subtitle_only": 0, "forced": 0}
+        segs_by_id = {seg.id: seg for seg in transcript.segments} if transcript is not None else {}
+        targets: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("cuts"):
+                continue
+            if row.get("tokens"):
+                targets.append(row)
+            elif segs_by_id:
+                seg = segs_by_id.get(str(row.get("id") or ""))
+                if seg is not None and seg.valid_tokens:
+                    targets.append(
+                        {
+                            "id": row.get("id"),
+                            "cuts": row["cuts"],
+                            "tokens": [
+                                {"text": tok.text, "start_ms": tok.start_ms, "end_ms": tok.end_ms}
+                                for tok in seg.valid_tokens
+                            ],
+                        }
+                    )
+        if not targets:
+            return {"audio_cut": 0, "subtitle_only": 0, "forced": 0}
+        return _annotate_row_cuts_cutability(
+            targets,
+            frames,
+            min_duration_ms=120,
+            min_valley_contrast_db=12.0,
+        )
+
+    def audition_slice(
+        self,
+        project: Project,
+        payload: dict[str, Any],
+        *,
+        cut: str = "default",
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Stage 2 服务端无缝音频预听：单遍 FFmpeg atrim + 10ms qsin 等功率淡化 + 轻量磁盘缓存。"""
+        saved_edl = project.read_edl(cut)
+
+        # 1. 严格沿用 _route_media_source 同款源媒体安全校验
+        source = project.source_path
+        if not source:
+            raise NotFoundError("源媒体不存在")
+        try:
+            resolved_source = source.expanduser().resolve(strict=False)
+        except OSError as exc:
+            raise ForbiddenError("源媒体路径解析失败，已拒绝访问") from exc
+        if resolved_source.suffix.lower() not in _ALLOWED_SOURCE_MEDIA_EXTENSIONS:
+            raise ForbiddenError("源媒体后缀不在安全音视频白名单内，已拒绝读取")
+        if not self._is_authorized_source_media(project, resolved_source):
+            raise ForbiddenError("源媒体路径越出授权目录边界，已拒绝读取")
+        if not resolved_source.is_file():
+            raise NotFoundError("源媒体不存在")
+
+        # 2. 参数解析与越界校验
+        raw_start = payload.get("start_ms")
+        raw_end = payload.get("end_ms")
+        if isinstance(raw_start, bool) or not isinstance(raw_start, (int, float)):
+            raise ValueError("start_ms 必须是整数毫秒")
+        if isinstance(raw_end, bool) or not isinstance(raw_end, (int, float)):
+            raise ValueError("end_ms 必须是整数毫秒")
+        start_f = float(raw_start)
+        end_f = float(raw_end)
+        if not math.isfinite(start_f):
+            raise ValueError("start_ms 必须是有限数字")
+        if not math.isfinite(end_f):
+            raise ValueError("end_ms 必须是有限数字")
+        start_ms = int(round(start_f))
+        end_ms = int(round(end_f))
+        if start_ms < 0:
+            raise ValueError("start_ms 不能为负数")
+        if end_ms <= start_ms:
+            raise ValueError("end_ms 必须大于 start_ms")
+
+        raw_pad = payload.get("pad_ms", 0)
+        if raw_pad is None:
+            raw_pad = 0
+        if isinstance(raw_pad, bool) or not isinstance(raw_pad, (int, float)):
+            raise ValueError("pad_ms 必须是数字")
+        pad_f = float(raw_pad)
+        if not math.isfinite(pad_f):
+            raise ValueError("pad_ms 必须是有限数字")
+        pad_ms = int(round(pad_f))
+        if pad_ms < 0 or pad_ms > _AUDITION_MAX_PAD_MS:
+            raise ValueError(f"pad_ms 必须在 0–{_AUDITION_MAX_PAD_MS}ms 之间")
+
+        mode = str(payload.get("mode") or "edited").strip().lower()
+        if mode not in {"edited", "original"}:
+            raise ValueError("mode 必须是 edited 或 original")
+
+        rows_in = payload.get("rows")
+        if rows_in is not None and not isinstance(rows_in, list):
+            raise ValueError("rows 必须是数组")
+        order_in = payload.get("order")
+        if order_in is not None and not isinstance(order_in, list):
+            raise ValueError("order 必须是数组")
+
+        win_start_ms = max(0, start_ms - pad_ms)
+        win_end_ms = end_ms + pad_ms
+        if win_end_ms - win_start_ms > _AUDITION_MAX_WINDOW_MS:
+            raise ValueError(f"预听窗口过长（上限 {_AUDITION_MAX_WINDOW_MS // 1000}s）")
+
+        media_duration_ms = self._resolve_media_duration_ms(project, resolved_source)
+        if media_duration_ms is not None and media_duration_ms > 0:
+            if start_ms >= media_duration_ms:
+                raise ValueError("start_ms 超出源媒体总时长")
+            win_end_ms = min(win_end_ms, media_duration_ms)
+            if win_end_ms <= win_start_ms:
+                raise ValueError("有效预听区间为空")
+
+        # 3. 计算落在 [win_start_ms, win_end_ms] 内的有效音频切片区间
+        if mode == "original":
+            clipped_ranges = [(win_start_ms, win_end_ms)]
+        else:
+            plan_ranges = self._resolve_audition_edited_ranges(
+                project,
+                cut=cut,
+                saved_edl=saved_edl,
+                live_rows=rows_in,
+                live_order=order_in,
+                requested_strategy=payload.get("strategy"),
+            )
+            clipped_ranges = _clip_ranges_to_window(plan_ranges, win_start_ms, win_end_ms)
+            if not clipped_ranges:
+                raise ValueError("预听窗口内没有有效保留音频片段")
+
+        if len(clipped_ranges) > _AUDITION_MAX_SEGMENTS:
+            raise ValueError(
+                f"预听窗口内切片段数过多（{len(clipped_ranges)} 段，上限 {_AUDITION_MAX_SEGMENTS} 段），请缩小预听范围"
+            )
+        total_synth_ms = sum(e - s for s, e in clipped_ranges)
+        if total_synth_ms > _AUDITION_MAX_TOTAL_DURATION_MS:
+            raise ValueError(
+                f"预听合成总时长过长（{total_synth_ms}ms，上限 {_AUDITION_MAX_TOTAL_DURATION_MS}ms），请缩小预听范围"
+            )
+
+        # 4. 按 (source_mtime, ranges_hash) 命中项目级轻量磁盘缓存（加锁 + 防 symlink + 先读后驱逐）
+        cache_dir = project.dir / ".audition_cache"
+        source_stat = resolved_source.stat()
+        cache_key = canonical_sha256(
+            {
+                "v": 2,
+                "source": str(resolved_source),
+                "mtime_ns": source_stat.st_mtime_ns,
+                "size": source_stat.st_size,
+                "ranges": [[s, e] for s, e in clipped_ranges],
+            }
+        )[:24]
+        cache_wav = cache_dir / f"{cache_key}.wav"
+        cache_meta = cache_dir / f"{cache_key}.json"
+        cache_lock = _audition_cache_lock(cache_dir)
+
+        with cache_lock:
+            cached = _try_read_audition_cache(
+                project.dir,
+                cache_dir,
+                cache_wav,
+                cache_meta,
+                win_start_ms=win_start_ms,
+            )
+            if cached is not None:
+                return cached
+
+        with _audition_key_lock(cache_dir, cache_key):
+            with cache_lock:
+                cached = _try_read_audition_cache(
+                    project.dir,
+                    cache_dir,
+                    cache_wav,
+                    cache_meta,
+                    win_start_ms=win_start_ms,
+                )
+                if cached is not None:
+                    return cached
+                _validate_audition_cache_dir(project.dir, cache_dir, create=True)
+
+            staged_wav = cache_dir / f".{cache_key}.{uuid.uuid4().hex[:8]}.stage.wav"
+            try:
+                duration_ms, segments_map = _synthesize_audition_wav(
+                    resolved_source,
+                    clipped_ranges,
+                    staged_wav,
+                    work_dir=cache_dir,
+                )
+                wav_bytes = staged_wav.read_bytes()
+                if len(wav_bytes) <= 44:
+                    raise RuntimeError("预听音频切片合成结果为空，已拒绝写入缓存")
+                with cache_lock:
+                    _validate_audition_cache_dir(project.dir, cache_dir, create=True)
+                    if cache_wav.is_symlink() or cache_meta.is_symlink():
+                        raise ForbiddenError("预听缓存文件禁止为符号链接")
+                    os.replace(staged_wav, cache_wav)
+                    atomic_write_json(
+                        cache_meta,
+                        {
+                            "duration_ms": duration_ms,
+                            "segments": segments_map,
+                            "ranges": [[s, e] for s, e in clipped_ranges],
+                        },
+                    )
+                    # wav_bytes 已提前读入内存，驱逐旧缓存不会导致当前请求竞态 500
+                    _prune_audition_cache(cache_dir, keep_stems={cache_key})
+            finally:
+                try:
+                    staged_wav.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return wav_bytes, {
+                "start_ms": win_start_ms,
+                "duration_ms": duration_ms,
+                "segments": segments_map,
+                "cache": "miss",
+            }
+
+    def _resolve_media_duration_ms(self, project: Project, resolved_source: Path) -> int | None:
+        state_dur = project.read_state().get("duration_ms")
+        if (
+            isinstance(state_dur, (int, float))
+            and not isinstance(state_dur, bool)
+            and math.isfinite(float(state_dur))
+            and state_dur > 0
+        ):
+            return int(round(float(state_dur)))
+        try:
+            probed = ffprobe_duration_ms(resolved_source)
+            if probed and probed > 0:
+                return int(probed)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _resolve_audition_edited_ranges(
+        self,
+        project: Project,
+        *,
+        cut: str,
+        saved_edl: dict[str, Any],
+        live_rows: list[Any] | None,
+        live_order: list[Any] | None,
+        requested_strategy: Any = None,
+    ) -> list[dict[str, Any]]:
+        saved_plan = self._current_clip_plan(project, cut=cut)
+        has_live_state = (live_rows is not None and len(live_rows) > 0) or (live_order is not None)
+        if not has_live_state and isinstance(saved_plan, dict) and isinstance(saved_plan.get("ranges"), list):
+            return list(saved_plan["ranges"])
+
+        transcript = self._transcript_with_source(project, cut=cut)
+        edl: dict[str, Any] = copy.deepcopy(saved_edl) if isinstance(saved_edl, dict) else {}
+        if live_rows is not None and len(live_rows) > 0:
+            edl["rows"] = _full_editor_rows(transcript, live_rows)
+        elif not isinstance(edl.get("rows"), list) or not edl["rows"]:
+            edl["rows"] = [
+                {"id": seg.id, "checked": True, "text": seg.text}
+                for seg in transcript.segments
+            ]
+        if live_order is not None:
+            edl["order"] = [str(seg_id) for seg_id in live_order]
+        elif live_rows is not None and len(live_rows) > 0:
+            # 实时编辑态（planBody）未传 order 即表示当前为原序模式，避免混用旧 saved_edl.order
+            edl["order"] = []
+        elif "order" not in edl:
+            edl["order"] = []
+
+        self._annotate_rows_cutability(project, edl["rows"], transcript=transcript)
+
+        strategy = ""
+        if isinstance(requested_strategy, str) and requested_strategy in STUDIO_STRATEGIES:
+            strategy = requested_strategy
+        elif isinstance(saved_plan, dict) and str(saved_plan.get("strategy") or "") in STUDIO_STRATEGIES:
+            strategy = str(saved_plan["strategy"])
+        else:
+            strategy = STUDIO_STRATEGIES[0] if project.analysis_wav_path.is_file() else "token_padding"
+        if strategy in FRAME_STRATEGIES and not project.analysis_wav_path.is_file():
+            strategy = "token_padding"
+        if strategy == "vad_snap" and not project.vad_path.is_file():
+            strategy = "token_padding"
+
+        _edited, live_plan = build_plan_from_selection(
+            transcript,
+            edl,
+            strategy=strategy,
+            frames=self._frames(project, strategy),
+            vad=self._vad(project, strategy),
+        )
+        apply_manual_nudges(live_plan, _nudges_from_rows(edl["rows"]))
+        return list(live_plan.get("ranges") or [])
+
     def _vad(self, project: Project, strategy: str):
         if strategy != "vad_snap":
             return None
         if not project.vad_path.exists():
             raise ValueError("VAD 数据缺失，请先重跑流水线")
         return load_vad(project.vad_path)
+
+
+_VALID_CUT_MODES: frozenset[str] = frozenset({"audio_cut", "subtitle_only", "force_audio_cut"})
+_AUDITION_MAX_WINDOW_MS = 30_000
+_AUDITION_MAX_PAD_MS = 5_000
+_AUDITION_MAX_SEGMENTS = 64
+_AUDITION_MAX_TOTAL_DURATION_MS = 35_000
+_AUDITION_XFADE_MS = 10
+_AUDITION_SHORT_SEGMENT_MS = 30
+_AUDITION_CACHE_LIMIT = 64
+_AUDITION_FFMPEG_MAX_CONCURRENCY = 4
+_AUDITION_FFMPEG_SEMAPHORE = threading.BoundedSemaphore(_AUDITION_FFMPEG_MAX_CONCURRENCY)
+_AUDITION_CACHE_LOCKS_GUARD = threading.Lock()
+_AUDITION_CACHE_LOCKS: dict[str, threading.Lock] = {}
+_AUDITION_KEY_LOCKS_GUARD = threading.Lock()
+_AUDITION_KEY_LOCKS: dict[str, list[Any]] = {}
+
+
+def _audition_cache_lock(cache_dir: Path) -> threading.Lock:
+    key = str(cache_dir.parent.resolve(strict=False) / cache_dir.name)
+    with _AUDITION_CACHE_LOCKS_GUARD:
+        lock = _AUDITION_CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _AUDITION_CACHE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _audition_key_lock(cache_dir: Path, cache_key: str):
+    key = f"{cache_dir.parent.resolve(strict=False) / cache_dir.name}::{cache_key}"
+    with _AUDITION_KEY_LOCKS_GUARD:
+        entry = _AUDITION_KEY_LOCKS.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _AUDITION_KEY_LOCKS[key] = entry
+        entry[1] += 1
+        lock: threading.Lock = entry[0]
+    try:
+        with lock:
+            yield
+    finally:
+        with _AUDITION_KEY_LOCKS_GUARD:
+            cur = _AUDITION_KEY_LOCKS.get(key)
+            if cur is not None:
+                cur[1] -= 1
+                if cur[1] <= 0:
+                    _AUDITION_KEY_LOCKS.pop(key, None)
+
+
+def _validate_audition_cache_dir(
+    project_dir: Path,
+    cache_dir: Path,
+    *,
+    create: bool = False,
+) -> Path:
+    if cache_dir.is_symlink():
+        raise ForbiddenError("预听缓存目录禁止为符号链接")
+    proj_root = project_dir.resolve(strict=False)
+    if cache_dir.exists():
+        if not cache_dir.is_dir():
+            raise ForbiddenError("预听缓存路径异常，已拒绝访问")
+        resolved = cache_dir.resolve(strict=False)
+        if not resolved.is_relative_to(proj_root) or resolved == proj_root:
+            raise ForbiddenError("预听缓存目录越出项目边界，已拒绝访问")
+        return cache_dir
+    if create:
+        if not is_within_root(cache_dir.parent, proj_root):
+            raise ForbiddenError("预听缓存目录越出项目边界，已拒绝访问")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if cache_dir.is_symlink() or not cache_dir.is_dir():
+            raise ForbiddenError("预听缓存目录禁止为符号链接")
+        resolved = cache_dir.resolve(strict=False)
+        if not resolved.is_relative_to(proj_root) or resolved == proj_root:
+            raise ForbiddenError("预听缓存目录越出项目边界，已拒绝访问")
+    return cache_dir
+
+
+def _try_read_audition_cache(
+    project_dir: Path,
+    cache_dir: Path,
+    cache_wav: Path,
+    cache_meta: Path,
+    *,
+    win_start_ms: int,
+) -> tuple[bytes, dict[str, Any]] | None:
+    _validate_audition_cache_dir(project_dir, cache_dir, create=False)
+    if not cache_dir.exists():
+        return None
+    if cache_wav.is_symlink() or cache_meta.is_symlink():
+        raise ForbiddenError("预听缓存文件禁止为符号链接")
+    if not (cache_wav.is_file() and cache_meta.is_file()):
+        return None
+    try:
+        meta = read_json(cache_meta)
+        if (
+            isinstance(meta, dict)
+            and isinstance(meta.get("duration_ms"), int)
+            and meta["duration_ms"] > 0
+            and isinstance(meta.get("segments"), list)
+        ):
+            wav_bytes = cache_wav.read_bytes()
+            if len(wav_bytes) > 44:
+                return wav_bytes, {
+                    "start_ms": win_start_ms,
+                    "duration_ms": int(meta["duration_ms"]),
+                    "segments": meta["segments"],
+                    "cache": "hit",
+                }
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _annotate_row_cuts_cutability(
+    rows: list[dict[str, Any]],
+    frames: list[AudioFrame] | None,
+    *,
+    min_duration_ms: int = 120,
+    min_valley_contrast_db: float = 12.0,
+) -> dict[str, int]:
+    """延迟调用 Layer 1 可切性门控；合流前使用同签名纯标准库 RMS 兜底。"""
+    if not rows or not frames:
+        return {"audio_cut": 0, "subtitle_only": 0, "forced": 0}
+    try:
+        from ..cutability import annotate_row_cuts_cutability  # type: ignore[import-not-found]
+    except ImportError:
+        return _fallback_annotate_row_cuts_cutability(
+            rows,
+            frames,
+            min_duration_ms=min_duration_ms,
+            min_valley_contrast_db=min_valley_contrast_db,
+        )
+    return annotate_row_cuts_cutability(
+        rows,
+        frames,
+        min_duration_ms=min_duration_ms,
+        min_valley_contrast_db=min_valley_contrast_db,
+    )
+
+
+def _fallback_annotate_row_cuts_cutability(
+    rows: list[dict[str, Any]],
+    frames: list[AudioFrame],
+    *,
+    min_duration_ms: int = 120,
+    min_valley_contrast_db: float = 12.0,
+    search_window_ms: int = 60,
+) -> dict[str, int]:
+    """纯标准库声学可切性兜底实现（与 cutability.annotate_row_cuts_cutability 同签名同语义）。"""
+    stats = {"audio_cut": 0, "subtitle_only": 0, "forced": 0}
+    if not frames:
+        return stats
+    dbs = sorted(frame.rms_db for frame in frames)
+    p10_db = dbs[int(0.10 * (len(dbs) - 1))]
+    floor_thresh_db = p10_db + 8.0
+
+    def _window_dbs(start_ms: int, end_ms: int) -> list[float]:
+        lo = min(start_ms, end_ms)
+        hi = max(start_ms, end_ms)
+        return [
+            frame.rms_db
+            for frame in frames
+            if frame.end_ms > lo and frame.start_ms < hi
+        ]
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        cuts = row.get("cuts")
+        tokens = row.get("tokens")
+        if not isinstance(cuts, list) or not cuts or not isinstance(tokens, list) or not tokens:
+            continue
+        tok_count = len(tokens)
+        for span in cuts:
+            if not isinstance(span, dict):
+                continue
+            try:
+                st = int(span.get("start_token"))
+                en = int(span.get("end_token"))
+            except (TypeError, ValueError):
+                continue
+            if st > en:
+                st, en = en, st
+            st = max(0, min(tok_count - 1, st))
+            en = max(0, min(tok_count - 1, en))
+            first_tok = tokens[st]
+            last_tok = tokens[en]
+            if not isinstance(first_tok, dict) or not isinstance(last_tok, dict):
+                continue
+            try:
+                tok_start_ms = int(first_tok["start_ms"])
+                tok_end_ms = int(last_tok["end_ms"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            duration_ms = max(0, tok_end_ms - tok_start_ms)
+            prev_end_ms = int(tokens[st - 1]["end_ms"]) if st > 0 and isinstance(tokens[st - 1], dict) and "end_ms" in tokens[st - 1] else None
+            next_start_ms = int(tokens[en + 1]["start_ms"]) if en + 1 < tok_count and isinstance(tokens[en + 1], dict) and "start_ms" in tokens[en + 1] else None
+
+            tok_dbs = _window_dbs(tok_start_ms, max(tok_start_ms + 10, tok_end_ms))
+            token_peak_db = max(tok_dbs) if tok_dbs else p10_db
+
+            left_bound_lo = (min(prev_end_ms, tok_start_ms) if prev_end_ms is not None else tok_start_ms) - search_window_ms
+            left_bound_hi = tok_start_ms + search_window_ms
+            left_win = _window_dbs(left_bound_lo, left_bound_hi)
+            left_min_db = min(left_win) if left_win else p10_db
+            left_ref_dbs = _window_dbs(tok_start_ms - 150, tok_end_ms)
+            left_peak_db = max(left_ref_dbs) if left_ref_dbs else token_peak_db
+            left_contrast = max(0.0, left_peak_db - left_min_db)
+            left_ok = (
+                prev_end_ms is None
+                or left_contrast >= min_valley_contrast_db
+                or left_min_db <= floor_thresh_db
+            )
+
+            right_bound_lo = tok_end_ms - search_window_ms
+            right_bound_hi = (max(next_start_ms, tok_end_ms) if next_start_ms is not None else tok_end_ms) + search_window_ms
+            right_win = _window_dbs(right_bound_lo, right_bound_hi)
+            right_min_db = min(right_win) if right_win else p10_db
+            right_ref_dbs = _window_dbs(tok_start_ms, tok_end_ms + 150)
+            right_peak_db = max(right_ref_dbs) if right_ref_dbs else token_peak_db
+            right_contrast = max(0.0, right_peak_db - right_min_db)
+            right_ok = (
+                next_start_ms is None
+                or right_contrast >= min_valley_contrast_db
+                or right_min_db <= floor_thresh_db
+            )
+
+            if prev_end_ms is None and next_start_ms is not None:
+                contrast = right_contrast
+            elif next_start_ms is None and prev_end_ms is not None:
+                contrast = left_contrast
+            else:
+                contrast = min(left_contrast, right_contrast)
+            contrast_rounded = round(float(contrast), 1)
+
+            if span.get("mode") == "force_audio_cut":
+                span["mode"] = "force_audio_cut"
+                span["valley_contrast_db"] = contrast_rounded
+                span["cutability_reason"] = "user_forced"
+                stats["forced"] += 1
+            elif (
+                span.get("mode") == "subtitle_only"
+                and span.get("cutability_reason") == "user_subtitle_only"
+            ):
+                span["mode"] = "subtitle_only"
+                span["valley_contrast_db"] = contrast_rounded
+                span["cutability_reason"] = "user_subtitle_only"
+                stats["subtitle_only"] += 1
+            elif duration_ms < min_duration_ms:
+                span["mode"] = "subtitle_only"
+                span["valley_contrast_db"] = contrast_rounded
+                span["cutability_reason"] = "too_short"
+                stats["subtitle_only"] += 1
+            elif left_ok and right_ok:
+                span["mode"] = "audio_cut"
+                span["valley_contrast_db"] = contrast_rounded
+                span["cutability_reason"] = "clear_valley"
+                stats["audio_cut"] += 1
+            else:
+                span["mode"] = "subtitle_only"
+                span["valley_contrast_db"] = contrast_rounded
+                span["cutability_reason"] = "coarticulated_no_valley"
+                stats["subtitle_only"] += 1
+    return stats
+
+
+def _resolve_post_cut_duplicates(
+    tokens: list[Any],
+    spans: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """延迟调用 filler_detect.resolve_post_cut_duplicates，消灭删中间词撞成叠词的 Bug。"""
+    if not tokens or not spans:
+        return list(spans or [])
+    try:
+        from .filler_detect import resolve_post_cut_duplicates  # type: ignore[attr-defined]
+    except ImportError:
+        return _fallback_resolve_post_cut_duplicates(tokens, spans)
+    return list(resolve_post_cut_duplicates(tokens, spans))
+
+
+def _norm_token_for_dup(token: Any) -> str:
+    raw = token.get("text", "") if isinstance(token, dict) else getattr(token, "text", str(token))
+    text = str(raw or "").strip()
+    return "".join(
+        ch for ch in text
+        if not ch.isspace() and not unicodedata.category(ch).startswith("P")
+    ).lower()
+
+
+def _fallback_resolve_post_cut_duplicates(
+    tokens: list[Any],
+    spans: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """合流前同语义兜底：删完 [i..j] 若左右幸存词（单词或连续双词）重合，向左吸收假启动副本。"""
+    n = len(tokens)
+    if n == 0 or not spans:
+        return []
+    norms = [_norm_token_for_dup(tok) for tok in tokens]
+    items: list[dict[str, Any]] = []
+    for sp in spans:
+        if not isinstance(sp, dict):
+            continue
+        try:
+            st = int(sp["start_token"])
+            en = int(sp["end_token"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if st > en:
+            st, en = en, st
+        st = max(0, min(n - 1, st))
+        en = max(0, min(n - 1, en))
+        entry = copy.deepcopy(sp)
+        entry["start_token"] = st
+        entry["end_token"] = en
+        items.append(entry)
+    if not items:
+        return []
+
+    def _merge(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        ordered = sorted(entries, key=lambda item: (item["start_token"], item["end_token"]))
+        merged: list[dict[str, Any]] = []
+        for entry in ordered:
+            if not merged or entry["start_token"] > merged[-1]["end_token"] + 1:
+                merged.append(entry)
+            else:
+                merged[-1]["end_token"] = max(merged[-1]["end_token"], entry["end_token"])
+        return merged
+
+    merged = _merge(items)
+    for _ in range(n + 1):
+        changed = False
+        removed = {
+            idx
+            for entry in merged
+            for idx in range(entry["start_token"], entry["end_token"] + 1)
+        }
+        for entry in merged:
+            st = entry["start_token"]
+            en = entry["end_token"]
+            # 先查连续双词假启动：A B + [cut] + A B -> 向左吸收 A B
+            if (
+                st >= 2
+                and en + 2 < n
+                and (st - 2) not in removed
+                and (st - 1) not in removed
+                and (en + 1) not in removed
+                and (en + 2) not in removed
+                and norms[st - 2]
+                and norms[st - 1]
+                and norms[st - 2] == norms[en + 1]
+                and norms[st - 1] == norms[en + 2]
+            ):
+                entry["start_token"] = st - 2
+                changed = True
+                break
+            # 再查单词撞叠词：A + [cut] + A -> 向左吸收前一个 A
+            if (
+                st >= 1
+                and en + 1 < n
+                and (st - 1) not in removed
+                and (en + 1) not in removed
+                and norms[st - 1]
+                and norms[st - 1] == norms[en + 1]
+            ):
+                entry["start_token"] = st - 1
+                changed = True
+                break
+        if not changed:
+            break
+        merged = _merge(merged)
+
+    for entry in merged:
+        st = entry["start_token"]
+        en = entry["end_token"]
+        entry["text"] = join_tokens(tokens[st : en + 1])
+    return merged
+
+
+def _clip_ranges_to_window(
+    ranges: list[dict[str, Any]],
+    win_start_ms: int,
+    win_end_ms: int,
+) -> list[tuple[int, int]]:
+    clipped: list[tuple[int, int]] = []
+    for item in ranges:
+        if not isinstance(item, dict):
+            continue
+        try:
+            r_start_f = float(item["start_ms"])
+            r_end_f = float(item["end_ms"])
+            if not (math.isfinite(r_start_f) and math.isfinite(r_end_f)):
+                continue
+            r_start = int(round(r_start_f))
+            r_end = int(round(r_end_f))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        s = max(r_start, win_start_ms)
+        e = min(r_end, win_end_ms)
+        if e > s:
+            clipped.append((s, e))
+    merged: list[tuple[int, int]] = []
+    for s, e in clipped:
+        if merged and merged[-1][0] <= s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return [(s, e) for s, e in merged if e - s >= 1]
+
+
+def _build_audition_filtergraph(
+    clipped_ranges: list[tuple[int, int]],
+    *,
+    use_first_pts_zero: bool,
+) -> tuple[str, list[list[int]], int]:
+    """构造单遍 FFmpeg 音频预听滤镜图：fltp 浮点域 10ms qsin acrossfade + 轻保护限幅，超短段 (<30ms) 降级 afade+concat。"""
+    if not clipped_ranges:
+        raise ValueError("clipped_ranges 不能为空")
+    if len(clipped_ranges) > _AUDITION_MAX_SEGMENTS:
+        raise ValueError(
+            f"预听窗口内切片段数过多（{len(clipped_ranges)} 段，上限 {_AUDITION_MAX_SEGMENTS} 段），请缩小预听范围"
+        )
+    total_src_ms = sum(e - s for s, e in clipped_ranges)
+    if total_src_ms > _AUDITION_MAX_TOTAL_DURATION_MS:
+        raise ValueError(
+            f"预听合成总时长过长（{total_src_ms}ms，上限 {_AUDITION_MAX_TOTAL_DURATION_MS}ms），请缩小预听范围"
+        )
+    ares = "aresample=48000:async=1:first_pts=0" if use_first_pts_zero else "aresample=48000:async=1"
+    pre = (
+        f"{ares},"
+        "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+        "apad=pad_dur=0.050"
+    )
+    post_limit = "alimiter=limit=0.98:attack=1:release=10:level=false:latency=true"
+
+    if len(clipped_ranges) == 1:
+        s0, e0 = clipped_ranges[0]
+        dur0 = e0 - s0
+        graph = (
+            f"[0:a]{pre},"
+            f"atrim=start={s0 / 1000.0:.6f}:end={e0 / 1000.0:.6f},"
+            f"asetpts=PTS-STARTPTS,"
+            f"{post_limit}[out]"
+        )
+        return graph, [[s0, e0, 0, dur0]], dur0
+
+    count = len(clipped_ranges)
+    split_labels = "".join(f"[s{i}]" for i in range(count))
+    parts: list[str] = [f"[0:a]{pre},asplit={count}{split_labels}"]
+
+    durs: list[int] = []
+    for idx, (s_ms, e_ms) in enumerate(clipped_ranges):
+        dur_ms = e_ms - s_ms
+        durs.append(dur_ms)
+        chain = [
+            f"[s{idx}]atrim=start={s_ms / 1000.0:.6f}:end={e_ms / 1000.0:.6f}",
+            "asetpts=PTS-STARTPTS",
+        ]
+        if dur_ms < _AUDITION_SHORT_SEGMENT_MS:
+            dur_s = dur_ms / 1000.0
+            fade_s = min(0.005, dur_s / 3.0)
+            if fade_s > 1e-5:
+                fade_out_st = max(0.0, dur_s - fade_s)
+                chain.append(f"afade=t=in:d={fade_s:.6f}:curve=qsin")
+                chain.append(f"afade=t=out:st={fade_out_st:.6f}:d={fade_s:.6f}:curve=qsin")
+        parts.append(",".join(chain) + f"[a{idx}]")
+
+    cur_label = "a0"
+    cur_dur_ms = durs[0]
+    prev_seg_dur = durs[0]
+    segments_map: list[list[int]] = [[clipped_ranges[0][0], clipped_ranges[0][1], 0, durs[0]]]
+
+    for idx in range(1, count):
+        s_ms, e_ms = clipped_ranges[idx]
+        d_ms = durs[idx]
+        nxt_label = "preout" if idx == count - 1 else f"m{idx}"
+        if (
+            cur_dur_ms >= _AUDITION_SHORT_SEGMENT_MS
+            and prev_seg_dur >= _AUDITION_SHORT_SEGMENT_MS
+            and d_ms >= _AUDITION_SHORT_SEGMENT_MS
+        ):
+            parts.append(
+                f"[{cur_label}][a{idx}]acrossfade=d={_AUDITION_XFADE_MS / 1000.0:.3f}:c1=qsin:c2=qsin[{nxt_label}]"
+            )
+            out_start = cur_dur_ms - _AUDITION_XFADE_MS
+        else:
+            parts.append(f"[{cur_label}][a{idx}]concat=n=2:v=0:a=1[{nxt_label}]")
+            out_start = cur_dur_ms
+        out_end = out_start + d_ms
+        segments_map.append([s_ms, e_ms, out_start, out_end])
+        cur_dur_ms = out_end
+        prev_seg_dur = d_ms
+        cur_label = nxt_label
+
+    parts.append(f"[{cur_label}]{post_limit}[out]")
+    return ";".join(parts), segments_map, cur_dur_ms
+
+
+def _synthesize_audition_wav(
+    source_path: Path,
+    clipped_ranges: list[tuple[int, int]],
+    output_wav: Path,
+    *,
+    work_dir: Path,
+    timeout_seconds: int = 30,
+) -> tuple[int, list[list[int]]]:
+    if work_dir.is_symlink() or output_wav.is_symlink():
+        raise ForbiddenError("预听缓存路径禁止为符号链接")
+    ffmpeg = resolve_media_tool("ffmpeg")
+    min_src_ms = min(s for s, _ in clipped_ranges)
+    use_fast_seek = min_src_ms > 2000
+    graph_text, segments_map, _expected_ms = _build_audition_filtergraph(
+        clipped_ranges,
+        use_first_pts_zero=not use_fast_seek,
+    )
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    nonce = uuid.uuid4().hex[:8]
+    tmp_wav = output_wav.with_name(f".{output_wav.stem}.{nonce}.part.wav")
+    script_path: Path | None = None
+
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
+    if use_fast_seek:
+        seek_s = max(0.0, (min_src_ms - 1000) / 1000.0)
+        # -start_at_zero 统一非零起始 PTS 容器（如 .ts/.m2ts）到相对零点坐标系
+        cmd.extend(["-ss", f"{seek_s:.3f}", "-copyts", "-start_at_zero"])
+    cmd.extend(["-i", str(source_path)])
+
+    if len(graph_text) > 6000:
+        script_path = work_dir / f".audition-{nonce}.ffgraph"
+        script_path.write_text(graph_text, encoding="utf-8")
+        cmd.extend([filter_complex_script_flag(ffmpeg), str(script_path)])
+    else:
+        cmd.extend(["-filter_complex", graph_text])
+
+    cmd.extend(
+        [
+            "-map",
+            "[out]",
+            "-vn",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(tmp_wav),
+        ]
+    )
+
+    try:
+        with _AUDITION_FFMPEG_SEMAPHORE:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        if proc.returncode != 0 or not tmp_wav.is_file():
+            tail = "\n".join((proc.stderr or "").strip().splitlines()[-8:])
+            if "matches no streams" in tail or "does not contain any stream" in tail:
+                raise ValueError("源媒体缺少音频轨，无法生成预听切片")
+            raise RuntimeError(f"预听音频切片合成失败（exit {proc.returncode}）：{tail}")
+        with wave.open(str(tmp_wav), "rb") as wf:
+            nframes = wf.getnframes()
+            framerate = wf.getframerate() or 48000
+            actual_duration_ms = int(round(nframes * 1000.0 / framerate))
+        if nframes <= 0 or actual_duration_ms <= 0:
+            raise RuntimeError("预听音频切片合成结果为空（0 帧），已拒绝写入缓存")
+        os.replace(tmp_wav, output_wav)
+    finally:
+        if tmp_wav.exists():
+            try:
+                tmp_wav.unlink()
+            except OSError:
+                pass
+        if script_path is not None and script_path.exists():
+            try:
+                script_path.unlink()
+            except OSError:
+                pass
+
+    return actual_duration_ms, segments_map
+
+
+def _prune_audition_cache(
+    cache_dir: Path,
+    *,
+    max_entries: int = _AUDITION_CACHE_LIMIT,
+    keep_stems: set[str] | frozenset[str] = frozenset(),
+    stale_temp_age_seconds: float = 60.0,
+) -> None:
+    if cache_dir.is_symlink() or not cache_dir.is_dir():
+        return
+    now = time.time()
+    try:
+        # 1. 清理残留临时文件（.part.wav / .stage.wav / .ffgraph），仅删超龄文件避免误伤并发合成中产物
+        for entry in list(cache_dir.iterdir()):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            name = entry.name
+            if name.startswith(".") and (
+                name.endswith(".part.wav")
+                or name.endswith(".stage.wav")
+                or name.endswith(".ffgraph")
+            ):
+                try:
+                    age = now - entry.stat().st_mtime
+                    if age >= stale_temp_age_seconds:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        # 2. 按 mtime 驱逐超量 WAV 及配对 JSON（跳过受保护的当前键与 symlink）
+        wavs = sorted(
+            (
+                p
+                for p in cache_dir.glob("*.wav")
+                if not p.is_symlink() and p.is_file() and not p.name.startswith(".")
+            ),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+        if len(wavs) > max_entries:
+            keep = max(16, max_entries - 16) if max_entries > 16 else max(0, max_entries)
+            for stale in wavs[keep:]:
+                if stale.stem in keep_stems:
+                    continue
+                stale.unlink(missing_ok=True)
+                meta_path = stale.with_suffix(".json")
+                if not meta_path.is_symlink():
+                    meta_path.unlink(missing_ok=True)
+
+        # 3. 清理缺少配对 WAV 的孤儿 JSON 元数据
+        for meta in list(cache_dir.glob("*.json")):
+            if meta.is_symlink() or not meta.is_file() or meta.name.startswith("."):
+                continue
+            if meta.stem in keep_stems:
+                continue
+            pair_wav = meta.with_suffix(".wav")
+            if not pair_wav.is_file() or pair_wav.is_symlink():
+                meta.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _format_studio_cuts(raw_cuts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -6093,6 +7500,8 @@ ROUTES: dict[tuple[str, str], str] = {
     ("DELETE", "/api/projects/{id}/cuts/{name}"): "_route_cut",
     ("GET", "/api/projects/{id}/editor"): "_route_editor",
     ("GET", "/api/projects/{id}/editor/{rest...}"): "_route_editor",
+    ("GET", "/api/projects/{id}/state"): "_route_editor",
+    ("GET", "/api/projects/{id}/intents"): "_route_project_plan_intents",
     ("GET", "/api/projects/{id}/rms"): "_route_rms",
     ("GET", "/api/projects/{id}/rms/{rest...}"): "_route_rms",
     ("GET", "/api/projects/{id}/ai/{mode}"): "_route_ai_suggestion",
@@ -6140,6 +7549,7 @@ ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/projects/{id}/polish/style-state"): "_route_polish_style_state_update",
     ("POST", "/api/projects/{id}/polish/bgm-preview-5s"): "_route_polish_bgm_preview_5s",
     ("POST", "/api/projects/{id}/polish/bgm-confirm"): "_route_polish_bgm_confirm",
+    ("POST", "/api/projects/{id}/audition-slice"): "_route_audition_slice",
     ("POST", "/api/projects/{id}/{action}/suggest"): "_route_ai_suggest",
     ("POST", "/api/projects/{id}/{action}"): "_route_project_action",
     ("GET", "/media/{id}/source"): "_route_media_source",
@@ -6281,6 +7691,9 @@ def _handler_factory(app: StudioApplication):
                     self._send_error_json(409, str(exc))
             except GoneError as exc:
                 self._send_error_json(410, str(exc))
+            except PayloadTooLargeError as exc:
+                self.close_connection = True
+                self._send_error_json(413, str(exc))
             except ValueError as exc:
                 self._send_error_json(400, str(exc))
             except Exception as exc:  # noqa: BLE001 - 本地工具返回可读错误。
@@ -6399,6 +7812,35 @@ def _handler_factory(app: StudioApplication):
 
         def _route_editor(self, parsed, params: dict[str, str]) -> None:
             self._send_json(app.editor_state(self._project(params["id"]), cut=self._cut(parsed)))
+
+        def _route_project_plan_intents(self, _parsed, params: dict[str, str]) -> None:
+            self._project(params["id"])
+            self._send_json(app.plan_intents())
+
+        def _route_audition_slice(self, parsed, params: dict[str, str]) -> None:
+            project = self._project(params["id"])
+            wav_bytes, meta = app.audition_slice(
+                project,
+                self._read_json_body(),
+                cut=self._cut(parsed),
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(wav_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Audition-Start-Ms", str(meta["start_ms"]))
+            self.send_header("X-Audition-Duration-Ms", str(meta["duration_ms"]))
+            self.send_header(
+                "X-Audition-Segments",
+                json.dumps(meta["segments"], separators=(",", ":")),
+            )
+            self.send_header("X-Audition-Cache", str(meta.get("cache") or "miss"))
+            self.send_header(
+                "Access-Control-Expose-Headers",
+                "X-Audition-Start-Ms, X-Audition-Duration-Ms, X-Audition-Segments, X-Audition-Cache",
+            )
+            self.end_headers()
+            self.wfile.write(wav_bytes)
 
         def _route_rms(self, parsed, params: dict[str, str]) -> None:
             query = parse_qs(parsed.query)
@@ -6832,11 +8274,26 @@ def _handler_factory(app: StudioApplication):
         def _cut(parsed) -> str:
             return str((parse_qs(parsed.query).get("cut") or ["default"])[0])
 
-        def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            if length <= 0:
+        def _read_json_body(self, *, max_bytes: int = _MAX_JSON_BODY_BYTES) -> dict[str, Any]:
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len or 0)
+            except ValueError as exc:
+                raise ValueError("无效的 Content-Length 请求头") from exc
+            if length < 0:
+                raise ValueError("无效的 Content-Length 请求头")
+            if length == 0:
                 return {}
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if length > max_bytes:
+                raise PayloadTooLargeError(
+                    f"JSON 请求体过大（{length} 字节，上限 {max_bytes} 字节）"
+                )
+            raw_bytes = self.rfile.read(length)
+            if len(raw_bytes) > max_bytes:
+                raise PayloadTooLargeError(
+                    f"JSON 请求体过大（{len(raw_bytes)} 字节，上限 {max_bytes} 字节）"
+                )
+            payload = json.loads(raw_bytes.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("JSON body 必须是 object")
             return payload

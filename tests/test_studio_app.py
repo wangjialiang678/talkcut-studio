@@ -270,9 +270,13 @@ class StudioApplicationTests(unittest.TestCase):
             ]
             app.save_plan(project, {"rows": rows, "strategy": "token_padding"})
             restored = app.editor_state(project)
-            self.assertEqual(
-                restored["rows"][0]["cuts"],
-                [{"start_token": 0, "end_token": 0}],
+            restored_cuts = restored["rows"][0]["cuts"]
+            self.assertEqual(len(restored_cuts), 1)
+            self.assertEqual(restored_cuts[0]["start_token"], 0)
+            self.assertEqual(restored_cuts[0]["end_token"], 0)
+            self.assertIn(
+                restored_cuts[0].get("mode"),
+                {"audio_cut", "subtitle_only", "force_audio_cut"},
             )
 
     def test_selection_persists_a_full_row_set_for_partial_payloads(self):

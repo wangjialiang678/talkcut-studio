@@ -33,6 +33,49 @@ export function applyPlanPayload(plan) {
   document.dispatchEvent(new CustomEvent("plan-synced", { detail: { plan } }));
 }
 
+const CUT_META_KEYS = [
+  "mode",
+  "cutability_reason",
+  "valley_contrast_db",
+  "snapped_start_ms",
+  "snapped_end_ms",
+];
+
+function reconcileServerRowCuts(serverRows) {
+  if (!Array.isArray(serverRows) || !serverRows.length) return [];
+  const serverById = new Map();
+  for (const item of serverRows) {
+    if (item && item.id != null) serverById.set(item.id, item);
+  }
+  const updatedRowIds = [];
+  for (const row of state.rows) {
+    if (!Array.isArray(row.cuts) || !row.cuts.length) continue;
+    const srv = serverById.get(row.id);
+    if (!srv || !Array.isArray(srv.cuts) || !srv.cuts.length) continue;
+    const srvMap = new Map();
+    for (const sc of srv.cuts) {
+      const s = Number(sc?.start_token);
+      const e = Number(sc?.end_token);
+      if (Number.isInteger(s) && Number.isInteger(e)) srvMap.set(`${s}:${e}`, sc);
+    }
+    let changed = false;
+    for (const localCut of row.cuts) {
+      const s = Number(localCut?.start_token);
+      const e = Number(localCut?.end_token);
+      const match = srvMap.get(`${s}:${e}`);
+      if (!match) continue;
+      for (const key of CUT_META_KEYS) {
+        if (match[key] !== undefined && localCut[key] !== match[key]) {
+          localCut[key] = match[key];
+          changed = true;
+        }
+      }
+    }
+    if (changed) updatedRowIds.push(row.id);
+  }
+  return updatedRowIds;
+}
+
 export async function syncPlan() {
   if (!state.projectId || !hasSelection()) {
     state.planCuts = [];
@@ -41,7 +84,11 @@ export async function syncPlan() {
     return null;
   }
   const payload = await postJson(withCut(`/api/projects/${state.projectId}/plan`), planBody());
+  const updatedRowIds = reconcileServerRowCuts(payload.rows);
   applyPlanPayload(payload.plan || {});
+  if (updatedRowIds.length) {
+    document.dispatchEvent(new CustomEvent("row-cuts-metadata-synced", { detail: { rowIds: updatedRowIds } }));
+  }
   return payload;
 }
 

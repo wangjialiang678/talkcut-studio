@@ -15,6 +15,7 @@ from .hw_encoder import pick_video_encoder
 
 _HARDWARE_ENCODERS = {"h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_amf"}
 _EXPORT_MODES = {"smartcut", "direct_copy", "reencode"}
+DEFAULT_SEAM_FADE_MS = 5.0  # 每侧 5ms 等功率 qsin 微淡，接缝双侧合计 10ms（8–15ms 安全窗）
 logger = logging.getLogger(__name__)
 
 
@@ -372,6 +373,7 @@ def _export_with_work_dir(
     segment_files = [work / f"segment_{index:03d}.mp4" for index in range(1, len(ranges) + 1)]
     errors: list[tuple[int, Exception]] = []
 
+    total_ranges = len(ranges)
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
             executor.submit(
@@ -384,6 +386,8 @@ def _export_with_work_dir(
                 encoder=encoder,
                 video_args=video_args,
                 threads=per_job_threads,
+                fade_in_ms=DEFAULT_SEAM_FADE_MS if (total_ranges > 1 and index > 1) else 0.0,
+                fade_out_ms=DEFAULT_SEAM_FADE_MS if (total_ranges > 1 and index < total_ranges) else 0.0,
             ): index
             for index, (item, segment_path) in enumerate(zip(ranges, segment_files), start=1)
         }
@@ -614,6 +618,8 @@ def _export_segment(
     encoder: str = "libx264",
     video_args: list[str] | None = None,
     threads: int | None = None,
+    fade_in_ms: float = 0.0,
+    fade_out_ms: float = 0.0,
 ) -> None:
     command = build_segment_cmd(
         ffmpeg,
@@ -624,6 +630,8 @@ def _export_segment(
         encoder=encoder,
         video_args=video_args or _video_args_for_encoder(encoder, {}),
         threads=threads,
+        fade_in_ms=fade_in_ms,
+        fade_out_ms=fade_out_ms,
     )
     subprocess.run(
         command,
@@ -644,8 +652,10 @@ def build_segment_cmd(
     encoder: str,
     video_args: list[str],
     threads: int | None = None,
+    fade_in_ms: float = 0.0,
+    fade_out_ms: float = 0.0,
 ) -> list[str]:
-    """构造单段重编码命令；输入侧 seek 兼顾快速定位和帧精确。"""
+    """构造单段重编码命令；输入侧 seek 兼顾快速定位和帧精确，并可选在内部接缝施加等功率 `qsin` 微淡。"""
     if end_ms <= start_ms:
         raise ValueError("segment end_ms must be greater than start_ms")
     if threads is not None and threads < 1:
@@ -656,6 +666,20 @@ def build_segment_cmd(
     effective_video_args = list(video_args)
     if effective_video_args[:2] != ["-c:v", encoder]:
         effective_video_args = ["-c:v", encoder, *effective_video_args]
+
+    audio_filter_args: list[str] = []
+    fi_s = min(max(0.0, float(fade_in_ms)) / 1000.0, duration_seconds / 3.0)
+    fo_s = min(max(0.0, float(fade_out_ms)) / 1000.0, duration_seconds / 3.0)
+    if fi_s > 1e-5 or fo_s > 1e-5:
+        # 先以 aresample=async=1:first_pts=0 对齐正延迟音轨的前导静音，再按统一零点施加微淡，
+        # 避免裸 asetpts=PTS-STARTPTS 抹掉 audio.start_time 导致多段导出首段音画错位。
+        af_parts = ["aresample=async=1:first_pts=0"]
+        if fi_s > 1e-5:
+            af_parts.append(f"afade=t=in:st=0:d={fi_s:.6f}:curve=qsin")
+        if fo_s > 1e-5:
+            fade_out_st = max(0.0, duration_seconds - fo_s)
+            af_parts.append(f"afade=t=out:st={fade_out_st:.6f}:d={fo_s:.6f}:curve=qsin")
+        audio_filter_args = ["-af", ",".join(af_parts)]
 
     command = [
         ffmpeg,
@@ -680,6 +704,7 @@ def build_segment_cmd(
             "-map",
             "0:a:0?",
             *effective_video_args,
+            *audio_filter_args,
             "-c:a",
             "aac",
             "-ar",

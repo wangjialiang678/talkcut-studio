@@ -5,8 +5,8 @@
 2. 调用增强版 `studio.filler_detect.detect_detailed()` 扫描全片 5 类口癖，筛出 `safe_audio_cut=True` 的待切口癖并自动合并间隙 `< 80ms` 的连发口癖；
 3. 从 `edited.mp4` 抽取 16kHz 单声道临时 PCM WAV，使用 Python 内置 `wave` + `struct` 在每个切点 `±45ms` 窗内按 `5ms` 滑窗计算真实 RMS 能量，
    将下刀点精准吸附到声学谷底（同时严守绝不侵入相邻保留词的核心发音段）；
-4. 计算 `keep_intervals`，执行高精度单遍（超多段自动分批零 OOM）FFmpeg 裁剪 + 切点 `8ms` 三角音频交叉淡化（`acrossfade=d=0.008:c1=tri:c2=tri`，
-   自动对称预留 `±4ms` 维持 0ms 音画漂移），优先使用 `h264_videotoolbox` 硬编并兼容 FFmpeg 9.1 `-/filter_complex`；
+4. 计算 `keep_intervals`，执行高精度单遍（超多段自动分批零 OOM）FFmpeg 裁剪 + 切点 `10ms` 等功率交叉淡化（`acrossfade=ns=...:c1=qsin:c2=qsin`，
+   自动对称预留 `±5ms` 维持 0ms 音画漂移），优先使用 `h264_videotoolbox` 硬编并兼容 FFmpeg 9.1 `-/filter_complex`；
 5. 保留原始 `edited.raw.mp4` 备份绝不毁源，原子替换目标视频（或写入新 cut 目录）；
 6. 100% 同步重映射 `handoff.json`（segments/tokens/chapters/cuts/edited/fingerprints）、`edited.srt`、
    `multicam_plan.json`（shots/pieces/markers/chapters）与 `camera_plan.json`（shots/duration_ms），
@@ -46,6 +46,8 @@ from ..contracts import (
     validate_contract,
 )
 from ..cut_resolver import cut_write_lock
+from ..cutability import DEFAULT_MIN_VALLEY_CONTRAST_DB, evaluate_token_cutability
+from ..features import AudioFrame
 from ..hw_encoder import filter_complex_script_flag, pick_video_encoder
 from ..prep.probe import MediaProbeReport, probe_media, resolve_media_tool
 from ..studio.filler_detect import DEFAULT_MIN_AUDIO_CUT_MS, detect_detailed
@@ -55,7 +57,9 @@ from .director import compute_plan_sha256
 DEFAULT_MERGE_GAP_MS = 80
 DEFAULT_RMS_SEARCH_WINDOW_MS = 45
 DEFAULT_RMS_STEP_MS = 5
-DEFAULT_CROSSFADE_MS = 8.0
+DEFAULT_CROSSFADE_MS = 10.0
+MIN_CROSSFADE_MS = 8.0
+MAX_CROSSFADE_MS = 15.0
 DEFAULT_MIN_KEEP_MS = 25
 DEFAULT_MIN_CUT_MS = 40
 DEFAULT_LOCK_TIMEOUT_S = 15.0
@@ -138,7 +142,7 @@ def _extract_mono_16k_wav(
     ffmpeg_bin: str,
     timeout_seconds: int = 180,
 ) -> Path:
-    """用系统 FFmpeg 抽取 16kHz 单声道 16-bit PCM WAV 用于快速声学 RMS 谷底扫描。"""
+    """用系统 FFmpeg 抽取 16kHz 单声道 16-bit PCM WAV 用于快速声学 RMS 谷底扫描（强制对齐容器零点 PTS）。"""
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         ffmpeg_bin,
@@ -150,6 +154,8 @@ def _extract_mono_16k_wav(
         "-i",
         str(video_path),
         "-vn",
+        "-af",
+        "aresample=async=1:first_pts=0",
         "-ac",
         "1",
         "-ar",
@@ -225,6 +231,51 @@ class WaveRmsSampler:
             self._samples = mono
 
         self.duration_ms = int(round((len(self._samples) * 1000.0) / float(self.sample_rate)))
+        self._frames_cache: dict[tuple[int, int], list[AudioFrame]] = {}
+
+    def to_audio_frames(
+        self,
+        *,
+        frame_ms: int = 10,
+        step_ms: int = DEFAULT_RMS_STEP_MS,
+    ) -> list[AudioFrame]:
+        """将采样器 PCM 缓冲转为 `AudioFrame` RMS 序列（供声学可切性谷峰比门控复用）。"""
+        f_ms = max(1, int(frame_ms))
+        s_ms = max(1, int(step_ms))
+        cache_key = (f_ms, s_ms)
+        cached = self._frames_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        n = len(self._samples)
+        sr = self.sample_rate
+        if n == 0 or sr <= 0:
+            self._frames_cache[cache_key] = []
+            return []
+
+        win_samples = max(1, int(round(f_ms * sr / 1000.0)))
+        step_samples = max(1, int(round(s_ms * sr / 1000.0)))
+        sumprod = getattr(math, "sumprod", None)
+        inv_sq = 1.0 / (32768.0 * 32768.0)
+
+        frames: list[AudioFrame] = []
+        pos = 0
+        while pos < n:
+            end_i = min(n, pos + win_samples)
+            chunk = self._samples[pos:end_i]
+            if chunk:
+                total_sq = sumprod(chunk, chunk) if sumprod else sum(v * v for v in chunk)
+                mean_sq = (total_sq * inv_sq) / float(len(chunk))
+                rms_db = -120.0 if mean_sq <= 0.0 else (20.0 * math.log10(max(math.sqrt(mean_sq), 1e-9)))
+                start_t = int(round(pos * 1000.0 / float(sr)))
+                end_t = int(round(end_i * 1000.0 / float(sr)))
+                frames.append(AudioFrame(start_ms=start_t, end_ms=max(start_t + 1, end_t), rms_db=rms_db))
+            if end_i >= n:
+                break
+            pos += step_samples
+
+        self._frames_cache[cache_key] = frames
+        return frames
 
     def window_rms(self, center_ms: int, window_ms: int = DEFAULT_RMS_STEP_MS) -> float:
         """计算以 `center_ms` 为中心、宽 `window_ms` 的归一化 RMS 能量（0.0 ~ 1.0）。"""
@@ -303,6 +354,7 @@ def plan_filler_trims(
     merge_gap_ms: int = DEFAULT_MERGE_GAP_MS,
     rms_window_ms: int = DEFAULT_RMS_SEARCH_WINDOW_MS,
     rms_step_ms: int = DEFAULT_RMS_STEP_MS,
+    min_valley_contrast_db: float = DEFAULT_MIN_VALLEY_CONTRAST_DB,
     include_crutch: bool = True,
     include_restarts: bool = True,
     ffmpeg_bin: str | None = None,
@@ -473,6 +525,8 @@ def plan_filler_trims(
                 total_duration_ms=max(total_duration_ms, sampler.duration_ms),
                 search_window_ms=rms_window_ms,
                 step_ms=rms_step_ms,
+                min_audio_cut_ms=min_audio_cut_ms,
+                min_valley_contrast_db=min_valley_contrast_db,
             )
         elif merged_cuts:
             _validate_protection_windows_without_sampler(
@@ -485,7 +539,7 @@ def plan_filler_trims(
         if managed_tmp_dir is not None and managed_tmp_dir.exists():
             shutil.rmtree(managed_tmp_dir, ignore_errors=True)
 
-    # 规范化并防止相邻吸附后出现边界交叉；任何已弃切或有效切口 < min_cut_ms 的候选安全放弃并保留原音
+    # 规范化并防止相邻吸附后出现边界交叉；任何已弃切、无谷底降级或有效切口 < min_cut_ms 的候选安全放弃并保留原音
     min_cut_threshold = max(1, int(min_cut_ms))
     final_cuts: list[dict[str, Any]] = []
     for cut in merged_cuts:
@@ -497,6 +551,26 @@ def plan_filler_trims(
                 skipped_entry["cut_mode"] = "aborted_audio_cut"
                 skipped_entry["audio_skip_reason"] = abort_reason
                 skipped_audio_cuts.append(skipped_entry)
+            continue
+        if cut.get("downgraded_text_only"):
+            downgrade_reason = str(cut.get("downgrade_reason") or "coarticulated_no_valley")
+            for sub_item in cut.get("items") or []:
+                skipped_entry = dict(sub_item)
+                skipped_entry["safe_audio_cut"] = False
+                skipped_entry["cut_mode"] = "text_only"
+                skipped_entry["action"] = "text_only"
+                skipped_entry["audio_skip_reason"] = downgrade_reason
+                skipped_entry["cutability_reason"] = downgrade_reason
+                if cut.get("valley_contrast_db") is not None:
+                    skipped_entry["valley_contrast_db"] = cut["valley_contrast_db"]
+                skipped_audio_cuts.append(skipped_entry)
+                seg_id = str(sub_item["segment_id"])
+                action_bucket = segment_token_actions.get(seg_id)
+                if action_bucket is not None:
+                    rm_set = set(action_bucket.get("text_only_remove_indices") or [])
+                    for tok_i in range(int(sub_item["start_token"]), int(sub_item["end_token"]) + 1):
+                        rm_set.add(tok_i)
+                    action_bucket["text_only_remove_indices"] = sorted(rm_set)
             continue
         cs = max(0, int(cut["snapped_start_ms"]))
         ce = min(total_duration_ms, int(cut["snapped_end_ms"])) if total_duration_ms > 0 else int(cut["snapped_end_ms"])
@@ -747,12 +821,20 @@ def _apply_rms_valley_snapping(
     total_duration_ms: int,
     search_window_ms: int,
     step_ms: int,
+    min_audio_cut_ms: int = DEFAULT_MIN_AUDIO_CUT_MS,
+    min_valley_contrast_db: float = DEFAULT_MIN_VALLEY_CONTRAST_DB,
 ) -> None:
-    """对每条待切口癖边界在 `±search_window_ms` 内做 5ms 滑窗真实 RMS 谷底吸附，严防侵入相邻保留词核心段。
+    """对每条待切口癖边界在 `±search_window_ms` 内做 5ms 滑窗真实 RMS 谷底吸附 + 双侧谷峰比可切性门控。
 
-    当保留词重叠导致保护窗退化/无合法解（`start_lo >= start_hi` 或 `end_lo >= end_hi`）
-    或吸附后有效切口长度 `< 40ms` 时，直接标记 `cut["aborted"] = True` 安全弃切，严禁退回原始粗切点。
+    - 保护窗退化/无合法解（`start_lo >= start_hi` 或 `end_lo >= end_hi`）或吸附后有效切口 `< 40ms` 时，
+      标记 `cut["aborted"] = True` 安全弃切（保留原音与字幕）；
+    - 若双侧谷峰比未达 `min_valley_contrast_db`（连读无明显谷底），标记 `cut["downgraded_text_only"] = True`
+      自动退回 `text_only`（保留原音不硬切、仅字幕净化，并在报告记录降级原因）。
     """
+    audio_frames = sampler.to_audio_frames(frame_ms=10, step_ms=max(1, int(step_ms)))
+    cutability_min_dur = min(max(1, int(min_audio_cut_ms)), 120)
+    cutability_window = max(int(search_window_ms), 60)
+
     for cut in cuts:
         orig_s = int(cut["orig_start_ms"])
         orig_e = int(cut["orig_end_ms"])
@@ -811,6 +893,27 @@ def _apply_rms_valley_snapping(
             cut["aborted"] = True
             cut["abort_reason"] = "rms_snapped_cut_below_40ms"
             continue
+
+        # 双侧谷峰比可切性校验：对无谷底连读口癖自动退回 text_only
+        if audio_frames:
+            verdict = evaluate_token_cutability(
+                audio_frames,
+                orig_s,
+                orig_e,
+                prev_end_ms=prev_kept[1] if prev_kept is not None else None,
+                next_start_ms=next_kept[0] if next_kept is not None else None,
+                min_duration_ms=cutability_min_dur,
+                min_valley_contrast_db=min_valley_contrast_db,
+                search_window_ms=cutability_window,
+            )
+            cut["valley_contrast_db"] = verdict.valley_contrast_db
+            cut["left_contrast_db"] = verdict.left_contrast_db
+            cut["right_contrast_db"] = verdict.right_contrast_db
+            cut["cutability_reason"] = verdict.reason
+            if verdict.mode != "audio_cut":
+                cut["downgraded_text_only"] = True
+                cut["downgrade_reason"] = verdict.reason
+                continue
 
         cut["snapped_start_ms"] = snapped_s
         cut["snapped_end_ms"] = snapped_e
@@ -2040,7 +2143,7 @@ def _extract_source_audio_wav(
     ffmpeg_bin: str,
     timeout_seconds: int,
 ) -> Path:
-    """一次性无预跳转抽取完整 48kHz PCM WAV（单遍与分批路径共享，彻底规避 AAC `-ss` 寻址抖动）。"""
+    """一次性无预跳转抽取完整 48kHz PCM WAV（单遍与分批路径共享，对齐容器零点 PTS 并规避 AAC `-ss` 抖动）。"""
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     ext_cmd = [
         ffmpeg_bin,
@@ -2052,6 +2155,8 @@ def _extract_source_audio_wav(
         "-i",
         str(src_video),
         "-vn",
+        "-af",
+        "aresample=async=1:first_pts=0",
         "-ar",
         str(int(sample_rate)),
         "-ac",
@@ -2073,15 +2178,24 @@ def _extract_source_audio_wav(
     return output_wav
 
 
+def _normalize_crossfade_ms(crossfade_ms: float) -> float:
+    """将正值交叉淡化时长约束在 8.0–15.0ms（防止中文声调重影）；<= 0 时保留 0 表示关闭淡化。"""
+    val = float(crossfade_ms)
+    if val <= 0.0:
+        return 0.0
+    return max(MIN_CROSSFADE_MS, min(MAX_CROSSFADE_MS, val))
+
+
 def _can_use_acrossfade_schedule(
     schedule: SharedFrameCutSchedule,
     crossfade_ms: float,
 ) -> tuple[bool, int]:
     """在整数采样域检验共享切表是否满足安全对称 `±half_xfade_samples` 的 `acrossfade=ns=...` 条件。"""
     segs = schedule.segments
-    if len(segs) < 2 or crossfade_ms <= 0:
+    eff_xfade = _normalize_crossfade_ms(crossfade_ms)
+    if len(segs) < 2 or eff_xfade <= 0.0:
         return False, 0
-    half_xfade = int(round((float(crossfade_ms) / 2000.0) * float(schedule.sample_rate)))
+    half_xfade = int(round((eff_xfade / 2000.0) * float(schedule.sample_rate)))
     if half_xfade < 1:
         return False, 0
     xfade_samples = half_xfade * 2
@@ -2107,8 +2221,8 @@ def _build_scheduled_audio_filter_chain(
 ) -> tuple[list[str], bool]:
     """基于共享帧/采样切表构建单遍与分批完全一致的精确整数采样音频滤镜链。
 
-    无论走 `acrossfade=ns=...` 还是极短段降级 `afade+concat`，输出采样总数均严格等于
-    `schedule.total_out_samples`（零样本漂移）。
+    采用等功率 `qsin` 淡化曲线（`acrossfade=ns=...:c1=qsin:c2=qsin`），无论走 `acrossfade` 还是极短段降级
+    `afade+concat`，输出采样总数均严格等于 `schedule.total_out_samples`（零样本漂移）。
     """
     segs = schedule.segments
     n = len(segs)
@@ -2123,7 +2237,8 @@ def _build_scheduled_audio_filter_chain(
             False,
         )
 
-    use_acrossfade, half_xfade = _can_use_acrossfade_schedule(schedule, crossfade_ms)
+    eff_xfade = _normalize_crossfade_ms(crossfade_ms)
+    use_acrossfade, half_xfade = _can_use_acrossfade_schedule(schedule, eff_xfade)
     xfade_samples = half_xfade * 2
 
     split_labels = "".join(f"[asrc{i}]" for i in range(n))
@@ -2137,7 +2252,7 @@ def _build_scheduled_audio_filter_chain(
             lines.append(f"[asrc{idx}]atrim=start_sample={r0}:end_sample={r1},asetpts=N/SR/TB[a{idx}]")
             trimmed_labels.append(f"a{idx}")
 
-        # 二叉树形归约 acrossfade：精确样本重叠 ns=xfade_samples，深度 O(log N)，总样本数严格守恒
+        # 二叉树形归约等功率 acrossfade：精确样本重叠 ns=xfade_samples，深度 O(log N)，总样本数严格守恒
         current = list(trimmed_labels)
         stage = 0
         while len(current) > 1:
@@ -2148,24 +2263,24 @@ def _build_scheduled_audio_filter_chain(
                     continue
                 is_final = len(current) == 2
                 dst = out_label if is_final else f"ax_s{stage}_{idx // 2}"
-                lines.append(f"[{current[idx]}][{current[idx + 1]}]acrossfade=ns={xfade_samples}:c1=tri:c2=tri[{dst}]")
+                lines.append(f"[{current[idx]}][{current[idx + 1]}]acrossfade=ns={xfade_samples}:c1=qsin:c2=qsin[{dst}]")
                 next_level.append(dst)
             current = next_level
             stage += 1
         return lines, True
 
-    # 降级安全路径：精确样本数 atrim + 采样级 afade + concat（同样严格 0 样本漂移）
+    # 降级安全路径：精确样本数 atrim + 采样级等功率 afade(qsin) + concat（同样严格 0 样本漂移）
     faded_labels: list[str] = []
-    target_half_fd = max(1, int(round((max(0.0, float(crossfade_ms)) / 2000.0) * float(schedule.sample_rate))))
+    target_half_fd = max(1, int(round((max(0.0, eff_xfade) / 2000.0) * float(schedule.sample_rate))))
     for idx, seg in enumerate(segs):
         cnt = seg.audio_sample_count
-        fd = min(target_half_fd, cnt // 3) if (crossfade_ms > 0 and cnt >= 6) else 0
+        fd = min(target_half_fd, cnt // 3) if (eff_xfade > 0.0 and cnt >= 6) else 0
         chain = [f"[asrc{idx}]atrim=start_sample={seg.src_start_sample}:end_sample={seg.src_end_sample}", "asetpts=N/SR/TB"]
         if fd > 0:
             if idx > 0:
-                chain.append(f"afade=t=in:ss=0:ns={fd}")
+                chain.append(f"afade=t=in:ss=0:ns={fd}:curve=qsin")
             if idx < n - 1:
-                chain.append(f"afade=t=out:ss={cnt - fd}:ns={fd}")
+                chain.append(f"afade=t=out:ss={cnt - fd}:ns={fd}:curve=qsin")
         out_l = f"af{idx}"
         lines.append(",".join(chain) + f"[{out_l}]")
         faded_labels.append(out_l)
@@ -2397,8 +2512,8 @@ def _render_single_pass_trim(
                 os.replace(tmp_out, out_video)
                 return {
                     "mode": "single_pass",
-                    "audio_blend": "acrossfade_tri" if use_acrossfade else "afade_concat",
-                    "crossfade_ms": crossfade_ms,
+                    "audio_blend": "acrossfade_qsin" if use_acrossfade else "afade_concat",
+                    "crossfade_ms": _normalize_crossfade_ms(crossfade_ms),
                     "encoder_used": codec,
                     "probe": probe_res,
                     "schedule": sched,
@@ -2636,8 +2751,8 @@ def _render_batched_trim(
         os.replace(tmp_out, out_video)
         return {
             "mode": "batched_pass",
-            "audio_blend": "acrossfade_tri" if eff_acrossfade else "afade_concat",
-            "crossfade_ms": crossfade_ms,
+            "audio_blend": "acrossfade_qsin" if eff_acrossfade else "afade_concat",
+            "crossfade_ms": _normalize_crossfade_ms(crossfade_ms),
             "encoder_used": next(iter(codecs_seen)) if len(codecs_seen) == 1 else "libx264",
             "probe": probe_res,
             "schedule": sched,
@@ -3192,6 +3307,7 @@ def trim_multicam_fillers(
     merge_gap_ms: int = DEFAULT_MERGE_GAP_MS,
     rms_window_ms: int = DEFAULT_RMS_SEARCH_WINDOW_MS,
     rms_step_ms: int = DEFAULT_RMS_STEP_MS,
+    min_valley_contrast_db: float = DEFAULT_MIN_VALLEY_CONTRAST_DB,
     crossfade_ms: float = DEFAULT_CROSSFADE_MS,
     clean_text_only_subtitles: bool = True,
     encoder: str = "auto",
@@ -3242,7 +3358,8 @@ def trim_multicam_fillers(
             merge_gap_ms=merge_gap_ms,
             rms_window_ms=rms_window_ms,
             rms_step_ms=rms_step_ms,
-            crossfade_ms=crossfade_ms,
+            min_valley_contrast_db=min_valley_contrast_db,
+            crossfade_ms=_normalize_crossfade_ms(crossfade_ms),
             clean_text_only_subtitles=clean_text_only_subtitles,
             encoder=encoder,
             work_dir=work_dir,
@@ -3267,6 +3384,7 @@ def _trim_multicam_fillers_locked(
     merge_gap_ms: int,
     rms_window_ms: int,
     rms_step_ms: int,
+    min_valley_contrast_db: float,
     crossfade_ms: float,
     clean_text_only_subtitles: bool,
     encoder: str,
@@ -3399,6 +3517,7 @@ def _trim_multicam_fillers_locked(
             merge_gap_ms=merge_gap_ms,
             rms_window_ms=rms_window_ms,
             rms_step_ms=rms_step_ms,
+            min_valley_contrast_db=min_valley_contrast_db,
             ffmpeg_bin=ffmpeg_bin,
             work_dir=active_work,
             fps_num=plan_fps_num,
@@ -3784,11 +3903,14 @@ __all__ = [
     "DEFAULT_CROSSFADE_MS",
     "DEFAULT_MERGE_GAP_MS",
     "DEFAULT_MIN_AUDIO_CUT_MS",
+    "DEFAULT_MIN_VALLEY_CONTRAST_DB",
     "DEFAULT_RMS_SEARCH_WINDOW_MS",
     "DEFAULT_RMS_STEP_MS",
     "FillerTrimError",
     "FrameCutSegment",
+    "MAX_CROSSFADE_MS",
     "MAX_SINGLE_PASS_KEEP_SEGMENTS",
+    "MIN_CROSSFADE_MS",
     "REPORT_SCHEMA_VERSION",
     "SharedFrameCutSchedule",
     "TimelineRemapper",

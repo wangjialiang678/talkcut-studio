@@ -62,7 +62,7 @@ export function updateTopbarAsrBadge() {
   const caps = state.asrSettings?.capabilities || DEFAULT_ASR.capabilities;
   const effectiveMode = projectAsr.mode || cfg.mode || "cloud";
 
-  let text = "Cloud · Qwen3-3.1";
+  let text = "Cloud · Qwen-ASR 3.1";
   let dotCls = "dot-ok";
   if (effectiveMode === "local") {
     const eng = projectAsr.engine || cfg.local_engine || "auto";

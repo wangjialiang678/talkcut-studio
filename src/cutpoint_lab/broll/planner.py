@@ -1261,16 +1261,31 @@ def plan_broll_slots(
 
             local_hits: list[dict[str, Any]] = []
             if library is not None and "local" in enabled_sources:
+                local_query = f"{trigger_word} {prop.get('zh_concept') or seg_text} {en_queries[0]}"
                 raw_local = library.search(
-                    f"{trigger_word} {prop.get('zh_concept') or seg_text} {en_queries[0]}",
+                    local_query,
                     orientation=timeline.orientation,
                     mode=mode,
                     min_duration_ms=slot_dur,
                     allow_frontal_face=bool(prop.get("allow_frontal_face", False)),
+                    allow_text=bool(prop.get("allow_text", False)),
                     project_id=timeline.project_id,
                     limit=5,
                 )
                 local_hits = [h for h in raw_local if h["sha256"] not in used_local_shas_in_plan]
+                # 用户自拍本地私房库常见活动现场人物与产品屏幕 UI：若无纯空景命中，放开纪实/UI 过滤（仅限本地库，网络图库仍严拦水印/抢镜正脸）
+                if not local_hits:
+                    raw_doc_local = library.search(
+                        local_query,
+                        orientation=timeline.orientation,
+                        mode=mode,
+                        min_duration_ms=slot_dur,
+                        allow_frontal_face=True,
+                        allow_text=True,
+                        project_id=timeline.project_id,
+                        limit=5,
+                    )
+                    local_hits = [h for h in raw_doc_local if h["sha256"] not in used_local_shas_in_plan]
 
             top_local_score = float(local_hits[0]["score"]) if local_hits else 0.0
 

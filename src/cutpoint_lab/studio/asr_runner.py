@@ -351,29 +351,52 @@ class Qwen3AsrRunner:
         if self.audio_extractor is not None:
             return Path(self.audio_extractor(media_path, target))
         ffmpeg = _resolve_ffmpeg()
-        command = [
+        base_command = [
             ffmpeg,
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
             "-y",
             "-i",
             str(media_path),
             "-vn",
+        ]
+        tail_command = [
             "-ac",
             "1",
             "-ar",
             "16000",
             "-c:a",
             "aac",
+            "-aac_coder",
+            "fast",
             "-b:a",
             "64k",
             str(target),
         ]
+        timeout = min(self.timeout_seconds, 1800)
+        # 使用 aresample=async=1:first_pts=0 补齐手机 MP4 常见的 audio_start_s 正偏移，
+        # 确保云端 ASR 时间轴与视频 t=0 严格对齐。
+        aligned_command = [*base_command, "-af", "aresample=async=1:first_pts=0", *tail_command]
         result = subprocess.run(
-            command,
+            aligned_command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=min(self.timeout_seconds, 1800),
+            timeout=timeout,
         )
+        if result.returncode != 0:
+            stderr_lower = (result.stderr or "").lower()
+            # 仅在滤镜链不受支持/初始化失败时回退无滤镜抽取；无音轨等硬错误直接上抛。
+            if any(marker in stderr_lower for marker in ("aresample", "first_pts", "filter")):
+                result = subprocess.run(
+                    [*base_command, *tail_command],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                )
         if result.returncode != 0 or not target.exists():
             tail = "\n".join((result.stderr or "").strip().splitlines()[-8:])
             raise RuntimeError(f"ffmpeg 提取 ASR 音频失败（exit {result.returncode}）：\n{tail}")

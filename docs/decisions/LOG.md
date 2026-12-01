@@ -44,3 +44,25 @@
 | 11 | **Gate 1 多机位审核页默认批量抽取 45 张逐句缩略图** | 启动慢、页面重、信息噪音高，反而拖慢审片 | Gate 1 默认紧凑纯文字审看，按需才显式开启抽帧 |
 | 12 | **正片默认全静音 SFX（一刀切扼杀开场/盖章震撼音效）** | 导致冷开场甩镜与金框盖章失去物理冲击感 | 正文常规花字保持 0 弹窗音，开场 Whoosh 与金框重击按 `vad_exempt` 精准放行 |
 | 13 | **新增第 4 个总路由 Skill 包装 3 个生产 Skill** | 增加常驻路由表膨胀与跨 Skill 抢词误触发 | 精炼维护现有 3 个 Skill，由 `pe studio` / CLI 承接状态引导 |
+
+---
+
+## 2026-12-01（晚）· AI for Good 真片实跑默认规则与 Stage 1+2 声学去口癖拍板
+
+### 一、明确拍板项（Must Keep）
+1. **单机口播默认走「3–5 分钟短视频筛选 + 金句置顶 + 自动语义反审捞回」**：`talkcut` 路径 A 默认执行 `pe plan --no-split --duration 3-5`（启用全部 6 条默认意图含 `hook_first`）+ `pe semantic-review --cut ai-plan --auto-apply`，不再默认退回只做保守删句的 `pe select`；筛选提示词明文要求压同义复述、严禁为去句内结巴而砍断前提或主语。
+2. **Gate 1 停顿必须自动打开交互网站**：到达 Gate 1 时必须直接拉起 `pe studio <id> --open` 或 `pe review <id> --cut <cut> --serve --open` 自动弹开浏览器供用户逐条查看文案与勾选，**严禁只给静态 HTML 路径**。
+3. **本地私房实拍空镜默认放行活动纪实人脸与产品界面 UI**：`broll/planner.py` 优先匹配纯空景，无纯空景命中时自动放开用户自拍本地库的 `allow_frontal_face` / `allow_text`，避免活动/产品演示素材 0 命中；在线图库继续严守零水印与防抢镜正脸门禁。
+4. **全链路统一视频 `t=0` 时钟**：本地抽 WAV（`features.py` / `multicam/filler_trim.py`）与云端 ASR 抽 `.m4a`（`studio/asr_runner.py`）统一使用 `-af aresample=async=1:first_pts=0`（云端并显式加 `-aac_coder fast -nostdin`），将 MP4 容器 `audio_start_s` 正偏移永久归零（误差 `< 2ms`）；句首/句尾删词硬锁 `explicit_start_floor_ms` / `explicit_end_ceiling_ms` 严禁 padding 吞回口癖。
+5. **三档声学可切性门控与 `subtitle_only` 降级持久化**：句内删口癖统一接入 `cutability.py` 谷峰比（`>= 12 dB`）与时长门控，多词长口癖/假启动（`>= 360ms`）内部搜索窗自适应放宽至 `120ms` 并回写 `snapped_start_ms/snapped_end_ms`；物理零谷底强连读虚词自动降级为 `subtitle_only`（不切音轨、仅净字幕），用户手动切换的 `user_subtitle_only` 强制持久化不被自动重算覆盖；删后左右撞词由规则与 LLM 双路 `resolve_post_cut_duplicates` 向左吸收。
+6. **等功率 `10ms qsin` 淡化取代线性 `tri`**：微切与成片拼接统一采用 `acrossfade=d=0.010:c1=qsin:c2=qsin`（中文口播窗口严格控制在 `8–15ms`），消除线性 `tri` 在中点的 `-3dB` 响度凹陷，同时避免 `> 20ms` 引发声调重影。
+7. **服务端 `/audition-slice` 短窗直出取代 `<video>.currentTime` 跳切试听**：Studio 单句与接缝预览经 `/api/projects/{id}/audition-slice` 按与终版完全一致的 `10ms qsin` 滤镜链实时渲染短窗音频流，所听即所得，彻底消除 `<video>` GOP I 帧寻址带来的 `50–300ms` 跳切卡顿与漏音假象。
+8. **5 套清晰方案预设体系与防截断命名**：Studio Cut 生成统一收口为 5 套语义明确、自带 `short_label` 防截断命名的方案预设——`默认精选（3-5m·金句）`（`default_3_5m`）、`1 分钟爆款切片`（`viral_1m`）、`完整去口癖（保原序）`（`full_clean`）、`原片直包装（零删剪）`（`raw_polish`）、`重读择优（NG/提词版）`（`retake_best`）。
+
+### 二、新增明确否决项（防复辟红线）
+| # | 严禁复辟项 | 否决理由 | 正确替代 |
+|---|---|---|---|
+| 14 | **依赖 `<video>.currentTime` 轮询跳切作为句内微切音频验收手段** | 受 GOP I 帧回溯与解码冲洗影响存在 `50–300ms` 随机抖动与漏音假象 | 走服务端 `/api/projects/{id}/audition-slice` 与终版同链短窗直出 |
+| 15 | **句内微切使用线性 `tri` 淡化或 `> 20ms` 长 Crossfade** | `tri` 在交点产生 `-3dB` 响度凹陷，`> 20ms` 在中文声调上产生重影 | 统一采用 `10ms`（`8–15ms`）`qsin` 等功率淡化 |
+| 16 | **对物理无谷底强连读虚词强行硬切音轨，或自动重算覆盖用户 `user_subtitle_only` 裁决** | 强连读硬切必出残音或声调断崖，覆盖人工选择破坏 Gate 1 信任 | 三档声学可切性门控自动降级 `subtitle_only` 并持久化人工覆盖态 |
+| 17 | **抽音忽略容器 `audio_start_s` 或将线上图库水印/正脸禁令一刀切锁死本地私房库** | 导致全片毫秒级系统偏移，或令自有活动/产品演示素材 0 命中 | 抽音统一 `aresample=async=1:first_pts=0`；本地库无纯空景时自动放开纪实人脸与 UI |

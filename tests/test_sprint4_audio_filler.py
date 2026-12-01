@@ -427,14 +427,22 @@ class DashuRealCorpusDryRunTests(unittest.TestCase):
         report = trim_multicam_fillers(handoff_path=dashu_handoff, dry_run=True)
         self.assertTrue(report["dry_run"])
         self.assertFalse(report["applied"])
-        self.assertGreaterEqual(report["audio_cut_count"], 25)
-        self.assertGreater(report["trimmed_total_ms"], 10_000)
+        self.assertGreaterEqual(report["raw_audio_hit_count"], 25)
+        self.assertGreaterEqual(report["audio_cut_count"], 10)
+        self.assertGreater(report["trimmed_total_ms"], 3_000)
 
-        # 如果本地有 edited.mp4，则必须走真实 RMS 谷底吸附
+        # 如果本地有 edited.mp4，则必须走真实 RMS 谷底吸附与双侧谷峰比可切性门控
         if (dashu_handoff.parent / "edited.mp4").is_file():
             self.assertTrue(report["rms_snapped"])
             self.assertTrue(
                 any(c["start_snap_offset_ms"] != 0 or c["end_snap_offset_ms"] != 0 for c in report["cuts"])
+            )
+            self.assertTrue(
+                any(
+                    s.get("cut_mode") == "text_only" and s.get("audio_skip_reason") == "coarticulated_no_valley"
+                    for s in report["skipped_audio_cuts"]
+                ),
+                "真实访谈中应将无谷底连读口癖自动降级为 text_only 并记录 coarticulated_no_valley",
             )
 
         all_audio_texts = [c["text"] for c in report["cuts"]]
@@ -443,16 +451,17 @@ class DashuRealCorpusDryRunTests(unittest.TestCase):
         combined_texts = all_audio_texts + all_item_texts + all_skipped_texts
 
         # 验收点名必检出词：就就就(删前两就)、那个、春、从从、呃、的话、冗余这个、就是说、然后、我能够
+        # 其中双侧存在清晰谷底的走音频微切，连读无谷底的自动降级 text_only 保留在 combined_texts
         self.assertTrue(any("就就" in t for t in combined_texts), f"未检出 就就就 口吃：{all_audio_texts}")
-        self.assertIn("那个", all_item_texts)
-        self.assertIn("春", all_item_texts)
+        self.assertIn("那个", combined_texts)
+        self.assertIn("春", combined_texts)
         self.assertTrue(any("从从" in t for t in combined_texts))
-        self.assertTrue(any(t.startswith("呃") for t in all_item_texts))
+        self.assertTrue(any(t.startswith("呃") for t in combined_texts))
         self.assertTrue(any("的话" in t for t in combined_texts))
-        self.assertIn("这个", all_item_texts)
-        self.assertIn("就是说", all_item_texts)
-        self.assertIn("然后", all_item_texts)
-        self.assertIn("我能够", all_item_texts)
+        self.assertIn("这个", combined_texts)
+        self.assertIn("就是说", combined_texts)
+        self.assertIn("然后", combined_texts)
+        self.assertIn("我能够", combined_texts)
 
         # 验收点名零误伤：seg_0010「这个新闻」、seg_0000「第一个判断」、seg_0002「的那个判断」、seg_0016「那个时候」、seg_0035「其中一个」
         seg_hits: dict[str, list[str]] = {}

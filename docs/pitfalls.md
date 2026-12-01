@@ -78,3 +78,47 @@
 ## 18. `unittest discover` 静默漏收 pytest 顶层测试函数坑
 - **实证现象**：主测试入口 `scripts/run_tests.py` 使用 `unittest discover`，不会收集非 `unittest.TestCase` 子类的纯 `pytest` 顶层 `def test_*` 函数（导致 Sprint 3 视觉对齐的 9 条用例在全量跑中静默收集为 0 条）。
 - **规避解法**：所有入仓测试统一继承 `unittest.TestCase`（或在 `run_tests.py` 显式校验零收集即失败），严禁混写裸 pytest 函数造成假绿。
+
+---
+
+## 2026-12-01（晚）· 实拍 Dogfood & Stage 1+2 句内去口癖实证踩坑
+
+## 19. 手机 MP4 容器 `audio_start_s` 偏移在本地抽 WAV 与云端抽 `.m4a` 两处同时被丢弃（已于 `22e03e9` / `defd8e1` 根治）
+- **实证现象**：实拍手机竖屏 MP4 携带 `video_start_s = 0.0`、`audio_start_s = +0.144s`；本地 `extract_audio()` 抽 WAV 与云端 `Qwen3AsrRunner` 抽 `.m4a` 均丢弃容器起点偏移，导致全片 ASR 词时间戳与 RMS 帧相对 MP4 播放时间系统性提前 `144ms`，删「然后」实际切在静音期而把真发音完整留下。
+- **根因**：FFmpeg 默认抽音未补偿 MP4 `elst` / `start_time` 正偏移，导致抽出的音频 `t=0` 与视频展示时间 `t=0` 脱节。
+- **固化防线**：本地 `features.py` / `multicam/filler_trim.py` 与云端 `studio/asr_runner.py` 抽音统一加 `-af aresample=async=1:first_pts=0`（云端带滤镜不支持时的受控回退），并固化零点对齐回归单测（误差 `< 2ms`）。
+
+## 20. FFmpeg 8.x 原生 AAC `twoloop` 编码器在 16kHz/64k 前导静音帧上死锁（已于 `defd8e1` 根治）
+- **实证现象**：云端 ASR 抽 `.m4a` 叠加 `-af aresample=async=1:first_pts=0` 补齐前导静音后，FFmpeg 8.x 默认原生 AAC 编码器在 `16kHz / 64k` 码率下偶发/必现挂起死锁。
+- **根因**：FFmpeg 8.x 原生 AAC 默认 `twoloop` 码率控制算法在低采样率前导纯静音帧上会陷入收敛死循环。
+- **固化防线**：`studio/asr_runner.py` 云端抽音强制显式传入 `-aac_coder fast` + `-nostdin`，彻底绕开 `twoloop` 死锁与子进程 stdin 阻塞。
+
+## 21. 句首/句尾删词未锁护栏导致 padding 吞回已删口癖（已于 `22e03e9` 根治）
+- **实证现象**：删掉句首「然后」或句尾「呢/啊」后，字幕已净空，但 `plan.ranges` 被向前/向后外扩（如 `6400 → 6240ms`、`90490 → 90410ms`），已删口癖在成片音频中再次完整出现。
+- **根因**：`strategies.py` 仅对句内拆分段锁定内侧边界；句首/句尾删词时边界词被直接丢弃，下游 `hybrid_valley` / `token_padding` 无约束地向外扩 `-80 ~ -160ms`，重新包入已删词发音段。
+- **固化防线**：在 `paper_edit/state.py` 与 `strategies.py` 记录并锁定被删首尾词边界 `explicit_start_floor_ms` / `explicit_end_ceiling_ms`，严禁 padding 侵入已删词区间，同时允许在删词与保留词间的真实声学谷底微调。
+
+## 22. 多词长口癖/假启动（`>=360ms`）内搜索窗固定 `60ms` 错过真静音谷底（已于 `747f4b3` 根治）
+- **实证现象**：处理多词长口癖或假启动（时长 `>=360ms`）时，实测 ASR 边界误差 P95 达 `90–120ms`，固定 `60ms` 内部搜索窗落在高能元音腹地而错过 `-35dB / -48dB` 真静音谷底，导致误判不可切或切口残音。
+- **根因**：谷底搜索窗按短单字口癖硬编码为 `60ms`，且测得的谷底边界未回写实际切点。
+- **固化防线**：`cutability.py` 对 `duration_ms >= 360` 的长口癖/假启动自适应将内部搜索窗放宽至 `120ms`（上限受 `duration_ms // 3` 保护绝不侵入邻词），并将 `snapped_start_ms` / `snapped_end_ms` 回写切点与 `paper_edit/state.py` 生效。
+
+## 23. 删掉句中口癖/假启动后左右幸存词撞成叠词（已于 `b29d4cb` 根治）
+- **实证现象**：删掉句中填充词或假启动后（如「他们[生][这个]他们」），原本被隔开的左右幸存词直接相撞变成病句叠词（「他们他们」）。
+- **根因**：口癖识别只孤立标记中间停顿词，未联动检查删除后左右幸存词的衔接重复。
+- **固化防线**：规则引擎（`studio/filler_detect.py`）与 LLM 提示词（`prompts/filler-sweep.md`）双路接入 `resolve_post_cut_duplicates`，自动将左侧残余重复词向左吸收并入删除区间。
+
+## 24. 原地重算对齐修改 `transcript.json` 未同步 `edl["transcript_sha256"]` 触发 Studio 清空 EDL
+- **实证现象**：对既有项目原地重算对齐并覆写 `transcript.json` 后，重新打开 Studio 触发防错位重置，直接清空用户已完成的 EDL 勾删与编排记录。
+- **根因**：Studio 加载 Cut 时强校验 `edl["transcript_sha256"]` 与磁盘 `transcript.json` 哈希一致，任何未同步哈希的原地改稿都会被视为底稿变更而重置 EDL。
+- **固化防线**：原地重算/修补 `transcript.json`（且句子/词索引结构兼容）时，必须同步更新对应 Cut 的 `edl["transcript_sha256"]`；若结构不兼容则显式新建 Cut 而非静默覆盖。
+
+## 25. 60fps `requestAnimationFrame` 每帧重写按钮 `innerHTML` 导致暂停按钮偶发吃点击（已于 `b8874fa` 根治）
+- **实证现象**：Studio 播放视频期间点击播放/暂停按钮偶发无响应，必须连点多次才能停住。
+- **根因**：`player.js` 的 `requestAnimationFrame` 循环以 60fps 每帧无条件重写 `el.playBtn.innerHTML`，在 `mousedown` 与 `mouseup` 之间销毁并重建 SVG 节点，导致浏览器丢弃 `click` 事件。
+- **固化防线**：引入 `lastTransportPlaying` 差分状态守卫，仅在播放态真实切换时更新按钮 DOM，并在 `togglePlay()` 中即时触发一次状态同步。
+
+## 26. 自有实拍纪实空镜因含正脸/界面文字被图库防侵权水印过滤器清零命中（已于 `b8874fa` 根治）
+- **实证现象**：为活动分享或产品演示口播编排用户自有本地私房空镜时，检索命中清零，全部回退到线上图库。
+- **根因**：面向在线免版权图库的防侵权/防水印过滤策略（默认 `allow_frontal_face=False`、`allow_text=False`）被一刀切套用到本地私房库，把活动纪实人物与产品屏幕 UI 录屏全部筛掉。
+- **固化防线**：`broll/planner.py` 检索本地私房库时优先匹配纯空景，无干净命中时自动降级放开 `allow_frontal_face=True` 与 `allow_text=True`；线上图库继续严格拦截水印与抢镜正脸。

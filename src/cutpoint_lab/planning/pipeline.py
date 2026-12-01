@@ -64,6 +64,129 @@ INTENT_PRESETS = (
 _INTENT_BY_KEY = {str(item["key"]): item for item in INTENT_PRESETS}
 _CUT_SLUG_PATTERN = re.compile(r"[^a-z0-9-]+")
 
+CUT_SCHEME_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "key": "default_3_5m",
+        "label": "默认精选（3-5m·金句）",
+        "short_label": "默认精选 · 3-5m",
+        "badge": "推荐默认",
+        "desc": "AI 挑金句置顶并精剪 3–5 分钟核心干货、案例与结论，适合主频道发布",
+        "mode": "ai_plan",
+        "duration_min_s": 180,
+        "duration_max_s": 300,
+        "split_topics": False,
+        "intents": [
+            "cut_fillers",
+            "hook_first",
+            "keep_insights",
+            "keep_stories",
+            "cut_smalltalk",
+            "keep_data",
+        ],
+        "default": True,
+    },
+    {
+        "key": "viral_1m",
+        "label": "1 分钟爆款切片",
+        "short_label": "1m 爆款切片",
+        "badge": "短平快",
+        "desc": "高密度提炼 50–90 秒爆款钩子与核心观点，适合短视频平台传播",
+        "mode": "ai_plan",
+        "duration_min_s": 50,
+        "duration_max_s": 90,
+        "split_topics": False,
+        "intents": [
+            "cut_fillers",
+            "hook_first",
+            "keep_insights",
+            "cut_smalltalk",
+            "keep_data",
+        ],
+        "default": False,
+    },
+    {
+        "key": "full_clean",
+        "label": "完整去口癖（保原序）",
+        "short_label": "完整去口癖",
+        "badge": "秒出",
+        "desc": "保留全部句子原序，自动套用规则与声学可切性门控清理口癖与口吃",
+        "mode": "instant_clean",
+        "duration_min_s": 60,
+        "duration_max_s": 3600,
+        "split_topics": False,
+        "intents": ["cut_fillers"],
+        "default": False,
+    },
+    {
+        "key": "raw_polish",
+        "label": "原片直包装（零删剪）",
+        "short_label": "原片直包装",
+        "badge": "秒出",
+        "desc": "保留全部原句零删剪、原序直通空镜编排与视觉包装",
+        "mode": "instant_raw",
+        "duration_min_s": 60,
+        "duration_max_s": 3600,
+        "split_topics": False,
+        "intents": [],
+        "default": False,
+    },
+    {
+        "key": "retake_best",
+        "label": "重读择优（NG/提词版）",
+        "short_label": "重读择优",
+        "badge": "NG 去重",
+        "desc": "不强行砍主题，重点去除说错重来、多遍重读与口误废句",
+        "mode": "ai_plan",
+        "duration_min_s": 120,
+        "duration_max_s": 1800,
+        "split_topics": False,
+        "intents": [
+            "cut_fillers",
+            "keep_insights",
+            "keep_stories",
+            "keep_data",
+        ],
+        "default": False,
+    },
+)
+
+_PRESET_BY_KEY: dict[str, dict[str, Any]] = {
+    str(item["key"]): item for item in CUT_SCHEME_PRESETS
+}
+
+
+def get_cut_scheme_preset(preset_key: str | None) -> dict[str, Any] | None:
+    """按 preset_key 查询方案预设；空值返回 None，未知 key 抛 ValueError。"""
+    if preset_key is None:
+        return None
+    if not isinstance(preset_key, str):
+        raise ValueError("preset_key 必须是字符串")
+    cleaned = preset_key.strip()
+    if not cleaned:
+        return None
+    preset = _PRESET_BY_KEY.get(cleaned)
+    if preset is None:
+        raise ValueError(f"未知方案预设：{cleaned}")
+    return copy.deepcopy(preset)
+
+
+def next_cut_label(base_label: str, existing_labels: Iterable[str | None]) -> str:
+    """生成简洁不重名的方案 Tab 显示标签：同项目已存在时自动加 ' #2'、' #3'。"""
+    cleaned = str(base_label or "").strip() or "AI 剪辑方案"
+    occupied = {
+        str(label).strip()
+        for label in existing_labels
+        if label is not None and str(label).strip()
+    }
+    if cleaned not in occupied:
+        return cleaned
+    suffix = 2
+    while True:
+        candidate = f"{cleaned} #{suffix}"
+        if candidate not in occupied:
+            return candidate
+        suffix += 1
+
 
 class PlanPipelineError(RuntimeError):
     def __init__(self, message: str, *, warnings: list[str] | None = None):
@@ -76,10 +199,17 @@ class CutNameConflict(RuntimeError):
 
 
 def validate_plan_request(payload: dict[str, Any]) -> dict[str, Any]:
-    raw_intent = payload.get(
-        "intent",
-        [str(item["key"]) for item in INTENT_PRESETS if item["default"]],
+    preset = get_cut_scheme_preset(payload.get("preset_key"))
+    preset_key = str(preset["key"]) if preset is not None else None
+
+    default_intents = (
+        list(preset["intents"])
+        if preset is not None
+        else [str(item["key"]) for item in INTENT_PRESETS if item["default"]]
     )
+    raw_intent = payload.get("intent", default_intents)
+    if raw_intent is None:
+        raw_intent = default_intents
     if not isinstance(raw_intent, list):
         raise ValueError("intent 必须是 key 数组")
     intent: list[str] = []
@@ -89,25 +219,31 @@ def validate_plan_request(payload: dict[str, Any]) -> dict[str, Any]:
         if raw_key not in intent:
             intent.append(raw_key)
 
-    intent_extra = payload.get("intent_extra", "")
-    if not isinstance(intent_extra, str):
+    raw_extra = payload.get("intent_extra", "")
+    if raw_extra is None:
+        raw_extra = ""
+    if not isinstance(raw_extra, str):
         raise ValueError("intent_extra 必须是字符串")
+    default_min_s = preset["duration_min_s"] if preset is not None else 180
+    default_max_s = preset["duration_max_s"] if preset is not None else 300
     duration_min_s = _positive_number(
-        payload.get("duration_min_s", 180),
+        payload.get("duration_min_s", default_min_s),
         "duration_min_s",
     )
     duration_max_s = _positive_number(
-        payload.get("duration_max_s", 300),
+        payload.get("duration_max_s", default_max_s),
         "duration_max_s",
     )
     if duration_min_s > duration_max_s:
         raise ValueError("duration_min_s 不能大于 duration_max_s")
-    split_topics = payload.get("split_topics", True)
+    default_split = bool(preset["split_topics"]) if preset is not None else True
+    split_topics = payload.get("split_topics", default_split)
     if not isinstance(split_topics, bool):
         raise ValueError("split_topics 必须是 JSON boolean")
     return {
+        "preset_key": preset_key,
         "intent": intent,
-        "intent_extra": intent_extra.strip(),
+        "intent_extra": raw_extra.strip(),
         "duration_min_s": duration_min_s,
         "duration_max_s": duration_max_s,
         "split_topics": split_topics,
@@ -130,9 +266,12 @@ def generate_plans(
     write_quote_candidates_fn: Callable[[dict[str, Any]], Any],
     progress_fn: Callable[[dict[str, Any]], Any] | None = None,
     model: str = "",
+    preset_key: str | None = None,
+    list_cut_labels_fn: Callable[[], Iterable[str | None]] | None = None,
 ) -> dict[str, Any]:
     request = validate_plan_request(
         {
+            "preset_key": preset_key,
             "intent": intent,
             "intent_extra": intent_extra,
             "duration_min_s": duration_min_s,
@@ -186,10 +325,7 @@ def generate_plans(
             {
                 "id": "whole",
                 "name": "",
-                "summary": _intent_summary(
-                    request["intent"],
-                    request["intent_extra"],
-                ),
+                "summary": _plan_short_label(request),
                 "segment_ids": list(by_id),
                 "status": "confirmed",
             }
@@ -328,10 +464,7 @@ def generate_plans(
             chat_json_fn=chat_json_fn,
             assemble_prompt_fn=assemble_prompt_fn,
         )
-        effective_label = label or _intent_summary(
-            request["intent"],
-            request["intent_extra"],
-        )
+        effective_label = label or _plan_short_label(request)
         best = best_by_topic.get(topic_id)
         edl = _build_edl(
             topic_segments,
@@ -371,6 +504,7 @@ def generate_plans(
                 topics_done=completed,
             )
 
+    used_labels: list[str] = []
     for result_index, spec in enumerate(selection_specs):
         index, _topic, _topic_segments, label = spec
         error = selection_errors[result_index]
@@ -382,15 +516,22 @@ def generate_plans(
             base_name = (
                 _topic_cut_name(topic_id, index)
                 if request["split_topics"]
-                else "ai-plan"
+                else _preset_cut_name(request.get("preset_key"))
             )
+            existing_labels: list[str | None] = list(used_labels)
+            if list_cut_labels_fn is not None:
+                existing_labels.extend(list_cut_labels_fn())
+            unique_label = next_cut_label(label, existing_labels)
+            edl = dict(edl)
+            edl["label"] = unique_label
             cut_name = _create_unique_cut(
                 base_name,
-                label,
+                unique_label,
                 edl,
                 list_cut_names_fn=list_cut_names_fn,
                 create_cut_fn=create_cut_fn,
             )
+            used_labels.append(unique_label)
             cuts.append(cut_name)
             if best is not None:
                 best_id = str(best.get("id") or "")
@@ -451,6 +592,10 @@ def _select_topic(
         f"- {_INTENT_BY_KEY[key]['brief']}"
         for key in request["intent"]
     ]
+    if request.get("preset_key") == "retake_best":
+        intent_lines.append(
+            "- 重读择优模式：不强行砍掉原有主题，重点去除说错重来、提词器多遍重读与口误废句，每组重读优先保留最后念顺的一遍"
+        )
     if request["intent_extra"]:
         intent_lines.append(f"- 用户补充：{request['intent_extra']}")
     min_s = _format_number(request["duration_min_s"])
@@ -586,18 +731,21 @@ def _build_edl(
 
     minimum = request["duration_min_s"]
     maximum = request["duration_max_s"]
+    brief: dict[str, Any] = {
+        "claim": label,
+        "intent": list(request["intent"]),
+        "intent_extra": request["intent_extra"],
+        "target_duration_s": _clean_number((minimum + maximum) / 2),
+        "tolerance_s": _clean_number((maximum - minimum) / 2),
+        "title_suggestions": [],
+    }
+    if request.get("preset_key"):
+        brief["preset_key"] = str(request["preset_key"])
     return {
         "label": label,
         "rows": rows,
         "order": order,
-        "brief": {
-            "claim": label,
-            "intent": list(request["intent"]),
-            "intent_extra": request["intent_extra"],
-            "target_duration_s": _clean_number((minimum + maximum) / 2),
-            "tolerance_s": _clean_number((maximum - minimum) / 2),
-            "title_suggestions": [],
-        },
+        "brief": brief,
         "source": "ai_plan_pipeline",
     }
 
@@ -625,8 +773,41 @@ def _topic_cut_name(topic_id: str, index: int) -> str:
     return f"topic-{slug or index}"[:32].rstrip("-")
 
 
+def _preset_cut_name(preset_key: str | None) -> str:
+    if not preset_key:
+        return "ai-plan"
+    slug = _CUT_SLUG_PATTERN.sub("-", str(preset_key).lower().replace("_", "-")).strip("-")
+    return (slug[:32].rstrip("-")) or "ai-plan"
+
+
 def _topic_label(topic: dict[str, Any], index: int) -> str:
     return str(topic.get("name") or topic.get("summary") or f"主题 {index}").strip()
+
+
+def _format_duration_range(min_s: int | float, max_s: int | float) -> str:
+    min_val = float(min_s)
+    max_val = float(max_s)
+    if max_val < 120:
+        return f"{int(round(min_val))}-{int(round(max_val))}s"
+    min_m = _format_number(round(min_val / 60.0, 1))
+    max_m = _format_number(round(max_val / 60.0, 1))
+    return f"{min_m}m" if min_m == max_m else f"{min_m}-{max_m}m"
+
+
+def _plan_short_label(request: dict[str, Any]) -> str:
+    preset = get_cut_scheme_preset(request.get("preset_key"))
+    if preset is not None:
+        return str(preset["short_label"])
+    extra = str(request.get("intent_extra") or "").strip()
+    if extra:
+        return extra[:80]
+    min_s = float(request.get("duration_min_s") or 180)
+    max_s = float(request.get("duration_max_s") or 300)
+    if max_s <= 95:
+        return "1m 爆款切片"
+    if 150 <= min_s <= 210 and 240 <= max_s <= 360:
+        return "默认精选 · 3-5m"
+    return f"AI 精选 · {_format_duration_range(min_s, max_s)}"
 
 
 def _intent_summary(intent: list[str], intent_extra: str) -> str:
@@ -675,10 +856,13 @@ def _progress(
 
 
 __all__ = [
+    "CUT_SCHEME_PRESETS",
     "CutNameConflict",
     "INTENT_PRESETS",
     "PlanPipelineError",
     "generate_plans",
+    "get_cut_scheme_preset",
+    "next_cut_label",
     "next_cut_name",
     "validate_plan_request",
 ]

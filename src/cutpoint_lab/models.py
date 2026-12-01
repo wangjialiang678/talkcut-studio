@@ -28,6 +28,10 @@ class TranscriptSegment:
     text: str = ""
     tokens: list[TranscriptToken] = field(default_factory=list)
     speaker_id: str | None = None
+    explicit_start_floor_ms: int | None = None
+    explicit_end_ceiling_ms: int | None = None
+    deleted_head_start_ms: int | None = None
+    deleted_tail_end_ms: int | None = None
 
     @property
     def valid_tokens(self) -> list[TranscriptToken]:

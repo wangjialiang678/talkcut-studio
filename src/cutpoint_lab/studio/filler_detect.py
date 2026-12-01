@@ -17,6 +17,9 @@ import unicodedata
 from collections.abc import Sequence
 from typing import Any
 
+from ..cutability import DEFAULT_MIN_VALLEY_CONTRAST_DB, evaluate_token_cutability
+from ..features import AudioFrame
+
 
 # 第 1 类：纯语气停顿词
 CORE_FILLER_TOKENS: frozenset[str] = frozenset({"呃", "嗯", "唉", "额", "嗯嗯", "呃呃"})
@@ -269,6 +272,8 @@ def detect(
     allow_full_coverage: bool = False,
     min_audio_cut_ms: int = DEFAULT_MIN_AUDIO_CUT_MS,
     prev_segment_text: str | None = None,
+    frames: Sequence[AudioFrame] | None = None,
+    min_valley_contrast_db: float = DEFAULT_MIN_VALLEY_CONTRAST_DB,
 ) -> list[dict[str, Any]]:
     """按输入 token 原始索引返回全类别口癖/语气词/口吃/垫词/抢改建议。
 
@@ -276,10 +281,10 @@ def detect(
       返回精简 4 字段 `{"start_token", "end_token", "kind", "text"}`，自动合并相邻整 token 区间；
       强黏连词内半字（`is_subtoken=True`）及低置信仅审阅项（`low_confidence=True`）不会进入默认删词建议。
     - `detailed=False, include_safety=True`：
-      在精简区间上保留 `safe_audio_cut`、`cut_mode`、`duration_ms`、`min_audio_cut_ms`（及 `audio_skip_reason`），
+      在精简区间上保留 `safe_audio_cut`、`cut_mode`、`duration_ms`、`min_audio_cut_ms`（及 `audio_skip_reason`、`valley_contrast_db`），
       且不跨安全等级合并，供 Studio 前端「一键剪气口」严格执行 140ms / `text_only` 安全门槛。
     - `detailed=True`：
-      返回完整 5 大类结构化元数据（含 `category`, `safe_audio_cut`, `cut_mode`, `duration_ms`,
+      返回完整 5 大类结构化元数据（含 `category`, `safe_audio_cut`, `cut_mode`, `action`, `duration_ms`,
       `start_ms`, `end_ms`, `reason`, `partial_trim` 等），供多机位声道级微切与字幕净化消费。
     """
     rich = detect_detailed(
@@ -289,6 +294,8 @@ def detect(
         allow_full_coverage=allow_full_coverage,
         min_audio_cut_ms=min_audio_cut_ms,
         prev_segment_text=prev_segment_text,
+        frames=frames,
+        min_valley_contrast_db=min_valley_contrast_db,
     )
     if detailed:
         return rich
@@ -311,11 +318,16 @@ def detect(
                 "text": _join_tokens(texts[s_tok : e_tok + 1]),
                 "safe_audio_cut": bool(item["safe_audio_cut"]),
                 "cut_mode": str(item["cut_mode"]),
+                "action": str(item.get("action") or ("audio_cut" if item["safe_audio_cut"] else "text_only")),
                 "duration_ms": item.get("duration_ms"),
                 "min_audio_cut_ms": threshold_ms,
             }
             if item.get("audio_skip_reason") is not None:
                 entry["audio_skip_reason"] = str(item["audio_skip_reason"])
+            if item.get("valley_contrast_db") is not None:
+                entry["valley_contrast_db"] = float(item["valley_contrast_db"])
+            if item.get("cutability_reason") is not None:
+                entry["cutability_reason"] = str(item["cutability_reason"])
             out.append(entry)
         return out
 
@@ -351,8 +363,10 @@ def detect_detailed(
     allow_full_coverage: bool = False,
     min_audio_cut_ms: int = DEFAULT_MIN_AUDIO_CUT_MS,
     prev_segment_text: str | None = None,
+    frames: Sequence[AudioFrame] | None = None,
+    min_valley_contrast_db: float = DEFAULT_MIN_VALLEY_CONTRAST_DB,
 ) -> list[dict[str, Any]]:
-    """执行完整 5 大类口癖识别并附带 `category` 与 `safe_audio_cut` 安全剪音分级标签。"""
+    """执行完整 5 大类口癖识别并附带 `category`、`safe_audio_cut` 与可选声学谷峰比可切性分级标签。"""
     texts = [_token_text(token) for token in tokens]
     normalized = [
         (index, cleaned)
@@ -383,15 +397,20 @@ def detect_detailed(
     # 合并与去重：整 token 区间按类别与重叠整合；词内半字独立保留避免吞并相邻整词
     merged = _merge_detailed_spans(raw_items, texts)
 
+    # 4b. 确定性后处理：防止删掉中间口癖/残词后左右幸存词拼接成叠词（如「他们[生][这个]他们」）
+    merged = resolve_post_cut_duplicates(tokens, merged)
+
     # 全覆盖保护：若整 token 删除会清空整句全部内容，在未显式允许时退回空列表
     whole_only = [item for item in merged if not item.get("is_subtoken", False)]
     if not allow_full_coverage and _covers_all_tokens(whole_only, len(texts)):
         # 保留非全覆盖的子词项（极罕见），清空全覆盖整词项
         merged = [item for item in merged if item.get("is_subtoken", False)]
 
-    # 5. 安全剪音分级（safe_audio_cut / cut_mode）与时间戳填充
+    # 5. 安全剪音分级（safe_audio_cut / cut_mode / action）与可选声学可切性联动
     enriched: list[dict[str, Any]] = []
     threshold_ms = max(1, int(min_audio_cut_ms))
+    has_frames = bool(frames)
+    token_times = [_token_times_ms(tok) for tok in tokens] if has_frames else []
     for item in merged:
         start_tok = int(item["start_token"])
         end_tok = int(item["end_token"])
@@ -400,10 +419,13 @@ def detect_detailed(
         start_ms, end_ms = _span_time_bounds(tokens, start_tok, end_tok)
         duration_ms = (end_ms - start_ms) if (start_ms is not None and end_ms is not None and end_ms >= start_ms) else None
 
+        valley_contrast_db: float | None = None
+        cutability_reason: str | None = None
+
         if is_subtoken:
             safe_audio_cut = False
             cut_mode = "text_only"
-            skip_reason = "subtoken_adhesion"
+            skip_reason: str | None = "subtoken_adhesion"
         elif is_low_confidence:
             safe_audio_cut = False
             cut_mode = "text_only"
@@ -421,6 +443,43 @@ def detect_detailed(
             cut_mode = "audio_and_text"
             skip_reason = None
 
+        if (
+            has_frames
+            and frames is not None
+            and not is_subtoken
+            and start_ms is not None
+            and end_ms is not None
+            and end_ms > start_ms
+        ):
+            prev_end_ms: int | None = None
+            for idx in range(start_tok - 1, -1, -1):
+                _ps, pe = token_times[idx]
+                if pe is not None:
+                    prev_end_ms = pe
+                    break
+            next_start_ms: int | None = None
+            for idx in range(end_tok + 1, len(token_times)):
+                ns, _ne = token_times[idx]
+                if ns is not None:
+                    next_start_ms = ns
+                    break
+            verdict = evaluate_token_cutability(
+                frames,
+                start_ms,
+                end_ms,
+                prev_end_ms=prev_end_ms,
+                next_start_ms=next_start_ms,
+                min_duration_ms=min(threshold_ms, 120),
+                min_valley_contrast_db=min_valley_contrast_db,
+            )
+            valley_contrast_db = round(float(verdict.valley_contrast_db), 1)
+            cutability_reason = verdict.reason
+            if safe_audio_cut and verdict.mode != "audio_cut":
+                safe_audio_cut = False
+                cut_mode = "text_only"
+                skip_reason = verdict.reason
+
+        action = "audio_cut" if safe_audio_cut else "text_only"
         entry: dict[str, Any] = {
             "start_token": start_tok,
             "end_token": end_tok,
@@ -433,17 +492,306 @@ def detect_detailed(
             "min_audio_cut_ms": threshold_ms,
             "safe_audio_cut": safe_audio_cut,
             "cut_mode": cut_mode,
+            "action": action,
             "is_subtoken": is_subtoken,
             "low_confidence": is_low_confidence,
             "reason": str(item.get("reason") or ""),
         }
         if skip_reason is not None:
             entry["audio_skip_reason"] = skip_reason
+        if valley_contrast_db is not None:
+            entry["valley_contrast_db"] = valley_contrast_db
+        if cutability_reason is not None:
+            entry["cutability_reason"] = cutability_reason
         if item.get("partial_trim"):
             entry["partial_trim"] = item["partial_trim"]
         enriched.append(entry)
 
     return enriched
+
+
+# 删后防叠词（resolve_post_cut_duplicates）专属礼貌/确认复述保护白名单：
+# 避免「谢谢｜呃｜谢谢」「对｜呃｜对」「好好｜呃｜好好」「是｜呃｜是」「行｜呃｜行」等合法复述被向左吸收误删
+_POST_CUT_DUPLICATE_POLITE_WHITELIST: frozenset[str] = frozenset(
+    {
+        "谢", "谢谢", "谢谢大家",
+        "对", "对对", "对呀", "对啊",
+        "好", "好好", "好呀", "好啊",
+        "是", "是是", "是呀", "是啊",
+        "行", "行行", "行呀", "行啊",
+        "慢", "慢慢",
+        "不", "不不",
+        "明白", "收到", "了解",
+    }
+)
+
+
+def _is_protected_post_cut_duplicate(phrase: Sequence[str]) -> bool:
+    """判断删词后左右幸存的相同词组是否属于数字/序数/编号或礼貌复述白名单，绝不向左吸收。"""
+    if not phrase:
+        return False
+    unit = "".join(phrase)
+    if not unit:
+        return False
+    # 1. 纯数字、中文数字（一二三四五六七八九十零两百千万亿等）、序数与日期/编号保护
+    if _is_numeric_or_date_code_token(unit) or all(_is_numeric_or_date_code_token(tok) for tok in phrase):
+        return True
+    stripped_num = unit.replace(".", "").replace("%", "").replace("‰", "")
+    if stripped_num and stripped_num != unit and _is_numeric_or_date_code_token(stripped_num):
+        return True
+    # 2. 礼貌、呼语、确认与强调复述白名单（如 谢谢/对对/好好/是是/行行）
+    if _is_emphatic_or_polite_repeat_unit(unit, phrase):
+        return True
+    if unit in _POST_CUT_DUPLICATE_POLITE_WHITELIST:
+        return True
+    if all(tok in _POST_CUT_DUPLICATE_POLITE_WHITELIST for tok in phrase):
+        return True
+    return False
+
+
+def resolve_post_cut_duplicates(
+    tokens: Sequence[Any],
+    spans: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """确定性后处理：消除「删掉中间口癖/残词后左右幸存词拼接成重复叠词」的假启动碰撞。
+
+    例如「去解决他们[生][这个]他们的一些问题」：
+    删除 `[生][这个]` 后左侧幸存词「他们」与右侧幸存词「他们」归一化相同，
+    自动将待删区间向左扩展吸收早先的假启动副本 `[他们, 生, 这个]`（保留后一个顺畅重说的「他们」），
+    支持单词及连续 2–3 词假启动（`A B + [cut] + A B`），循环迭代至无相邻碰撞。
+    """
+    if not tokens or not spans:
+        return [dict(item) for item in spans]
+
+    texts = [_token_text(tok) for tok in tokens]
+    n_tokens = len(texts)
+    cleaned_words = [_strip_boundary_punctuation(t) for t in texts]
+    norm_keys = [w.lower() for w in cleaned_words]
+
+    passthrough: list[dict[str, Any]] = []
+    whole_raw: list[dict[str, Any]] = []
+    for raw in spans:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        if bool(item.get("is_subtoken", False)) or bool(item.get("low_confidence", False)):
+            passthrough.append(item)
+            continue
+        try:
+            s = int(item["start_token"])
+            e = int(item["end_token"])
+        except (KeyError, TypeError, ValueError):
+            passthrough.append(item)
+            continue
+        if s > e:
+            s, e = e, s
+        if s < 0 or e >= n_tokens:
+            passthrough.append(item)
+            continue
+        item["start_token"] = s
+        item["end_token"] = e
+        whole_raw.append(item)
+
+    if not whole_raw:
+        return [dict(item) for item in spans]
+
+    # 1. 先按起点排序并合并重叠区间（保留非重叠相邻项的原有粒度，仅在发生碰撞时合并受影响连续段）
+    whole_raw.sort(
+        key=lambda sp: (
+            int(sp["start_token"]),
+            int(sp["end_token"]),
+            _KIND_PRIORITY.get(str(sp.get("kind") or ""), 9),
+        )
+    )
+    active: list[dict[str, Any]] = []
+    for item in whole_raw:
+        s = int(item["start_token"])
+        e = int(item["end_token"])
+        if active and s <= int(active[-1]["end_token"]):
+            prev = active[-1]
+            new_e = max(int(prev["end_token"]), e)
+            prev["end_token"] = new_e
+            _refresh_expanded_span(prev, tokens, texts, int(prev["start_token"]), new_e, extra_reason=item.get("reason"))
+        else:
+            active.append(item)
+
+    def _only_soft_punct_between(a_end: int, b_start: int) -> bool:
+        for idx in range(a_end + 1, b_start):
+            if norm_keys[idx]:
+                return False
+            if _has_sentence_end_punctuation(texts[idx]):
+                return False
+        return True
+
+    # 2. 循环检测每个连续删词块删后是否引发左右幸存词叠词碰撞
+    max_ngram = 3
+    changed = True
+    while changed:
+        changed = False
+        removed_set: set[int] = set()
+        for sp in active:
+            for idx in range(int(sp["start_token"]), int(sp["end_token"]) + 1):
+                removed_set.add(idx)
+
+        # 将相邻或仅隔软标点的连续待删 span 归为同一删词块
+        runs: list[tuple[int, int]] = []
+        r_start = 0
+        while r_start < len(active):
+            r_end = r_start
+            while r_end + 1 < len(active) and _only_soft_punct_between(
+                int(active[r_end]["end_token"]),
+                int(active[r_end + 1]["start_token"]),
+            ):
+                r_end += 1
+            runs.append((r_start, r_end))
+            r_start = r_end + 1
+
+        for g_first, g_last in runs:
+            block_lo = int(active[g_first]["start_token"])
+            block_hi = int(active[g_last]["end_token"])
+
+            # 收集块左侧最近的幸存实词（遇另一待删词或强句末标点即止）
+            left_surv: list[tuple[int, str]] = []
+            idx = block_lo - 1
+            while idx >= 0 and len(left_surv) < max_ngram:
+                if idx in removed_set:
+                    break
+                if _has_sentence_end_punctuation(texts[idx]):
+                    break
+                key = norm_keys[idx]
+                if key:
+                    left_surv.append((idx, key))
+                idx -= 1
+            left_surv.reverse()
+
+            if not left_surv:
+                continue
+
+            # 收集块右侧最近的幸存实词（遇另一待删词即止；词间跨强句末标点即止）
+            right_surv: list[tuple[int, str]] = []
+            idx = block_hi + 1
+            while idx < n_tokens and len(right_surv) < max_ngram:
+                if idx in removed_set:
+                    break
+                key = norm_keys[idx]
+                if key:
+                    right_surv.append((idx, key))
+                    if _has_sentence_end_punctuation(texts[idx]):
+                        break
+                elif _has_sentence_end_punctuation(texts[idx]):
+                    break
+                idx += 1
+
+            if not right_surv:
+                continue
+
+            matched_width = 0
+            max_w = min(len(left_surv), len(right_surv), max_ngram)
+            for width in range(max_w, 0, -1):
+                l_slice = left_surv[-width:]
+                r_slice = right_surv[:width]
+                l_keys = [k for _, k in l_slice]
+                if l_keys == [k for _, k in r_slice]:
+                    # 保护：左侧命中词内部不得含强句末标点
+                    if any(_has_sentence_end_punctuation(texts[ti]) for ti, _ in l_slice):
+                        continue
+                    # 保护：数字/序数/编号与礼貌复述词（如「二｜呃｜二｜三｜号」「谢谢｜呃｜谢谢」）绝不向左吸收
+                    if _is_protected_post_cut_duplicate(l_keys):
+                        continue
+                    matched_width = width
+                    break
+
+            if matched_width > 0:
+                new_start = left_surv[-matched_width][0]
+                new_end = block_hi
+                merged_anchor = dict(active[g_first])
+                extra_reasons: list[str] = []
+                for k in range(g_first + 1, g_last + 1):
+                    r = str(active[k].get("reason") or "").strip()
+                    if r:
+                        extra_reasons.append(r)
+                extra_reasons.append("向左吸收删后叠词假启动")
+                _refresh_expanded_span(
+                    merged_anchor,
+                    tokens,
+                    texts,
+                    new_start,
+                    new_end,
+                    extra_reason="; ".join(extra_reasons),
+                )
+                active = active[:g_first] + [merged_anchor] + active[g_last + 1 :]
+                changed = True
+                break
+
+    # 3. 合并最终任何重叠项，并丢弃已被扩展整词区间覆盖的子词/透传项
+    final_whole: list[dict[str, Any]] = []
+    for item in active:
+        s = int(item["start_token"])
+        e = int(item["end_token"])
+        if final_whole and s <= int(final_whole[-1]["end_token"]):
+            prev = final_whole[-1]
+            new_e = max(int(prev["end_token"]), e)
+            _refresh_expanded_span(prev, tokens, texts, int(prev["start_token"]), new_e, extra_reason=item.get("reason"))
+        else:
+            final_whole.append(item)
+
+    occupied: set[int] = set()
+    for sp in final_whole:
+        for idx in range(int(sp["start_token"]), int(sp["end_token"]) + 1):
+            occupied.add(idx)
+
+    kept_passthrough: list[dict[str, Any]] = []
+    for sp in passthrough:
+        try:
+            ps = int(sp["start_token"])
+            pe = int(sp["end_token"])
+        except (KeyError, TypeError, ValueError):
+            kept_passthrough.append(sp)
+            continue
+        if any(idx in occupied for idx in range(min(ps, pe), max(ps, pe) + 1)):
+            continue
+        kept_passthrough.append(sp)
+
+    combined = final_whole + kept_passthrough
+    combined.sort(
+        key=lambda x: (
+            int(x["start_token"]) if isinstance(x.get("start_token"), int) else -1,
+            int(x["end_token"]) if isinstance(x.get("end_token"), int) else -1,
+            1 if x.get("is_subtoken") else 0,
+        )
+    )
+    return combined
+
+
+def _refresh_expanded_span(
+    span: dict[str, Any],
+    tokens: Sequence[Any],
+    texts: Sequence[str],
+    new_start: int,
+    new_end: int,
+    *,
+    extra_reason: Any = None,
+) -> None:
+    """在待删区间合并或向左扩展后同步更新索引、文本、时间戳与原因字段。"""
+    span["start_token"] = int(new_start)
+    span["end_token"] = int(new_end)
+    if "text" in span:
+        span["text"] = _join_tokens(texts[new_start : new_end + 1])
+    if "start_ms" in span or "end_ms" in span or "duration_ms" in span:
+        s_ms, e_ms = _span_time_bounds(tokens, new_start, new_end)
+        if "start_ms" in span:
+            span["start_ms"] = s_ms
+        if "end_ms" in span:
+            span["end_ms"] = e_ms
+        if "duration_ms" in span:
+            span["duration_ms"] = (e_ms - s_ms) if (s_ms is not None and e_ms is not None and e_ms >= s_ms) else None
+    if extra_reason and "reason" in span:
+        cur = str(span.get("reason") or "")
+        for part in str(extra_reason).split("; "):
+            part = part.strip()
+            if part and part not in cur:
+                cur = f"{cur}; {part}" if cur else part
+        span["reason"] = cur
 
 
 def _token_text(token: Any) -> str:

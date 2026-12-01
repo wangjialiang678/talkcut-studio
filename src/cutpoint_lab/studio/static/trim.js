@@ -55,7 +55,30 @@ export function joinTokens(tokens) {
   return out;
 }
 
-export function applyStruck(row, struck, { recordUndo = true, label = "词级编辑" } = {}) {
+const CUT_META_KEYS = [
+  "mode",
+  "cutability_reason",
+  "valley_contrast_db",
+  "snapped_start_ms",
+  "snapped_end_ms",
+];
+
+function copyCutMeta(target, source, keys = CUT_META_KEYS) {
+  if (!source) return target;
+  for (const key of keys) {
+    if (source[key] !== undefined) target[key] = source[key];
+  }
+  return target;
+}
+
+function isUserLockedCut(span) {
+  if (!span) return false;
+  return span.mode === "force_audio_cut"
+    || span.cutability_reason === "user_forced"
+    || span.cutability_reason === "user_subtitle_only";
+}
+
+export function applyStruck(row, struck, { recordUndo = true, label = "词级编辑", suggestedMeta = null } = {}) {
   const count = (row.tokens || []).length;
   const keptIndexes = [];
   for (let i = 0; i < count; i += 1) if (!struck.has(i)) keptIndexes.push(i);
@@ -64,17 +87,53 @@ export function applyStruck(row, struck, { recordUndo = true, label = "词级编
     return false;
   }
   const before = recordUndo ? captureSnapshot([row.id]) : null;
+  const prevExact = new Map();
+  const prevByToken = new Map();
+  for (const oldCut of row.cuts || []) {
+    const s = Number(oldCut?.start_token);
+    const e = Number(oldCut?.end_token);
+    if (!Number.isInteger(s) || !Number.isInteger(e) || s > e) continue;
+    prevExact.set(`${s}:${e}`, oldCut);
+    for (let i = s; i <= e; i += 1) {
+      prevByToken.set(i, oldCut);
+    }
+  }
   const first = keptIndexes[0];
   const last = keptIndexes[keptIndexes.length - 1];
   if (first === 0 && last === count - 1) delete row.trim;
   else row.trim = { start_token: first, end_token: last };
   const cuts = [];
+  const pushRun = (runStart, runEnd) => {
+    const nextCut = { start_token: runStart, end_token: runEnd };
+    const key = `${runStart}:${runEnd}`;
+    if (prevExact.has(key)) {
+      copyCutMeta(nextCut, prevExact.get(key));
+    } else if (suggestedMeta && suggestedMeta.has(key)) {
+      copyCutMeta(nextCut, suggestedMeta.get(key));
+    } else {
+      let lockedSource = null;
+      let sharedSource = null;
+      let allFromSamePrev = true;
+      for (let t = runStart; t <= runEnd; t += 1) {
+        const prev = prevByToken.get(t) || null;
+        if (prev && !lockedSource && isUserLockedCut(prev)) lockedSource = prev;
+        if (t === runStart) sharedSource = prev;
+        else if (prev !== sharedSource) allFromSamePrev = false;
+      }
+      if (lockedSource) {
+        copyCutMeta(nextCut, lockedSource, ["mode", "cutability_reason"]);
+      } else if (allFromSamePrev && sharedSource) {
+        copyCutMeta(nextCut, sharedSource, ["mode", "cutability_reason"]);
+      }
+    }
+    cuts.push(nextCut);
+  };
   let runStart = null;
   for (let i = first; i <= last; i += 1) {
     if (struck.has(i)) {
       if (runStart === null) runStart = i;
     } else if (runStart !== null) {
-      cuts.push({ start_token: runStart, end_token: i - 1 });
+      pushRun(runStart, i - 1);
       runStart = null;
     }
   }
@@ -140,6 +199,7 @@ export function applySuggestedCuts(row, { minAudioCutMs = MIN_AUDIO_CUT_MS } = {
   const suggestions = row.suggested_cuts || [];
   if (!suggestions.length) return 0;
   const struck = struckSet(row);
+  const suggestedMeta = new Map();
   let applied = 0;
   for (const span of suggestions) {
     if (!isSafeAudioCutSuggestion(row, span, minAudioCutMs)) continue;
@@ -147,9 +207,12 @@ export function applySuggestedCuts(row, { minAudioCutMs = MIN_AUDIO_CUT_MS } = {
     for (let i = span.start_token; i <= span.end_token; i += 1) {
       if (!struck.has(i)) { struck.add(i); fresh = true; }
     }
-    if (fresh) applied += 1;
+    if (fresh) {
+      applied += 1;
+      suggestedMeta.set(`${span.start_token}:${span.end_token}`, span);
+    }
   }
-  if (applied && !applyStruck(row, struck, { recordUndo: false })) return 0;
+  if (applied && !applyStruck(row, struck, { recordUndo: false, suggestedMeta })) return 0;
   return applied;
 }
 
