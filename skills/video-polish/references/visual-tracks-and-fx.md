@@ -29,8 +29,12 @@
 - **冲击与呼出卡片组（7 项 + 图解卡，`overlay_alpha`）**：`slam`（4 帧急停冲击大字 + 金色扫光/残影）、`stamp`（倾斜盖章大字）、`equation`（多步推导公式芯片）、`qaCard`（采访提问卡片）、`lowerThird`（嘉宾姓名职务条）、`chapterCard`（章节转场卡）、`dataCounter`（数字滚动 / 前后对比箭头）、`graphicCard`（承接 `video-broll` 的 5 类抽象图解卡）。
 - **镜头与转场组（3 项，`ffmpeg_native`，零浏览器开销）**：`jumpCutZoom`（仅在 `Tier 0 center` 或 `wide` 段按 `cuts_ms` 做 `1.0 ↔ 1.14` 交替推近，**导播特写段自动禁用防裁脸**）、`kenBurns`（静图微推拉）、`transition`（硬切/交叉淡化）。
 
-### 双后端切换与静帧目检门禁
+### 双后端切换、旗舰 `emphasis_presets` 与预演目检门禁
+- **旗舰声明式重点动效（`signature-interview-v1`）**：
+  - `liuqin-hook-burst`：冷开场电光青蓝 `#24CDFB` 大字裂变冲击（1.4–2.0× 常规字号），配 `vad_exempt` 开场 Whoosh；
+  - `gold-seal-slam`：双层细金框急坠盖章大字 + 金光冲击波，配 `vad_exempt` 重低音冲击；
+  - **首镜自适应 S4 胸口真毛玻璃名牌**：贴合人物胸口衣领安全区（绝不与顶部常驻标题混盒挂头顶），配合 FFmpeg 局部模糊底衬 + 透明前景卡片；**正文常规字幕严禁使用 `wordKaraoke` 逐词弹跳**。
 - `backend.preferred: "auto" | "rk" | "hyperframes"`：
   - `rk`：本机 Remotion 透明动效引擎；
-  - `hyperframes`：Apache-2.0 HTML+CSS+GSAP 透明帧渲染后端（4 人及以上团队商用一键切换，零协议顾虑）。
-- 渲染全片前必须先执行 `$PE overlay still <dir>` 为每个动效事件抽取关键帧静帧 PNG 并目检，确认文字完整、对比清晰、未压人脸与平台禁区。
+  - `hyperframes`：Apache-2.0 HTML+CSS+GSAP（内置 Chrome CDP）透明帧渲染后端。
+- 渲染全片前推荐执行 `$PE polish render <dir> --style signature-interview-v1 --preview-window 12 --json` 快速预演并目检关键帧，确认文字完整、对比清晰、未压人脸与平台禁区。

@@ -59,12 +59,15 @@ $PE multicam privacy multicam_plan.json --zone red_01 --status confirmed --actio
 # 4) 人工锁镜覆盖（按 --shot 或 --from-ms/--to-ms，支持 --expect-edit-sha 防并发冲突）
 $PE multicam override multicam_plan.json --shot shot_0002 --cam cam_c --json
 
-# 5) 零 CDN 离线 HTML 审看与切镜页
+# 5) 零 CDN 离线 HTML 审看与切镜页（Gate 1 默认紧凑纯文字，不批量抽 45 张大图）
 $PE multicam review multicam_plan.json --out multicam_review.html --open --json
 
-# 6) 锁死母带音频分段并行渲染 + 可选色彩匹配（off|lut|match）+ 兼容 handoff.json (picture_locked=true)
+# 6) 锁死母带音频分段并行渲染（默认开启 --trim-fillers 5 类声道口癖 RMS 谷底微切，可 --no-trim-fillers 关闭）
 $PE multicam render multicam_plan.json --out final.mp4 --handoff-out handoff.json \
   --color-match off --purpose publish --json
+
+# 6b) 独立快捷命令：对已有 Cut 单独执行声道级口癖微切并输出新 Cut（不覆盖原 Cut）
+$PE multicam trim-fillers <project_id> --cut <cut> --out-cut <new_cut> --json
 
 # 7) 导出堆叠多机位 NLE 工程（OTIO / FCPXML / Premiere xmeml v5 / EDL / 剪映 6.0+）+ compatibility_report.json
 $PE multicam export-nle multicam_plan.json --format all --layout stacked --include-sync-map --json

@@ -1,48 +1,34 @@
 # 当前进展与下一棒起手单 (Current Status)
 
-> **更新时间**：2026-11-30｜**覆盖式文档（常保 ≤1 页）**｜**权威主干基线**：`main @ 46c2fa5`
+> **更新时间**：2026-12-01｜**覆盖式文档（常保 ≤1 页）**｜**权威主干基线**：`main @ 3d94b2d`（`v3.1`，本地与双 GitHub 仓库已同步）
 
 ---
 
-## 一、Sprint 1 已完成交付与实证证据（Wave 0–3 + Codex 两轮封顶终审闭环）
+## 一、Sprint 1–4 已验证交付证据（TalkCut Studio v3.1）
 
-1. **全仓硬门禁全绿（`main @ 46c2fa5`）**：
-   - `uv run scripts/run_tests.py`：**792/792 PASSED**（0 failures, 0 errors，含 Layer 1 AST 零重依赖静态门禁）；
-   - `python3 scripts/sync_skills.py --validate`：**3/3 PASS**；`uv build --wheel` 确认 3 份内置风格包（`dense-knowledge-v2` / `ceibs-cinema-restraint` / `supplier-talking-head-v1`）完整入包。
-2. **Sprint 1 核心能力全量落地**：
-   - **三维正交解耦与最小契约**：新增 `talkcut.style_pack/v1`、`talkcut.analysis_report/v1`、`talkcut.sfx_plan/v2`（兼容 `v1` 上转），落地 `style_pack.py` 热插拔目录扫描（`~/.talkcut/style-packs/`）与单一确定性配置解析器；
-   - **2 处底层执行断层根治**：删除 `orchestrator.py` 平行硬编码侧链，音频终混 100% 收口至 `sfx_engine`（支持分段 BGM、干声窗、`static/sidechain/macro_swell`、`-1.0 dBTP` 硬限幅、IEEE float32 总线与 50/50 零死锁）；`visual_ass/plate.py` 彻底拆开 `scrim_enabled` / `progress_bar_enabled` / `title_appear_section` 并强化 9:16 安全区硬锁与横屏空镜 `y=0.600` 模糊自填充；
-   - **Studio Gate 2 升级与安全边界**：同页集成「带当前人声 5 秒混听 BGM」、单一真源 `compute_bgm_confirm_sha256` 独立锁（换歌不伤文案锁）、5 组人话微调、30s 极速预演、`base_sha256` 乐观并发锁、以及 Studio `--auth-token` / 回环防重绑定 / 媒体目录白名单硬边界（Codex R2 条件性 P0 已闭环）。
-3. **真实素材双风格对比验收通过**：
-   - 15s 实拍口播（`corpus-mono-01`）双风格对比肉眼/人耳一秒可辨：`dense-knowledge-v2`（顶底压暗+进度条+开场顶标，`-16.4 LUFS / -6.4 dBTP`）vs `ceibs-cinema-restraint`（零顶黑+零进度条+正文起显顶标，`-14.4 LUFS / -4.2 dBTP`）；
-   - 换 BGM 重跑仅 **`2.44s`**，100% 命中 `-c:v copy` 快路径，视频码流 MD5 逐字节一致。
-
----
-
-## 二、非阻断边缘 Backlog（Codex R2 后留待用户决策 / 后续迭代）
-
-1. `mixer.py` `clipped_events` 区分「实测零削波」与「解码/测量未完成（返回 `None` + 状态码）」；
-2. 正式渲染与 `--preview-window` 分离 `.state.json` 或按文件锁序列化，消除并发写缓存登记风险；
-3. 跨实例/CLI 同 Cut 渲染互斥由进程内集合升级为目录级锁文件；
-4. `visual_ass/ass_builder.py` 双行字幕超窄安全区输出前像素边界复验 & `light_director.py` 颜色校验对齐六位十六进制正则；
-5. `exporter.js` 同 Cut 并发保存/试听竞态防旧响应回填及前端状态微清理。
+1. **三自研 Skill 全线升级 `v3.1.0` & 分层快测落地**：
+   - `python3 scripts/sync_skills.py --validate` **3/3 PASS**；`uv run scripts/run_tests.py --fast` **540 tests in 14.8s**；Layer 1 99 文件 AST 零重依赖静态门禁 0 违规。
+2. **旗舰访谈体系与声道微切真片闭环**（9:16 & 16:9 双画幅真实访谈切片实测）：
+   - **声道级 5 类全口癖 RMS 谷底微切（`trim-fillers`）**：大树 v5 实测实切 **42 处**声道口癖与卡顿，净压缩 **`-19.34s`**，0 双切闪跳；
+   - **旗舰模板 `signature-interview-v1` + 声明式 `emphasis_presets`**：支持 `liuqin-hook-burst`（青蓝裂变冲击）与 `gold-seal-slam`（双层金框急坠盖章）+ 首镜自适应 S4 胸口真毛玻璃名牌（7/7 Chrome CDP 透明叠层过检）+ 展示字幕精校层（`--subtitle-polish`）+ 无字幕干净底片 `--cover` 三画幅封面；
+   - **广播级音频母带与快路径**：实测 **`-14.4 LUFS / -1.2 dBTP`**（`<= -1.0 dBTP`）+ 分幕 BGM + `macro_swell` + `vad_exempt` 震撼音效 + `1.0s` 片尾气口；换 BGM 命中 `-c:v copy` 秒出；
+   - **生态与工作台升级**：百炼 VLM 迁至 `qwen3.7-flash`（`enable_thinking=False` + 3 级降级链）；Gate 1 默认紧凑纯文字；`pe studio` 免 `state.json` 兼容多机位项目 + Gate 2 可视化选风格与 5 秒带人声混听 BGM。
+3. **Codex v3.1 架构与工作流单轮只读终审完成**：
+   - 完整报告已归档至 [../research/2026-12-01-v3.1-arch-and-workflow-codex-review.md](../research/2026-12-01-v3.1-arch-and-workflow-codex-review.md)（**P0 = 0 / P1 = 12 [代码 10 + 架构 2]**，明确裁决保留四层架构与 3 Skill，不新增第 4 个总路由 Skill）。
 
 ---
 
-## 三、Sprint 2 起手清单（真片闭环 + A/B 盲测 + 素材冷启动）
+## 二、Sprint 5 起手单（按投入产出比 ROI 严格排序）
 
-1. **真实大素材全流程打磨**：以 `$TALKCUT_CORPUS_DIR` 下的 84.9 GB 双机位实录（`corpus-multicam-01`）与两条单机位原片（`corpus-mono-01` / `corpus-mono-02`）跑通端到端真实出片与 7 轨剪映/达芬奇精修链路，实测压降单片人工耗时至 `<= 10–12 分钟`；
-2. **7 张 30 秒手机盲测 A/B 实验卡**（详见 [../design/08-v3-style-decoupling-and-lean-architecture.md](../design/08-v3-style-decoupling-and-lean-architecture.md)）：在固定黄金测试片上逐一拍板 `EXP-01..07`，赢家写回对应风格包；
-3. **个人清权曲库与私房空镜冷启动**：备齐 3–5 首无歌词清权纯器乐 BGM + 10–15 段本土实景空镜入 `~/.talkcut/broll-library/`，消除“0 BGM / 全欧美面孔”缺口。
+1. **ROI #1 · 恢复有效测试门禁 + 收紧微切默认策略（1–2 人日）**：把 Sprint 3 9 条 pytest 视觉用例纳入默认回归；`--fast` 补回 CLI/精校 AST 检查并对零收集报错；收紧 `filler_detect` 中文数字（如 `二｜二｜三｜号`）与实义词（「的话」）保护，RMS 保护窗无解时保留原音不硬切。
+2. **ROI #2 · 对齐 Gate 2 可见文案/字幕/窗口指纹 + Gate 3 绑定成片 SHA（2–4 人日）**：`copy apply` 失效旧 `render_windows` 杜绝「锁 B 渲 A」；S4 `title_lines` 与精校 diff 纳入 Gate 2 哈希；Gate 3 审批导入强制校验成片 SHA 防旧审批写新版。
+3. **ROI #3 · 微切共享帧/采样切表 + 可恢复原子提交 + NLE 同轴（4–7 人日）**：单遍/分批统一帧与采样时钟消除 25/59.94fps 累计音画漂移；先完整产出全部新契约再原子切换，消除中途失败留半套产物与二次误切；`multicam run --export-nle` 消费微切后同轴计划。
+4. **ROI #4 · 收敛 `emphasis_presets` 校验、防叠与 720p 适配、SFX 峰点对齐（2–4 人日）**：入口拦 `duration_s: null` 与未知 preset ID；传 `multicam_plan` 给 `overlay_bridge`、消开场 `slam` 与 S4 450ms 重叠、720p 下自适应 S4 宽度；对齐金框落点与 SFX 峰点。
+5. **ROI #5 · Studio 统一 Cut 与 4 Gate 状态总览 + 过期 B-roll 拦截（2–4 人日）**：统一单机/多机位 Cut 寻址与目录级并发锁；Polish 强校验 `broll_plan.handoff_sha256` 拦截微切后过期空镜；持续拆分 `orchestrator.py`（滤镜图/QC/快照）与 `server.py`（异步任务执行）。
 
 ---
 
-## 四、历史对话溯源指针
+## 三、Layer 4 原对话溯源
 
-| 对话主题 | 会话 ID | 归档状态 | 核心产出归宿 |
-|---|---|---|---|
-| 早期剪辑 Skill 与本地素材摸底（对话 0） | `18f6a4c2-1d87-4e42-99d9-44796dfcb69e` | 已归档 | 已被 v2.0 底座取代 |
-| TalkCut Studio v2.0 重构与交付（对话 1） | `ebe675a9-79e5-4608-9001-7e9356992fa4` | 已归档 | `docs/design/01..06`、主仓基线 |
-| 三机位播客自动导播开发与真片验收（对话 2） | `bc508bfc-ac28-4876-808c-939d0c72b674` | 已归档 | `main @ d09eb6f`、`docs/design/07-*.md` |
-| 标杆/外包拆片、双引擎实测与 v3 决策（对话 3） | `9e9bb021-b32a-4f32-8398-278b69ecf683` | 已归档 | `video-analyze` v1.1、`docs/design/08-*.md`、4 篇调研 |
-| 微信视频号按账号批量采集调研（对话 4） | `08421547-b5d9-4234-925d-0acb35ec5555` | **保留活跃** | `docs/research/2026-11-30-wechat-channels-batch-download.md` |
+- **主控总装会话**：[Sprint 1–4 合流、真片打磨与 v3.1 终审](conversation://f52ead8d-3be3-438b-93db-1fb890b7a6b8) — 完成 Wave 0 文档合流、Sprint 1–4 全部核心功能落地与双仓库同步、大树 9:16/16:9 真片全流程验证、Codex v3.1 架构终审及 v3.1 Skill 与四层交棒蒸馏。
+- **保留活跃调研会话**：`08421547-b5d9-4234-925d-0acb35ec5555`（微信视频号按账号批量下载调研，独立演进）。

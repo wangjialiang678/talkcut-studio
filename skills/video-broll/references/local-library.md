@@ -8,7 +8,7 @@
 2. **`ffprobe` 技术元数据提取**：自动检查 `rotate` / `side_data_list[].rotation` 纠正 iPhone 竖拍真实宽高；标记 HLG/PQ 素材 `needs_tonemap=1`；过滤 `< 800ms` 坏片段。
 3. **3 帧抽取与 3×1 精灵图**：在 `15% / 50% / 85%` 处快抽 3 帧拼为单张 `_strip.jpg`（含角标），只传 1 张图给 VLM 即可看清动作起承转合，Token 成本省 60%。
 4. **双模 VLM 自动打标**：
-   - `--vlm cloud`（默认）：阿里云百炼 `qwen-vl-plus`（只发 Base64 拼图，绝不上传原视频）；
+   - `--vlm cloud`（默认）：阿里云百炼 **`qwen3.7-flash`**（强制 `enable_thinking=False`，只发 Base64 拼图绝不上传原视频），遇 HTTP `403/404` 自动按 **`qwen3.7-flash → qwen3.5-flash → qwen3-vl-plus`** 3 级降级；
    - `--vlm mlx`：Apple Silicon 零上传离线 `mlx-vlm`（`Qwen2.5-VL-7B-Instruct-4bit`，自动注 `HF_ENDPOINT` 国内镜像）；
    - `--vlm ollama`：直连本机 `127.0.0.1:11434`（适合 Intel Mac）；
    - `--vlm none`：仅用路径与文件名分词入库，事后可随时 `$PE broll-lib tag --missing` 补打。

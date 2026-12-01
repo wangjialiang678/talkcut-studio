@@ -34,3 +34,47 @@
 - **实证现象**：多段 BGM 拼接叠加 SFX 时，若中间总线仍以 16-bit 整型 `pcm_s16le` 落盘，峰值超过 `0 dBFS` 在进入终级 `alimiter` 前即发生不可逆硬削波；同时不同采样率短曲循环拼接易产生微小时钟漂移，导致干声窗切点偏位或衔接咔嗒声。
 - **根因**：16-bit 整型无头部余量（headroom），且异构采样率短曲在分段滤镜里累积舍入误差。
 - **规避解法**：全音频内部总线统一改用 IEEE float32（`pcm_f32le`）保留无限动态余量至终级限幅器，全输入强制归一化至统一 **48 kHz** 时钟，并用逐样本精度 `aeval` 实施干声窗静音掩码。
+
+## 8. FFmpeg 9.1 `-/filter_complex` 兼容与 macOS Homebrew 默认版缺 `libass` 坑
+- **实证现象**：升级 FFmpeg 9.1 后部分旧式 `filter_complex` 脚本参数写法行为变化；同时 macOS 默认 `brew install ffmpeg` 未编入 `libass`，导致 ASS 字幕硬烧静默跳过。
+- **规避解法**：统一规范 `-filter_complex_script` 传参；macOS 统一安装 `brew install ffmpeg-full` 并将 `/opt/homebrew/opt/ffmpeg-full/bin` 前置至 `PATH`，在 `pe doctor` 中显式核验 `libass` 滤镜。
+
+## 9. 阿里云百炼 `qwen-vl-plus` 停服/限流与思考模型输出非 JSON 坑
+- **实证现象**：空镜 VLM 打标默认调用旧 `qwen-vl-plus` 时频繁报错；切到新一代 `qwen3.7-flash` 若未关闭思考模式，会输出冗长思考过程拖慢耗时并破坏 JSON 解析。
+- **规避解法**：云端 VLM 默认切换至 **`qwen3.7-flash`**，强制传 `enable_thinking=False`，并配置 3 级降级链 **`qwen3.7-flash → qwen3.5-flash → qwen3-vl-plus`**（遇 403/404 自动切换）。
+
+## 10. 59.94fps 非帧对齐硬切引发“双切闪跳”坑
+- **实证现象**：59.94fps 多机位实拍在毫秒级粗切时，相邻切点与物理帧边界存在半帧误差，叠加虚拟缩放后出现 1–2 帧画面闪跳。
+- **规避解法**：启用物理多机位脚架锁画幅（零虚拟缩放）并将切点严格吸附至目标帧率 PTS 网格，彻底消灭双切闪跳（大树 v5 实测 0 闪跳）。
+
+## 11. 顶部章节进度条误套竖屏右侧 `x_max=0.85` 导致整体偏左坑
+- **实证现象**：将 9:16 竖屏右侧互动栏安全边界（`x_max=0.85`，本意仅针对中下部 `y ∈ [760, 1630]` 互动按钮区）全局套用到顶部章节进度条，导致顶部进度条明显左偏不对称。
+- **规避解法**：顶部区域（`y < 360`）与右侧互动栏垂直区间解耦，顶部进度条按左右对称边距布局，仅对中下部字幕与卡片施加 `x_max=0.85` 约束。
+
+## 12. `picture_locked` 护栏误压制显式传入的 9:16 `--camera-plan` 坑
+- **实证现象**：物理多机位横屏成片带 `picture_locked=true` 防自动二次裁切，但当用户明确要把该横片做 9:16 竖屏并显式传入 `--camera-plan` 时，护栏误将其一并压制。
+- **规避解法**：`picture_locked=true` 仅抑制自动生成的虚拟跳切推近与隐式裁切，显式传入 `--camera-plan` 时放行并与脚架锁画幅安全共存。
+
+## 13. Gate 2 修改屏幕文案后残留旧 `highlights` 导致高亮错位坑
+- **实证现象**：用户在 Gate 2 `画面文字编订.md` 修改了动效卡片或金句文字，若沿用旧的关键词 `highlights` 数组，会导致高亮词匹配失败或落到错误字符上。
+- **规避解法**：`copy_sheet.py` 应用修改时自动检测文案变化并重新计算失效 `highlights`；同时注意需同步失效旧 `render_windows` 缓存（Sprint 5 彻底闭环）。
+
+## 14. 音频规划器 VAD 误压制开场 Whoosh 与金框盖章震撼音效坑
+- **实证现象**：常规抗噪规则在人声活跃期自动压低或丢弃 SFX，导致冷开场甩镜 Whoosh（提前硬切 `-150~-190ms` 重叠句尾人声）与 `gold-seal-slam` 盖章重击被误杀或压得听不见。
+- **规避解法**：在 `sfx_engine/planner.py` 为开场转场与旗舰 `emphasis_presets` 冲击事件显式标注 `vad_exempt=True`，豁免常规人声期抑制。
+
+## 15. `HTTP/1.0` 简易文件服务无 `Cache-Control: no-cache` 致浏览器看不到新渲染成片坑
+- **实证现象**：覆盖渲染同名 `final.mp4` 后，在旧 `HTTP/1.0` 本地静态服务下刷新审片页，浏览器仍强缓存旧视频流，误以为改动没生效。
+- **规避解法**：审片服务统一走 `HTTP/1.1`（支持 `Range` 拖动）并显式下发 `Cache-Control: no-cache, no-store`，或直接经 `pe studio` 预览。
+
+## 16. `~/.talkcut/brands/default.json` 旧字段覆盖风格包字号并泄露占位名坑
+- **实证现象**：早期生成的全局 `brands/default.json` 带有硬编码小字号与默认占位人名，在配置合并时反向覆盖了新风格包的排版字号或把占位名带进封面/名牌。
+- **规避解法**：明确 Brand 仅覆盖身份/色板/字体/水印，排版字号由 Style Pack 优先主导；定期用 `pe brand audit` 清理空占位身份字段。
+
+## 17. `trim-fillers` 收缩时间轴后旧 B-roll / BGM 锚点整体偏移坑
+- **实证现象**：声道级微切（如实切 42 处口癖净缩 `-19.34s`）后，视频总时长与所有词级时间戳前移；若下游仍读取微切前生成的 `broll_plan.json` 或分幕 BGM 时间点，空镜会严重抢拍错位。
+- **规避解法**：`trim-fillers` 必须前置在 `video-broll` 与 `video-polish` 之前执行；时间轴变更后强制基于新 `handoff.json` 重新规划并校验 `handoff_sha256`。
+
+## 18. `unittest discover` 静默漏收 pytest 顶层测试函数坑
+- **实证现象**：主测试入口 `scripts/run_tests.py` 使用 `unittest discover`，不会收集非 `unittest.TestCase` 子类的纯 `pytest` 顶层 `def test_*` 函数（导致 Sprint 3 视觉对齐的 9 条用例在全量跑中静默收集为 0 条）。
+- **规避解法**：所有入仓测试统一继承 `unittest.TestCase`（或在 `run_tests.py` 显式校验零收集即失败），严禁混写裸 pytest 函数造成假绿。
