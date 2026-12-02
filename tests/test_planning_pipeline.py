@@ -121,7 +121,7 @@ class PlanningPipelineTests(unittest.TestCase):
                             }
                         ]
                     }
-                ids = re.findall(r"\[(s\d+)\]", user)
+                ids = re.findall(r"\[(s\d+)(?:\s*\|[^\]]*)?\]", user)
                 # 现协议：drop 为纯 id 字符串列表（回归防护：管线解析曾只认 dict、
                 # 把字符串静默跳过导致全保留）
                 return {
@@ -143,7 +143,7 @@ class PlanningPipelineTests(unittest.TestCase):
             )
             first_edl = sink.project.read_edl("ai-plan")
             self.assertEqual(first_edl["label"], "只保留 AI 教育")
-            self.assertEqual(first_edl["order"], ["s2", "s1", "s2"])
+            self.assertEqual(first_edl["order"], ["s2", "s1"])
             self.assertEqual(
                 first_edl["brief"],
                 {
@@ -153,6 +153,14 @@ class PlanningPipelineTests(unittest.TestCase):
                     "target_duration_s": 240,
                     "tolerance_s": 60,
                     "title_suggestions": [],
+                    "budget": {
+                        "tightness": "standard",
+                        "source_ms": 4000,
+                        "limit_ms": 300000,
+                        "before_ms": 2000,
+                        "after_ms": 2000,
+                        "trimmed_ids": [],
+                    },
                 },
             )
             self.assertFalse(sink.project.content_map_path.exists())
@@ -237,7 +245,7 @@ class PlanningPipelineTests(unittest.TestCase):
             self.assertEqual(sink.project.read_edl("topic-t2")["label"], "主题二")
             self.assertEqual(
                 sink.project.read_edl("topic-t1")["order"],
-                ["s1", "s1", "s2"],
+                ["s1", "s2"],
             )
             self.assertEqual(
                 {event["stage"] for event in events},
@@ -312,7 +320,7 @@ class PlanningPipelineTests(unittest.TestCase):
                 return {
                     "drop": [
                         {
-                            "id": re.findall(r"\[(s\d+)\]", user)[-1],
+                            "id": re.findall(r"\[(s\d+)(?:\s*\|[^\]]*)?\]", user)[-1],
                             "reason": "重复",
                         }
                     ],
@@ -383,7 +391,7 @@ class PlanningPipelineTests(unittest.TestCase):
                     if "[t1]" in user:
                         raise RuntimeError("quotes unavailable")
                     return {"candidates": []}
-                if "[s3]" in user:
+                if "[s3 | " in user:
                     raise RuntimeError("selection unavailable")
                 return {
                     "drop": [],

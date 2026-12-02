@@ -1,10 +1,10 @@
-"""声学可切性门控（Layer 1 纯标准库）。
+from __future__ import annotations
+
+__doc__ = """声学可切性门控（Layer 1 纯标准库）。
 
 基于 10–20ms RMS 能量包络判定句内口癖是否具备物理硬切条件（双侧能量谷峰比 + 最小时长 + 底噪参考），
 防止对强连读无谷底虚词（如「我们今天呢」中的「呢」）强行硬切造成吃字或声调断崖。
 """
-
-from __future__ import annotations
 
 import bisect
 import math
@@ -16,6 +16,7 @@ from .features import AudioFrame
 
 
 DEFAULT_MIN_DURATION_MS = 120
+MIN_SAFE_CUT_MS = 80
 DEFAULT_MIN_VALLEY_CONTRAST_DB = 12.0
 DEFAULT_SEARCH_WINDOW_MS = 60
 DEFAULT_NOISE_FLOOR_MARGIN_DB = 8.0
@@ -24,6 +25,22 @@ _ABSOLUTE_SILENCE_DB = -45.0
 _QUIET_PAUSE_CEILING_DB = -32.0
 _VALLEY_FLAT_TOLERANCE_DB = 1.5
 _NEIGHBOR_PEAK_WINDOW_MS = 200
+
+
+def clamp_cut_to_neighbors(
+    start_ms: int,
+    end_ms: int,
+    left_end_ms: int | None,
+    right_start_ms: int | None,
+    *,
+    min_safe_ms: int = MIN_SAFE_CUT_MS,
+) -> tuple[int, int] | None:
+    """夹紧删切区间以保住原始邻词，过短或倒挂时跳过切音。"""
+    if left_end_ms is not None:
+        start_ms = max(start_ms, left_end_ms)
+    if right_start_ms is not None:
+        end_ms = min(end_ms, right_start_ms)
+    return (start_ms, end_ms) if end_ms - start_ms >= min_safe_ms else None
 
 
 @dataclass(frozen=True)
@@ -427,9 +444,18 @@ def _evaluate_with_index(
             snapped_end_ms=end_ms,
         )
 
-    if left_ok and right_ok:
-        if snapped_end <= snapped_start:
-            snapped_start, snapped_end = start_ms, end_ms
+    invaded_neighbor = (
+        (prev_end_ms is not None and snapped_start < prev_end_ms)
+        or (next_start_ms is not None and snapped_end > next_start_ms)
+    )
+    guarded = clamp_cut_to_neighbors(
+        snapped_start,
+        snapped_end,
+        prev_end_ms,
+        next_start_ms,
+        min_safe_ms=MIN_SAFE_CUT_MS if invaded_neighbor else 1,
+    )
+    if left_ok and right_ok and guarded is not None:
         return CutabilityVerdict(
             mode="audio_cut",
             reason="clear_valley",
@@ -437,13 +463,13 @@ def _evaluate_with_index(
             left_contrast_db=left_contrast_db,
             right_contrast_db=right_contrast_db,
             valley_contrast_db=valley_contrast_db,
-            snapped_start_ms=snapped_start,
-            snapped_end_ms=snapped_end,
+            snapped_start_ms=guarded[0],
+            snapped_end_ms=guarded[1],
         )
 
     return CutabilityVerdict(
         mode="subtitle_only",
-        reason="coarticulated_no_valley",
+        reason="too_short" if left_ok and right_ok else "coarticulated_no_valley",
         duration_ms=duration_ms,
         left_contrast_db=left_contrast_db,
         right_contrast_db=right_contrast_db,

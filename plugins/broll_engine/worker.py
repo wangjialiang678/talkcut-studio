@@ -68,12 +68,30 @@ def _handle_stock_search(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
 
 def _handle_vlm_tag(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     image_path = str(req.get("image_path") or "").strip()
-    if not image_path:
+    segment_images = req.get("segment_image_paths")
+    if segment_images is not None and (
+        image_path or not isinstance(segment_images, list) or not segment_images
+        or not all(isinstance(path, str) and path.strip() for path in segment_images)
+    ):
+        return 2, {"ok": False, "error": {
+            "code": "BAD_ARGS", "message": "segment_image_paths 必须是非空路径列表，且独立于 image_path",
+        }}
+    if not image_path and segment_images is None:
         return 2, {"ok": False, "error": {"code": "BAD_ARGS", "message": "缺少 image_path"}}
     mode = str(req.get("mode") or "cloud")
     model = req.get("model")
     orientation = str(req.get("orientation") or "portrait")
     _emit_progress(25, "vlm_tag", f"启动 VLM ({mode}) 打标")
+    if segment_images is not None:
+        try:
+            client = DualModeVlmClient(mode=mode, model=model)
+            segments = [client.tag_segment_strip(path) for path in segment_images]
+        except (RuntimeError, ValueError, OSError) as exc:
+            code = 11 if "DASHSCOPE_API_KEY" in str(exc) else 20
+            return code, {"ok": False, "error": {"code": "VLM_ERROR", "message": "VLM 分段打标失败"}}
+        _emit_progress(100, "done", f"VLM 分段打标完成，共 {len(segments)} 段")
+        return 0, {"ok": True, "mode": mode, "segments": segments}
+
     client = DualModeVlmClient(mode=mode, model=model)
     try:
         tags = client.tag_strip_image(image_path, orientation=orientation)

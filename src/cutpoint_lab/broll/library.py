@@ -99,6 +99,20 @@ CREATE TABLE IF NOT EXISTS asset_paths (
 
 CREATE INDEX IF NOT EXISTS idx_asset_paths_sha ON asset_paths(sha256);
 
+CREATE TABLE IF NOT EXISTS asset_segments (
+    segment_id                TEXT PRIMARY KEY,
+    asset_sha256              TEXT NOT NULL REFERENCES assets(sha256) ON DELETE CASCADE,
+    start_ms                  INTEGER NOT NULL CHECK (start_ms >= 0),
+    end_ms                    INTEGER NOT NULL CHECK (end_ms > start_ms),
+    scene_type                TEXT NOT NULL CHECK (scene_type IN ('static_same_shot', 'multi_scene_progression')),
+    reusable_as_distinct_shot INTEGER NOT NULL CHECK (reusable_as_distinct_shot IN (0, 1)),
+    visual_summary_zh         TEXT NOT NULL,
+    tags_zh_json              TEXT NOT NULL,
+    tagged_at                 TEXT NOT NULL,
+    tag_model                 TEXT NOT NULL,
+    UNIQUE (asset_sha256, start_ms)
+);
+
 CREATE TABLE IF NOT EXISTS usage_history (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     sha256      TEXT NOT NULL REFERENCES assets(sha256) ON DELETE CASCADE,
@@ -480,6 +494,7 @@ def extract_three_frame_strip(
     sha256: str,
     thumbs_root: Path,
     meta: MediaMeta,
+    window_ms: tuple[int, int] | None = None,
 ) -> Path:
     """在 15%/50%/85% 处抽 3 帧并水平拼装为 3×1 精灵图（纯 FFmpeg，Layer 1 零重依赖）。"""
 
@@ -519,9 +534,11 @@ def extract_three_frame_strip(
             shutil.copyfile(first_frame, bucket / f"{prefix}_{pct}.jpg")
         frame_paths = [bucket / f"{prefix}_{pct}.jpg" for pct in pcts]
     else:
-        dur_s = max(0.2, meta.duration_ms / 1000.0)
+        start_ms, end_ms = window_ms or (0, meta.duration_ms)
+        start_s = start_ms / 1000.0
+        dur_s = max(0.2, (end_ms - start_ms) / 1000.0)
         for pct in pcts:
-            seek_s = max(0.0, min(dur_s - 0.05, dur_s * (pct / 100.0)))
+            seek_s = start_s + min(dur_s - 0.05, dur_s * (pct / 100.0))
             out_jpg = bucket / f"{prefix}_{pct}.jpg"
             proc = subprocess.run(
                 [
@@ -547,7 +564,7 @@ def extract_three_frame_strip(
                 check=False,
             )
             if proc.returncode != 0 or not out_jpg.is_file() or out_jpg.stat().st_size == 0:
-                # 极短视频回退至第 1 帧
+                # 抽帧失败时回退至当前窗首帧
                 subprocess.run(
                     [
                         ffmpeg_bin,
@@ -555,6 +572,8 @@ def extract_three_frame_strip(
                         "-loglevel",
                         "error",
                         "-y",
+                        "-ss",
+                        f"{start_s:.3f}",
                         "-i",
                         str(src_path),
                         "-frames:v",
@@ -615,6 +634,17 @@ def extract_three_frame_strip(
         timeout=30,
     )
     return strip_path
+
+
+def video_segment_windows(duration_ms: int) -> list[tuple[int, int]]:
+    """按原片时间划分 10 秒观察窗，少于 3 秒的尾窗并入前窗。"""
+
+    if duration_ms < 14_000:
+        return [(0, duration_ms)] if duration_ms > 0 else []
+    boundaries = list(range(0, duration_ms, 10_000))
+    if duration_ms - boundaries[-1] < 3_000:
+        boundaries.pop()
+    return list(zip(boundaries, [*boundaries[1:], duration_ms]))
 
 
 # ============ 标签清洗与无 VLM 启发式分词 ============
@@ -1234,13 +1264,22 @@ class BrollLibrary:
             ),
         )
 
-        # 刷新 FTS5 索引（先删旧行再插，保证双列分词最新）
+        self._refresh_asset_fts(conn, sha256)
+
+    @staticmethod
+    def _refresh_asset_fts(conn: sqlite3.Connection, sha256: str) -> None:
         row = conn.execute(
             "SELECT desc_zh, desc_en, tags_zh_json, tags_en_json, user_notes FROM assets WHERE sha256 = ?",
             (sha256,),
         ).fetchone()
         if row is not None:
-            zh_tok = tokenize_zh_for_fts(row["desc_zh"], json.loads(row["tags_zh_json"] or "[]"))
+            zh_tokens = [tokenize_zh_for_fts(row["desc_zh"], json.loads(row["tags_zh_json"] or "[]"))]
+            for segment in conn.execute(
+                "SELECT visual_summary_zh, tags_zh_json FROM asset_segments WHERE asset_sha256 = ?",
+                (sha256,),
+            ):
+                zh_tokens.append(tokenize_zh_for_fts(segment["visual_summary_zh"], json.loads(segment["tags_zh_json"])))
+            zh_tok = " ".join(dict.fromkeys(" ".join(zh_tokens).split()))
             en_tok = tokenize_en_for_fts(row["desc_en"], json.loads(row["tags_en_json"] or "[]"))
             conn.execute("DELETE FROM assets_fts WHERE sha256 = ?", (sha256,))
             conn.execute(
@@ -1254,6 +1293,7 @@ class BrollLibrary:
         *,
         mount_id: str | None = None,
         tagger: Callable[[Path, MediaMeta, Path], Mapping[str, Any]] | None = None,
+        segment_tagger: Callable[[Sequence[Path], MediaMeta, Path], Sequence[Mapping[str, Any]]] | None = None,
         prober: Callable[[Path], MediaMeta] | None = None,
         thumb_extractor: Callable[[Path, str, Path, MediaMeta], Path] | None = None,
         concurrency: int = 4,
@@ -1294,9 +1334,15 @@ class BrollLibrary:
                     (resolved_mount,),
                 ).fetchall()
             }
-            known_shas: set[str] = {
-                str(row["sha256"]) for row in conn.execute("SELECT sha256 FROM assets").fetchall()
+            known_tags = {
+                row["sha256"]: row["tag_status"] for row in conn.execute("SELECT sha256, tag_status FROM assets")
             }
+            pending_segments = {
+                row["sha256"] for row in conn.execute(
+                    """SELECT sha256 FROM assets a WHERE media_type = 'video'
+                       AND NOT EXISTS (SELECT 1 FROM asset_segments s WHERE s.asset_sha256 = a.sha256)"""
+                )
+            } if segment_tagger is not None else set()
 
         # Stage 1: O(1) 跳过 + 流式 SHA-256 去重
         to_process: list[tuple[Path, str, str, int, int]] = []
@@ -1312,8 +1358,8 @@ class BrollLibrary:
                 continue
 
             if not rescan and rel in known_paths:
-                prev_size, prev_mtime, _ = known_paths[rel]
-                if prev_size == st.st_size and prev_mtime == st.st_mtime_ns:
+                prev_size, prev_mtime, prev_sha = known_paths[rel]
+                if prev_size == st.st_size and prev_mtime == st.st_mtime_ns and prev_sha not in pending_segments:
                     summary.skipped_unchanged += 1
                     continue
 
@@ -1323,7 +1369,7 @@ class BrollLibrary:
                 summary.failed.append({"path": rel, "stage": "hash", "error": str(exc)})
                 continue
 
-            if (sha in known_shas or sha in batch_seen_shas) and not rescan:
+            if sha in batch_seen_shas or (sha in known_tags and sha not in pending_segments and not rescan):
                 alias_only.append((sha, rel, st.st_size, st.st_mtime_ns))
                 summary.deduplicated_aliases += 1
                 continue
@@ -1344,16 +1390,54 @@ class BrollLibrary:
             except ValueError:
                 thumb_rel = strip_path.name
 
-            if tagger is not None:
+            backfill = sha in pending_segments and not rescan
+            if backfill and (tagger is None or known_tags[sha] in {"vlm_cloud", "vlm_local"}):
+                tags = None
+            elif tagger is not None:
                 try:
                     raw_tags = tagger(strip_path, meta, fpath)
                     tags = sanitize_vlm_tags(raw_tags)
                 except Exception as exc:
-                    tags = extract_heuristic_tags(rel, meta)
-                    tags["tag_status"] = "failed"
-                    tags["tag_error"] = str(exc)
+                    tags = None if backfill else extract_heuristic_tags(rel, meta)
+                    if tags is not None:
+                        tags["tag_status"] = "failed"
+                        tags["tag_error"] = str(exc)
             else:
                 tags = extract_heuristic_tags(rel, meta)
+
+            segment_rows = []
+            segment_failed = False
+            if segment_tagger is not None and meta.media_type == "video":
+                windows = video_segment_windows(meta.duration_ms)
+                try:
+                    with tempfile.TemporaryDirectory(prefix="broll-segments-") as temp:
+                        strips = [strip_path] if len(windows) == 1 else [
+                            extract_three_frame_strip(
+                                fpath, sha256=sha, thumbs_root=Path(temp) / str(start),
+                                meta=meta, window_ms=(start, end),
+                            )
+                            for start, end in windows
+                        ]
+                        annotations = list(segment_tagger(strips, meta, fpath))
+                    for (start, end), annotation in zip(windows, annotations, strict=True):
+                        scene = annotation["scene_type"]
+                        reusable = annotation["reusable_as_distinct_shot"]
+                        visual = annotation["visual_summary_zh"]
+                        keywords = annotation["tags_zh"]
+                        model = annotation["tag_model"]
+                        if (scene not in {"static_same_shot", "multi_scene_progression"}
+                                or type(reusable) is not bool or not isinstance(visual, str) or not visual.strip()
+                                or not isinstance(keywords, list) or not all(isinstance(t, str) for t in keywords)
+                                or not isinstance(model, str) or not model.strip()):
+                            raise ValueError("无效的分段标注")
+                        segment_rows.append((
+                            f"{sha}:{start}-{end}", sha, start, end, scene,
+                            int(reusable and scene == "multi_scene_progression"), visual.strip(),
+                            json.dumps(keywords, ensure_ascii=False), model,
+                        ))
+                except Exception:
+                    segment_failed = True
+                    segment_rows.clear()
 
             return {
                 "status": "ok",
@@ -1364,6 +1448,8 @@ class BrollLibrary:
                 "meta": meta,
                 "thumb_rel": thumb_rel,
                 "tags": tags,
+                "segments": segment_rows,
+                "segment_failed": segment_failed,
             }
 
         workers = max(1, int(concurrency))
@@ -1390,15 +1476,30 @@ class BrollLibrary:
                 if res["status"] == "too_short":
                     summary.rejected_too_short += 1
                     continue
-                self._upsert_asset_conn(
-                    conn,
-                    sha256=res["sha"],
-                    meta=res["meta"],
-                    source_type=source_type,
-                    thumb_strip_rel=res["thumb_rel"],
-                    tags=res["tags"],
-                    now=now,
-                )
+                if res["tags"] is not None:
+                    self._upsert_asset_conn(
+                        conn,
+                        sha256=res["sha"],
+                        meta=res["meta"],
+                        source_type=source_type,
+                        thumb_strip_rel=res["thumb_rel"],
+                        tags=res["tags"],
+                        now=now,
+                    )
+                elif conn.execute("SELECT 1 FROM assets WHERE sha256 = ?", (res["sha"],)).fetchone() is None:
+                    continue  # 扫描期间被清理，交给下次扫描重新建档
+                if res["segments"]:
+                    conn.execute("DELETE FROM asset_segments WHERE asset_sha256 = ?", (res["sha"],))
+                    conn.executemany(
+                        """INSERT INTO asset_segments (
+                            segment_id, asset_sha256, start_ms, end_ms, scene_type,
+                            reusable_as_distinct_shot, visual_summary_zh, tags_zh_json, tag_model, tagged_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        ((*row, now) for row in res["segments"]),
+                    )
+                    self._refresh_asset_fts(conn, res["sha"])
+                if res["segment_failed"]:
+                    summary.failed.append({"path": res["rel"], "stage": "segments", "error": "分段打标失败，可重扫"})
                 conn.execute(
                     """
                     INSERT INTO asset_paths (sha256, mount_id, rel_path, file_size, mtime_ns)
@@ -1469,6 +1570,7 @@ class BrollLibrary:
         preferred_moods: Sequence[str] = (),
         preferred_tone: str | None = None,
         limit: int = 10,
+        context_summary: str | None = None,
     ) -> list[dict[str, Any]]:
         """SQLite FTS5 中文 2-gram + 英文混合检索，结合硬过滤与 0–100 综合重排打分。"""
 
@@ -1537,6 +1639,7 @@ class BrollLibrary:
             # 预取所有命中素材的在线物理路径
             shas = [r["sha256"] for r in rows]
             paths_by_sha: dict[str, tuple[str, str]] = {}
+            segments_by_sha: dict[str, list[dict[str, Any]]] = {}
             if shas:
                 sha_ph = ",".join("?" for _ in shas)
                 path_rows = conn.execute(
@@ -1554,6 +1657,23 @@ class BrollLibrary:
                     if sha not in paths_by_sha:
                         full = str(Path(pr["root_path"]) / pr["rel_path"])
                         paths_by_sha[sha] = (pr["mount_id"], full)
+                query_terms = set(tokenize_zh_for_fts(query).split())
+                context_terms = set(tokenize_zh_for_fts(context_summary or "").split())
+                for row in conn.execute(
+                    f"SELECT * FROM asset_segments WHERE asset_sha256 IN ({sha_ph}) ORDER BY start_ms",
+                    shas,
+                ):
+                    segment = dict(row)
+                    tags = json.loads(segment.pop("tags_zh_json"))
+                    terms = set(tokenize_zh_for_fts(segment["visual_summary_zh"], tags).split())
+                    segment["tags_zh"] = tags
+                    segment["reusable_as_distinct_shot"] = bool(segment["reusable_as_distinct_shot"])
+                    segment["query_matches"] = len(terms & query_terms)
+                    if context_terms:
+                        segment["best_match_topics"] = [
+                            tag for tag in tags if context_terms.intersection(tokenize_zh_for_fts(tag).split())
+                        ]
+                    segments_by_sha.setdefault(row["asset_sha256"], []).append(segment)
 
         if not rows:
             return []
@@ -1610,6 +1730,10 @@ class BrollLibrary:
                 + 10.0 * local_bonus
                 - recency_pen
             )
+            segments = segments_by_sha.get(sha, [])
+            segments.sort(key=lambda s: (-s["query_matches"], -len(s.get("best_match_topics", [])), s["start_ms"]))
+            if segments and segments[0]["query_matches"]:
+                total_score += min(3, len(segments[0].get("best_match_topics", [])))
             total_score = round(max(0.0, min(100.0, total_score)), 2)
 
             thumb_rel = r["thumb_strip_rel"]
@@ -1646,6 +1770,7 @@ class BrollLibrary:
                     "crop_loss": round(crop_loss, 4),
                     "recency_penalty": round(recency_pen, 2),
                     "score": total_score,
+                    "segments": segments,
                     "attribution": json.loads(r["attribution_json"]) if r["attribution_json"] else None,
                 }
             )

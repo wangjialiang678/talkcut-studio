@@ -1,4 +1,6 @@
-"""全类别中文口癖/语气词/口吃/垫词/抢改废句检测引擎（纯 Layer 1 标准库）。
+from __future__ import annotations
+
+__doc__ = """全类别中文口癖/语气词/口吃/垫词/抢改废句检测引擎（纯 Layer 1 标准库）。
 
 支持 5 大能力：
 1. 纯语气停顿词（pause_filler）：呃/嗯/啊/唉/额/嗯嗯/呃呃/哦/哎（句首/句中孤立无义叹词）；
@@ -10,8 +12,6 @@
 5. 安全剪音分级（safe_audio_cut）：token 时长 >= 140ms 且非强黏连词内半字 -> safe_audio_cut=True（声道级微切），
    极短黏连（< 140ms）或词内半字 -> safe_audio_cut=False（标为 text_only，仅交字幕层净化）。
 """
-
-from __future__ import annotations
 
 import unicodedata
 from collections.abc import Sequence
@@ -400,11 +400,23 @@ def detect_detailed(
     # 4b. 确定性后处理：防止删掉中间口癖/残词后左右幸存词拼接成叠词（如「他们[生][这个]他们」）
     merged = resolve_post_cut_duplicates(tokens, merged)
 
-    # 全覆盖保护：若整 token 删除会清空整句全部内容，在未显式允许时退回空列表
+    # 全覆盖保护：保留其他候选时，句尾补扫也不能删光整句。
     whole_only = [item for item in merged if not item.get("is_subtoken", False)]
     if not allow_full_coverage and _covers_all_tokens(whole_only, len(texts)):
-        # 保留非全覆盖的子词项（极罕见），清空全覆盖整词项
         merged = [item for item in merged if item.get("is_subtoken", False)]
+
+    # 句尾独立「对吧」必须通过下方时长和声学门禁才进候选。
+    tail_filler = None
+    tail_idx, tail_text = normalized[-1]
+    if frames and len(normalized) > 1 and tail_text == "对吧" and not any(
+        item["start_token"] <= tail_idx <= item["end_token"] for item in merged
+    ):
+        tail_filler = dict(
+            start_token=tail_idx, end_token=tail_idx, kind="filler",
+            category="pause_filler", text=texts[tail_idx], reason="句尾独立语气词「对吧」",
+        )
+        if allow_full_coverage or not _covers_all_tokens([*whole_only, tail_filler], len(texts)):
+            merged.append(tail_filler)
 
     # 5. 安全剪音分级（safe_audio_cut / cut_mode / action）与可选声学可切性联动
     enriched: list[dict[str, Any]] = []
@@ -479,6 +491,8 @@ def detect_detailed(
                 cut_mode = "text_only"
                 skip_reason = verdict.reason
 
+        if item is tail_filler and not safe_audio_cut:
+            continue
         action = "audio_cut" if safe_audio_cut else "text_only"
         entry: dict[str, Any] = {
             "start_token": start_tok,

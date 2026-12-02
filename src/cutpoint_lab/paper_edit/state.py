@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any
 
+from ..cutability import clamp_cut_to_neighbors
 from ..features import AudioFrame
 from ..models import SpeakerData, Transcript, TranscriptSegment, TranscriptToken, VadData
 from ..strategies import (
@@ -239,8 +240,7 @@ def _resolve_edited_runs(
         return None
     token_count = len(valid)
     trim_start, trim_end = _trim_token_bounds(token_count, trim)
-    audio_intervals: list[tuple[int, int]] = []
-    audio_snapped_bounds: dict[int, tuple[int | None, int | None]] = {}
+    audio_cuts: list[tuple[int, int, str, int | None, int | None]] = []
     subtitle_only_intervals: list[tuple[int, int]] = []
     for item in cuts:
         if not isinstance(item, dict):
@@ -254,27 +254,52 @@ def _resolve_edited_runs(
             start, end = end, start
         start = min(trim_end, max(trim_start, start))
         end = min(trim_end, max(trim_start, end))
-        if _normalize_cut_mode(item.get("mode")) == CUT_MODE_SUBTITLE_ONLY:
+        mode = _normalize_cut_mode(item.get("mode"))
+        if mode == CUT_MODE_SUBTITLE_ONLY:
             subtitle_only_intervals.append((start, end))
-        else:
-            audio_intervals.append((start, end))
-            raw_ss = item.get("snapped_start_ms")
-            raw_se = item.get("snapped_end_ms")
-            try:
-                ss = int(raw_ss) if raw_ss is not None else None
-                se = int(raw_se) if raw_se is not None else None
-            except (TypeError, ValueError):
-                ss, se = None, None
-            if ss is not None or se is not None:
-                for tok_idx in range(start, end + 1):
-                    audio_snapped_bounds[tok_idx] = (
-                        ss if tok_idx == start else None,
-                        se if tok_idx == end else None,
-                    )
-    if not audio_intervals and not subtitle_only_intervals:
+            continue
+        raw_ss = item.get("snapped_start_ms")
+        raw_se = item.get("snapped_end_ms")
+        try:
+            ss = int(raw_ss) if raw_ss is not None else None
+            se = int(raw_se) if raw_se is not None else None
+        except (TypeError, ValueError):
+            ss, se = None, None
+        audio_cuts.append((start, end, mode, ss, se))
+    if not audio_cuts and not subtitle_only_intervals:
         return None
 
-    audio_removed = _expand_merged_intervals(audio_intervals)
+    # 降级的词恢复为音轨邻词，重检其余切口直到保留词稳定。
+    while True:
+        audio_removed = _expand_merged_intervals([(start, end) for start, end, *_ in audio_cuts])
+        checked = []
+        for start, end, mode, ss, se in audio_cuts:
+            if mode != CUT_MODE_FORCE_AUDIO:
+                left = next((i for i in range(start - 1, trim_start - 1, -1) if i not in audio_removed), None)
+                right = next((i for i in range(end + 1, trim_end + 1) if i not in audio_removed), None)
+                bounds = clamp_cut_to_neighbors(
+                    valid[start].start_ms if ss is None else ss,
+                    valid[end].end_ms if se is None else se,
+                    valid[left].end_ms if left is not None else None,
+                    valid[right].start_ms if right is not None else None,
+                )
+                if bounds is None:
+                    subtitle_only_intervals.append((start, end))
+                    continue
+                if ss is not None:
+                    ss = bounds[0]
+                if se is not None:
+                    se = bounds[1]
+            checked.append((start, end, mode, ss, se))
+        if len(checked) == len(audio_cuts):
+            break
+        audio_cuts = checked
+
+    audio_snapped_bounds: dict[int, tuple[int | None, int | None]] = {}
+    for start, end, _, ss, se in checked:
+        if ss is not None or se is not None:
+            for tok_idx in range(start, end + 1):
+                audio_snapped_bounds[tok_idx] = (ss if tok_idx == start else None, se if tok_idx == end else None)
     subtitle_only_removed = _expand_merged_intervals(subtitle_only_intervals)
     kept_audio_indexes = [
         index for index in range(trim_start, trim_end + 1) if index not in audio_removed

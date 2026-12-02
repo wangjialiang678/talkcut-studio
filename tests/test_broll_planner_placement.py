@@ -26,6 +26,7 @@ from cutpoint_lab.broll.placement import (
 from cutpoint_lab.broll.planner import (
     BrollPlanError,
     NormalizedTimeline,
+    can_place_source,
     contains_blacklisted_abstract_term,
     load_external_video_srt_input,
     load_handoff_input,
@@ -208,6 +209,8 @@ def _seed_library_mount(
             "desc_en": asset.get("desc_en", "developer typing code on glowing laptop dark studio"),
             "tags_zh": asset.get("tags_zh", ["敲代码", "电脑", "本地模型"]),
             "tags_en": asset.get("tags_en", ["coding", "laptop", "typing", "developer"]),
+            "shot_type": asset.get("shot_type", "medium"),
+            "camera_motion": asset.get("camera_motion", "static"),
             "quality_score": 4.9,
             "tag_status": "vlm_cloud",
         }
@@ -222,10 +225,12 @@ def _seed_library_mount(
     )
 
 
-def _rich_fixture_timeline(*, duration_ms: int = 60_000) -> tuple[NormalizedTimeline, list[dict]]:
+def _rich_fixture_timeline(
+    *, duration_ms: int = 60_000, trigger_starts: list[int] | None = None
+) -> tuple[NormalizedTimeline, list[dict]]:
     """创建密集触发词时间轴，锚点间隔 10.8 秒并具有精确词级时间戳。"""
 
-    trigger_starts = [4_000, 14_800, 25_600, 36_400, 47_200]
+    trigger_starts = trigger_starts or [4_000, 14_800, 25_600, 36_400, 47_200]
     segments: list[dict] = []
     proposals: list[dict] = []
     for idx, trigger_start in enumerate(trigger_starts, start=1):
@@ -268,8 +273,39 @@ def _rich_fixture_timeline(*, duration_ms: int = 60_000) -> tuple[NormalizedTime
     return timeline, proposals
 
 
+def _seed_asset_segments(library: BrollLibrary, rows: list[dict]) -> str:
+    """为一个已入库素材写入最小分段契约，供 planner 行为测试使用。"""
+
+    with library._connect() as conn:
+        sha256 = str(conn.execute("SELECT sha256 FROM assets ORDER BY sha256 LIMIT 1").fetchone()[0])
+        conn.executemany(
+            """
+            INSERT INTO asset_segments (
+                segment_id, asset_sha256, start_ms, end_ms, scene_type,
+                reusable_as_distinct_shot, visual_summary_zh, tags_zh_json, tagged_at, tag_model
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    row["segment_id"],
+                    sha256,
+                    row["start_ms"],
+                    row["end_ms"],
+                    row["scene_type"],
+                    int(row["reusable_as_distinct_shot"]),
+                    row.get("visual_summary_zh", "电脑演示画面"),
+                    json.dumps(row.get("tags_zh", ["敲代码", "电脑"]), ensure_ascii=False),
+                    "2026-12-02T00:00:00+08:00",
+                    "qwen3.7-flash",
+                )
+                for row in rows
+            ],
+        )
+    return sha256
+
+
 class BrollPlannerAndPlacementTests(unittest.TestCase):
-    def test_rich_density_reuses_long_local_video_with_breathing_room(self) -> None:
+    def test_rich_density_uses_unsegmented_local_video_at_most_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lib = BrollLibrary(root / "lib")
@@ -307,56 +343,101 @@ class BrollPlannerAndPlacementTests(unittest.TestCase):
 
             rich_slots = rich["slots"]
             balanced_slots = balanced["slots"]
-            self.assertGreaterEqual(len(rich_slots), 3)
-            self.assertGreater(
-                sum(s["duration_ms"] for s in rich_slots),
-                sum(s["duration_ms"] for s in balanced_slots) * 1.5,
-            )
-            self.assertTrue(any(s["duration_ms"] > 6_000 for s in rich_slots))
+            self.assertEqual(len(rich_slots), 1)
+            self.assertEqual(len(balanced_slots), 1)
+            self.assertGreaterEqual(len(rich_slots), len(balanced_slots))
             self.assertLessEqual(max(s["duration_ms"] for s in rich_slots), 12_000)
-            self.assertLessEqual(sum(s["duration_ms"] for s in rich_slots), int(timeline.duration_ms * 0.55))
 
-            # 首尾分别留出 3500ms / 4000ms 真人窗口，精确词级时间戳绝不抢拍。
+            # 旧库没有分段标注时只允许整片一次；锚点与首尾护栏仍然生效。
             for slot in rich_slots:
                 self.assertGreaterEqual(slot["start_ms"], 3_500)
                 self.assertLessEqual(slot["end_ms"], timeline.duration_ms - 4_000)
                 self.assertGreaterEqual(slot["start_ms"], slot["anchor"]["trigger_word_start_ms"])
                 self.assertGreaterEqual(slot["duration_ms"], 4_000)
-
-            gaps = [nxt["start_ms"] - prev["end_ms"] for prev, nxt in zip(rich_slots, rich_slots[1:])]
-            self.assertTrue(any(gap == 1_800 for gap in gaps), gaps)
-            breath_found = False
-            for idx in range(1, len(rich_slots)):
-                accumulated_ms = sum(s["duration_ms"] for s in rich_slots[:idx])
-                gap_ms = rich_slots[idx]["start_ms"] - rich_slots[idx - 1]["end_ms"]
-                if 18_000 <= accumulated_ms <= 25_000 and gap_ms >= 2_500:
-                    breath_found = True
-                    break
-            self.assertTrue(breath_found, list(zip(gaps, [s["duration_ms"] for s in rich_slots[:-1]])))
-
-            # 同一长视频可以复用，但每个半开源区间互不相交且不越过 27 秒源时长。
-            sha_values = {slot["sha256"] for slot in rich_slots}
-            self.assertEqual(len(sha_values), 1)
-            source_duration_ms = 27_000
-            source_intervals: list[tuple[int, int]] = []
             for slot in rich_slots:
                 chosen = slot["selected"]
                 self.assertIsNotNone(chosen)
-                trim_start_ms = chosen["trim_start_ms"]
-                trim_end_ms = chosen["trim_end_ms"]
-                self.assertEqual(slot["trim_start_ms"], trim_start_ms)
-                self.assertEqual(trim_end_ms - trim_start_ms, slot["duration_ms"])
-                self.assertLessEqual(trim_end_ms, source_duration_ms)
-                self.assertEqual(chosen["source_duration_ms"], source_duration_ms)
-                selected_candidate = next(
-                    c for c in slot["candidates"] if c["candidate_id"] == slot["selected_candidate_id"]
-                )
-                self.assertEqual(selected_candidate["trim_start_ms"], trim_start_ms)
-                source_intervals.append((trim_start_ms, trim_end_ms))
+                self.assertEqual(chosen["trim_start_ms"], 0)
+                self.assertEqual(chosen["trim_end_ms"], slot["duration_ms"])
 
-            source_intervals.sort()
-            for previous, current in zip(source_intervals, source_intervals[1:]):
-                self.assertGreaterEqual(current[0], previous[1])
+    def test_multiscene_segments_are_distinct_and_trimmed_within_their_source_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = BrollLibrary(root / "lib")
+            _seed_library_mount(
+                lib,
+                root / "local_media",
+                [{"name": "coding_27s.mp4", "content": b"three-segment-source", "duration_ms": 27_000}],
+                mount_id="segmented_local",
+            )
+            _seed_asset_segments(
+                lib,
+                [
+                    {"segment_id": "shot_a", "start_ms": 0, "end_ms": 9_000,
+                     "scene_type": "multi_scene_progression", "reusable_as_distinct_shot": True},
+                    {"segment_id": "same_shot", "start_ms": 9_000, "end_ms": 18_000,
+                     "scene_type": "static_same_shot", "reusable_as_distinct_shot": True},
+                    {"segment_id": "shot_b", "start_ms": 18_000, "end_ms": 27_000,
+                     "scene_type": "multi_scene_progression", "reusable_as_distinct_shot": True},
+                ],
+            )
+            timeline, proposals = _rich_fixture_timeline(
+                duration_ms=155_000, trigger_starts=[4_000, 55_000, 105_000]
+            )
+
+            plan, _ = plan_broll_slots(
+                timeline,
+                library=lib,
+                density="rich",
+                allowed_sources=("local",),
+                offline=True,
+                brief_slots=proposals,
+                enable_sfx=False,
+            )
+
+            source_slots = [slot for slot in plan["slots"] if slot["sha256"]]
+            self.assertGreaterEqual(len(source_slots), 2)
+            self.assertTrue(all(slot["sha256"] == source_slots[0]["sha256"] for slot in source_slots))
+            selected_segments = [slot["selected"] for slot in source_slots]
+            segment_ids = [candidate["segment_id"] for candidate in selected_segments]
+            self.assertEqual(len(segment_ids), len(set(segment_ids)))
+            self.assertTrue(set(segment_ids) <= {"shot_a", "shot_b"})
+
+            for slot, selected in zip(source_slots, selected_segments):
+                self.assertEqual(selected["scene_type"], "multi_scene_progression")
+                self.assertTrue(selected["reusable_as_distinct_shot"])
+                self.assertGreaterEqual(slot["trim_start_ms"], selected["segment_start_ms"])
+                self.assertLessEqual(slot["trim_end_ms"], selected["segment_end_ms"])
+                self.assertEqual(slot["trim_end_ms"] - slot["trim_start_ms"], slot["duration_ms"])
+
+            source_slots.sort(key=lambda slot: slot["start_ms"])
+            for previous, current in zip(source_slots, source_slots[1:]):
+                self.assertGreaterEqual(current["start_ms"] - previous["end_ms"], 45_000)
+
+    def test_source_reuse_cooldown_checks_both_neighbors_and_closeup_uses_sixty_seconds(self) -> None:
+        earlier = {
+            "sha256": "a" * 64,
+            "segment_id": "early",
+            "scene_type": "multi_scene_progression",
+            "reusable_as_distinct_shot": True,
+            "shot_type": "medium",
+        }
+        later = {**earlier, "segment_id": "late"}
+
+        self.assertFalse(can_place_source(later, 54_999, 63_000, [(0, 10_000, earlier)]))
+        self.assertTrue(can_place_source(later, 55_000, 64_000, [(0, 10_000, earlier)]))
+        self.assertFalse(can_place_source(later, 25_000, 34_000, [(70_000, 79_000, earlier)]))
+        self.assertTrue(can_place_source(later, 15_000, 24_000, [(70_000, 79_000, earlier)]))
+
+        closeup_early = {**earlier, "shot_type": "closeup"}
+        closeup_late = {**later, "shot_type": "screen"}
+        self.assertFalse(can_place_source(closeup_late, 69_999, 78_000, [(0, 10_000, closeup_early)]))
+        self.assertTrue(can_place_source(closeup_late, 70_000, 79_000, [(0, 10_000, closeup_early)]))
+
+        same_segment = {**later, "segment_id": earlier["segment_id"]}
+        self.assertFalse(can_place_source(same_segment, 100_000, 109_000, [(0, 9_000, earlier)]))
+        static_candidate = {**later, "scene_type": "static_same_shot"}
+        self.assertFalse(can_place_source(static_candidate, 100_000, 109_000, [(0, 9_000, earlier)]))
 
     def test_auto_density_uses_online_native_matching_sha_inventory(self) -> None:
         timeline, _ = _rich_fixture_timeline(duration_ms=90_000)

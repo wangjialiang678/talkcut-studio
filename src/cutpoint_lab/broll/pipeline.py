@@ -26,7 +26,10 @@ from .library import BrollLibrary, probe_media_file
 from .placement import merge_broll_sfx_plan
 from .planner import (
     BrollPlanError,
+    SEGMENT_CANDIDATE_FIELDS,
     build_graphic_overlays_spec,
+    can_place_source,
+    candidate_source_key,
     load_external_video_srt_input,
     load_handoff_input,
     merge_graphic_overlays_into_spec,
@@ -94,6 +97,11 @@ def _run_broll_plugin_action(
 ) -> Any:
     """带临时 `--out` 通道调用 `broll_engine` 插件，确保 `output_data` 完整回传。"""
 
+    env_extra = {}
+    if action in {"vlm-tag", "vlm-score"}:
+        env_extra = {key: os.environ[key] for key in (
+            "DASHSCOPE_BASE_URL", "DASHSCOPE_VLM_MODEL", "OLLAMA_VLM_URL", "OLLAMA_VLM_MODEL",
+        ) if os.environ.get(key)}
     with tempfile.TemporaryDirectory(prefix=f"talkcut_broll_{action}_") as tmp_dir:
         out_json = Path(tmp_dir) / "response.json"
         return runner.run(
@@ -102,6 +110,7 @@ def _run_broll_plugin_action(
             input_payload=dict(input_payload),
             output_path=out_json,
             secret_keys=secret_keys,
+            env_extra=env_extra,
             timeout_sec=timeout_sec,
         )
 
@@ -140,6 +149,7 @@ def scan_library(
 
     lib = BrollLibrary(library_dir)
     effective_tagger = tagger
+    segment_tagger = None
 
     if effective_tagger is None and vlm_mode in {"cloud", "mlx", "ollama"}:
         runner = PluginRunner(repo_root=repo_root)
@@ -163,10 +173,23 @@ def scan_library(
 
         effective_tagger = _plugin_tagger
 
+        def segment_tagger(strips: Sequence[Path], _meta: Any, _src_path: Path) -> list[dict[str, Any]]:
+            res = _run_broll_plugin_action(
+                runner,
+                "vlm-tag",
+                {"segment_image_paths": [str(path) for path in strips], "mode": vlm_mode, "model": vlm_model},
+                secret_keys=VLM_SECRET_KEYS if vlm_mode == "cloud" else (),
+                timeout_sec=120 + 135 * len(strips),
+            )
+            if res.ok and isinstance(res.output_data, dict) and isinstance(res.output_data.get("segments"), list):
+                return res.output_data["segments"]
+            raise RuntimeError("VLM 插件分段打标失败")
+
     summary = lib.scan(
         scan_dir,
         mount_id=mount_id,
         tagger=effective_tagger,
+        segment_tagger=segment_tagger,
         concurrency=concurrency,
         rescan=rescan,
     )
@@ -189,6 +212,7 @@ def search_library(
     allow_text: bool = False,
     project_id: str | None = None,
     limit: int = 10,
+    context_summary: str | None = None,
 ) -> list[dict[str, Any]]:
     """使用 SQLite FTS5 + 复合过滤检索本地私房空镜库。"""
 
@@ -203,6 +227,7 @@ def search_library(
         allow_text=allow_text,
         project_id=project_id,
         limit=limit,
+        context_summary=context_summary,
     )
 
 
@@ -229,6 +254,7 @@ def plan_broll(
     output_graphic_path: str | Path | None = None,
     enable_sfx: bool = True,
     repo_root: str | Path | None = None,
+    context_summary: str | None = None,
 ) -> dict[str, Any]:
     """统一规划入口：自动兼容 handoff.json / 外部 MP4+SRT，以及无外网 Key 离线闭环降级。"""
 
@@ -340,6 +366,7 @@ def plan_broll(
         stock_fetcher=effective_stock_fetcher,
         vlm_scorer=effective_vlm_scorer,
         enable_sfx=enable_sfx,
+        context_summary=context_summary,
     )
 
     merged_warnings: list[str] = []
@@ -463,6 +490,8 @@ def lock_broll(
         raise BrollGateError("锁定方案必须提供 --from <locked.json> 或显式指定 --accept-top1-unsafe。", exit_code=2)
 
     locked = lock_broll_plan(base_plan, overrides=overrides)
+    _check_media_selections(locked)
+    locked["plan_hash"] = canonical_sha256(locked["slots"], strip_volatile=True)
     atomic_write_json(pfile, locked)
     return {
         "ok": True,
@@ -474,6 +503,44 @@ def lock_broll(
 
 
 # ============ 4. fetch_broll（锁定后下载 + Proof 抓取 + 飞轮沉淀 + SFX/Graphic 合并） ============
+
+
+def _check_media_selections(plan: dict[str, Any], *, resolved_sha: bool = False) -> None:
+    """同步换片后的裁切点，检查人工修改及下载后才确认的同源关系。"""
+
+    uses: dict[tuple[str, ...], list[tuple[int, int, Mapping[str, Any]]]] = {}
+    for slot in plan.get("slots") or []:
+        if not slot.get("enabled", True) or slot.get("source_kind") not in {"local", "stock"}:
+            continue
+        selected = slot.get("selected") or {}
+        candidate = next((c for c in slot.get("candidates") or []
+                          if c.get("candidate_id") == slot.get("selected_candidate_id")), None)
+        start, end = slot["start_ms"], slot["end_ms"]
+        if not resolved_sha and selected:
+            had_segment = bool(selected.get("segment_id"))
+            if candidate is not None:
+                for field in (*SEGMENT_CANDIDATE_FIELDS, "shot_type"):
+                    if field in candidate:
+                        selected[field] = candidate[field]
+                    else:
+                        selected.pop(field, None)
+            offset = selected.get("segment_start_ms") if selected.get("segment_id") else (
+                0 if had_segment else slot.get("trim_start_ms", selected.get("trim_start_ms")) or 0
+            )
+            bound = selected.get("segment_end_ms")
+            if selected.get("segment_id") and (type(offset) is not int or type(bound) is not int or offset < 0):
+                raise BrollGateError(f"槽位 {slot['slot_id']} 缺少有效的空镜片段边界。", exit_code=2)
+            trim_end = offset + end - start
+            if selected.get("segment_id") and trim_end > bound:
+                raise BrollGateError(f"槽位 {slot['slot_id']} 的裁切超出所选空镜片段。", exit_code=2)
+            selected.update(trim_start_ms=offset, trim_end_ms=trim_end)
+            if slot.get("source_kind") == "local" or "trim_start_ms" in slot:
+                slot.update(trim_start_ms=offset, trim_end_ms=trim_end)
+        clip = {**(candidate if candidate is not None else slot), **selected}
+        if key := candidate_source_key(clip):
+            if not can_place_source(clip, start, end, uses.get(key, ())):
+                raise BrollGateError(f"槽位 {slot['slot_id']} 违反同源空镜单次使用或冷却限制。", exit_code=2)
+            uses.setdefault(key, []).append((start, end, clip))
 
 
 def _resolve_local_asset_path(
@@ -553,6 +620,7 @@ def fetch_broll(
         plan = lock_broll_plan(plan)
     else:
         _validate_slots_have_ids(plan)
+    _check_media_selections(plan)
 
     plan_dir = pfile.parent
     work_dir = Path(output_dir).expanduser().resolve() if output_dir else plan_dir
@@ -708,6 +776,9 @@ def fetch_broll(
             src_p = _resolve_local_asset_path(raw_path, plan_dir=plan_dir, work_dir=work_dir)
             if src_p is not None:
                 sha = file_sha256(src_p)
+                if sel.get("segment_id") and sel.get("sha256") != sha:
+                    failed.append({"slot_id": slot_id, "source_kind": "local", "error": "素材内容已变化，请重扫并重新排片"})
+                    continue
                 if copy_assets:
                     dest_p = assets_dir / f"{slot_id}_{sha[:12]}{src_p.suffix.lower() or '.mp4'}"
                     if src_p.resolve() != dest_p.resolve() and not dest_p.is_file():
@@ -720,9 +791,6 @@ def fetch_broll(
                 sel["local_path"] = rel_out
                 sel["sha256"] = sha
                 slot["selected"] = sel
-                # 登记使用历史防止下次重复
-                if lib.get_asset(sha) is not None:
-                    lib.record_usage(sha, project_id=project_id, slot_id=slot_id)
             else:
                 failed.append({"slot_id": slot_id, "source_kind": "local", "error": f"本地素材不可达: {raw_path}"})
         elif skind == "stock":
@@ -789,6 +857,13 @@ def fetch_broll(
                         )
                 except Exception as exc:
                     failed.append({"slot_id": sid, "source_kind": "stock", "error": str(exc)})
+
+    _check_media_selections(updated_plan, resolved_sha=True)
+    failed_ids = {item["slot_id"] for item in failed}
+    for slot in updated_plan.get("slots") or []:
+        if (slot.get("enabled", True) and slot.get("source_kind") == "local" and slot["slot_id"] not in failed_ids
+                and (sha := slot.get("sha256")) and lib.get_asset(sha) is not None):
+            lib.record_usage(sha, project_id=project_id, slot_id=slot["slot_id"])
 
     # 生成并幂等合并 graphic overlays
     graphic_file = work_dir / "broll_graphic_overlays.json"

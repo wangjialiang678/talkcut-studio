@@ -35,7 +35,7 @@ CHAPTER_NAV_CLEARANCE_Y_LANDSCAPE = 136
 _DEFAULT_BRAND_PLACEHOLDERS: frozenset[str] = frozenset(
     {"default", "default brand", "默认品牌", "默认品牌配置"}
 )
-_OPENING_TITLE_KEYWORDS = ("开场", "冷开场", "导语", "引子", "钩子", "片头", "序幕", "opening", "hook", "intro")
+_OPENING_TITLE_KEYWORDS = ("开场", "金句", "导语", "引子", "钩子", "片头", "序幕", "opening", "hook", "intro")
 _RGBA_RE = re.compile(
     r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)",
     re.IGNORECASE,
@@ -428,50 +428,63 @@ def _resolve_body_start_ms(
     pacing: Mapping[str, Any],
 ) -> int:
     if isinstance(explicit_body_start_ms, int) and not isinstance(explicit_body_start_ms, bool) and explicit_body_start_ms >= 0:
-        return min(explicit_body_start_ms, max(0, duration_ms - 500))
+        return explicit_body_start_ms if explicit_body_start_ms < duration_ms else 0
 
-    if isinstance(effective_plan, Mapping):
-        for key in ("body_start_ms", "opening_end_ms"):
-            val = effective_plan.get(key)
-            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                return min(val, max(0, duration_ms - 500))
-        audio_blk = effective_plan.get("audio") if isinstance(effective_plan.get("audio"), Mapping) else {}
-        if isinstance(audio_blk.get("opening_end_ms"), int) and audio_blk["opening_end_ms"] >= 0:
-            return min(int(audio_blk["opening_end_ms"]), max(0, duration_ms - 500))
+    # 直接调用插件时也从剪辑时间轴识别前置金句，避免依赖包装层传 body_start_ms。
+    cuts = handoff.get("cuts") or ()
+    limit = min(30_000, duration_ms * 35 // 100)
+    reorder_times = [
+        cut["timeline_ms"]
+        for cut in cuts
+        if isinstance(cut, Mapping)
+        and cut.get("kind") == "reorder"
+        and type(cut.get("timeline_ms")) is int
+        and 0 < cut["timeline_ms"] <= limit
+    ]
+    if reorder_times:
+        return min(reorder_times)
+    for spans, time_key in ((cuts, "timeline_ms"), (handoff.get("segments") or (), "start_ms")):
+        previous_source = None
+        for span in spans:
+            if not isinstance(span, Mapping):
+                previous_source = None
+                continue
+            source_start = span.get("source_start_ms")
+            timeline = span.get(time_key)
+            if (
+                type(source_start) is int
+                and previous_source is not None
+                and source_start < previous_source
+                and type(timeline) is int
+                and 0 < timeline <= limit
+            ):
+                return timeline
+            previous_source = source_start if type(source_start) is int else None
 
-    if isinstance(pacing.get("body_start_ms"), int) and pacing["body_start_ms"] >= 0:
-        return min(int(pacing["body_start_ms"]), max(0, duration_ms - 500))
+    plan = effective_plan or {}
+    audio = plan.get("audio") if isinstance(plan.get("audio"), Mapping) else {}
+    for val in (plan.get("body_start_ms"), plan.get("opening_end_ms"), audio.get("opening_end_ms"), pacing.get("body_start_ms")):
+        if type(val) is int and 0 <= val < duration_ms:
+            return val
 
     chapters = [c for c in (handoff.get("chapters") or []) if isinstance(c, Mapping)]
     if chapters:
         ch0 = chapters[0]
-        ch0_title = str(ch0.get("title") or ch0.get("label") or "").strip().lower()
-        ch0_start = int(ch0.get("start_ms") or 0)
+        ch0_title = str(ch0.get("title") or ch0.get("label") or ch0.get("short_title") or "").lower()
+        ch0_start = ch0.get("start_ms", 0)
+        if ch0.get("kind") == "body":
+            return ch0_start if type(ch0_start) is int and 0 < ch0_start < duration_ms * 0.4 else 0
+        if ch0_start != 0:
+            return 0
         ch0_end = ch0.get("end_ms")
         is_opening_label = any(kw in ch0_title for kw in _OPENING_TITLE_KEYWORDS)
         if len(chapters) >= 2:
-            ch1_start = int(chapters[1].get("start_ms") or 0)
-            if ch0_start == 0 and (is_opening_label or (0 < ch1_start <= min(35000, int(duration_ms * 0.4)))):
+            ch1_start = chapters[1].get("start_ms")
+            chapter_limit = min(35_000, duration_ms // 2 if is_opening_label else duration_ms * 35 // 100)
+            if type(ch1_start) is int and 0 < ch1_start <= chapter_limit:
                 return ch1_start
-        if is_opening_label and isinstance(ch0_end, int) and 0 < ch0_end < duration_ms:
+        elif is_opening_label and type(ch0_end) is int and 0 < ch0_end <= limit:
             return ch0_end
-        if ch0_start > 0 and ch0_start < duration_ms:
-            return ch0_start
-
-    cold_open = bool(pacing.get("hook_first_enabled") or pacing.get("cold_open_enabled"))
-    cold_max_ms = int(round(float(pacing.get("cold_open_max_s") or 20.0) * 1000))
-    if cold_open and duration_ms >= 15000:
-        target = min(cold_max_ms, max(6000, int(duration_ms * 0.16)))
-        segs = [s for s in (handoff.get("segments") or []) if isinstance(s, Mapping)]
-        best = None
-        for seg in segs:
-            end_ms = int(seg.get("end_ms") or 0)
-            if 4000 <= end_ms <= min(cold_max_ms + 2000, duration_ms - 6000):
-                if best is None or abs(end_ms - target) < abs(best - target):
-                    best = end_ms
-        if best is not None:
-            return best
-        return min(target, duration_ms // 4)
 
     return 0
 
@@ -929,6 +942,15 @@ def _extract_speakers(
             sp = str(seg.get("speaker_name") or seg.get("speaker") or "").strip()
             if sp and not re.match(r"^(?:spk|speaker)[_-]?\d+$", sp, re.IGNORECASE):
                 _add_speaker({"speaker_id": sp, "name": sp, "title": str(seg.get("speaker_title") or "")}, total_hint=1)
+
+    if not ordered:
+        # TalkCut 单讲者的匿名 ASR 编号只能确定角色，可先给 Gate 2 一条可改的角色名牌。
+        source_speakers = [sp for sp in handoff.get("speakers") or [] if isinstance(sp, Mapping)]
+        if len(source_speakers) == 1:
+            speaker = source_speakers[0]
+            speaker_id = str(speaker.get("speaker_id") or "").strip()
+            if speaker_id and speaker.get("role") == "narrator":
+                _add_speaker({**speaker, "name": "主讲人"})
 
     return ordered
 
@@ -1740,7 +1762,11 @@ def _pick_body_slam_candidates(
     # 3. 消费正文章节 short_title 与各章口播语块（确保每章均有代表候选）
     for ch, (ch_s, ch_e) in zip(body_chapters, chapter_spans):
         short_label = str(ch.get("short_title") or ch.get("label") or "").strip()
-        if short_label and not any(kw in short_label.lower() for kw in _OPENING_TITLE_KEYWORDS):
+        if (
+            short_label
+            and not re.fullmatch(r"第\d+节", short_label)
+            and not any(kw in short_label.lower() for kw in _OPENING_TITLE_KEYWORDS)
+        ):
             # 依次探测章节内多个无冲突空窗落点（避免被名牌/空镜恰好挡住整章）
             for frac in (0.35, 0.60, 0.78, 0.22):
                 cand_ms = ch_s + max(1800, int((ch_e - ch_s) * frac))

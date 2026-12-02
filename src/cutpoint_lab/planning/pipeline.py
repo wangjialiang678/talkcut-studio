@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -63,6 +64,7 @@ INTENT_PRESETS = (
 
 _INTENT_BY_KEY = {str(item["key"]): item for item in INTENT_PRESETS}
 _CUT_SLUG_PATTERN = re.compile(r"[^a-z0-9-]+")
+_TIGHTNESS_RATIOS = {"standard": (60, 70, 70), "tight": (45, 60, 62)}
 
 CUT_SCHEME_PRESETS: tuple[dict[str, Any], ...] = (
     {
@@ -268,7 +270,11 @@ def generate_plans(
     model: str = "",
     preset_key: str | None = None,
     list_cut_labels_fn: Callable[[], Iterable[str | None]] | None = None,
+    tightness: str = "standard",
+    repeat_hook: bool = False,
 ) -> dict[str, Any]:
+    if not isinstance(tightness, str) or tightness not in _TIGHTNESS_RATIOS:
+        raise ValueError("tightness 只能是 standard 或 tight")
     request = validate_plan_request(
         {
             "preset_key": preset_key,
@@ -463,15 +469,20 @@ def generate_plans(
             request=request,
             chat_json_fn=chat_json_fn,
             assemble_prompt_fn=assemble_prompt_fn,
+            tightness=tightness,
         )
         effective_label = label or _plan_short_label(request)
-        best = best_by_topic.get(topic_id)
+        best = (
+            best_by_topic.get(topic_id) if "hook_first" in request["intent"] else None
+        )
         edl = _build_edl(
             topic_segments,
             raw,
             best=best,
             label=effective_label,
             request=request,
+            tightness=tightness,
+            repeat_hook=repeat_hook,
         )
         return topic_id, effective_label, edl, best
 
@@ -585,6 +596,7 @@ def _select_topic(
     request: dict[str, Any],
     chat_json_fn: Callable[[str, str], dict],
     assemble_prompt_fn: Callable[[str], str],
+    tightness: str = "standard",
 ) -> dict[str, Any]:
     if not segments:
         raise ValueError("主题没有有效字幕句子")
@@ -598,19 +610,31 @@ def _select_topic(
         )
     if request["intent_extra"]:
         intent_lines.append(f"- 用户补充：{request['intent_extra']}")
-    min_s = _format_number(request["duration_min_s"])
-    max_s = _format_number(request["duration_max_s"])
+    source_ms, minimum_ms, goal_ms, limit_ms = _selection_budget(
+        segments, request, tightness,
+    )
+    min_s = _format_number(minimum_ms / 1000)
+    max_s = _format_number(goal_ms / 1000)
     topic_name = str(topic.get("name") or "")
     char_budget_line = _topic_char_budget_line(
         segments,
-        duration_min_s=request["duration_min_s"],
-        duration_max_s=request["duration_max_s"],
+        duration_min_s=minimum_ms / 1000,
+        duration_max_s=goal_ms / 1000,
     )
+    low_pct, goal_pct, _ = _TIGHTNESS_RATIOS[tightness]
+    ratio_line = f"- {tightness} 档目标保留 {low_pct}–{goal_pct}%，按每条原句的实际秒数核算。"
+    if tightness == "tight":
+        ratio_line += "严格朝区间删减，先去旁支和可替换的例子。"
     extra = (
         "\n\n## 本主题出片要求\n\n"
         f"主题：{topic_name or '整片'}\n"
         + "\n".join(intent_lines)
-        + f"\n- 保留句总时长应落在 {min_s}–{max_s} 秒区间，宁紧勿超。"
+        + f"\n{ratio_line}"
+        + f"\n- 保留句总时长目标为 {min_s}–{max_s} 秒，宁紧勿超。"
+        + f"上限为 {_format_number(limit_ms / 1000)} 秒。"
+        + ("素材短于目标时，保住主线即可。" if source_ms < minimum_ms else "")
+        + "\n- 同义论点和同类举例各只留最具体的一句。优先删无事实的自评、未落实的未来设想和重复渲染气氛。"
+        + "\n- 本规划对输出格式补充一个可选字段 trim_first。若仍有可替换的保留句，请按可删程度将其 ID 列入该数组。"
         + char_budget_line
     )
     system = str(assemble_prompt_fn("koubo_tighten"))
@@ -622,9 +646,9 @@ def _select_topic(
     if extra not in system:
         system += extra
     user = "\n".join(
-        ["以下是本主题字幕（每句格式为 [segment_id] 文本）："]
+        ["以下是本主题字幕（每句格式为 [segment_id | 实际秒数] 文本）："]
         + [
-            f"[{segment_id(segment)}] {segment_text(segment)}"
+            f"[{segment_id(segment)} | {segment_duration_ms(segment) / 1000:.3f}s] {segment_text(segment)}"
             for segment in segments
         ]
     )
@@ -678,6 +702,31 @@ def _round_to_tens(value: float) -> int:
     return int(value / 10 + 0.5) * 10
 
 
+def _selection_budget(
+    segments: list[Any],
+    request: dict[str, Any],
+    tightness: str,
+) -> tuple[int, int, int, int]:
+    source_ms = sum(segment_duration_ms(segment) for segment in segments)
+    requested_min = round(request["duration_min_s"] * 1000)
+    requested_max = math.floor(request["duration_max_s"] * 1000)
+    low_pct, goal_pct, limit_pct = _TIGHTNESS_RATIOS[tightness]
+    if tightness == "standard" and (
+        source_ms <= requested_min or request.get("preset_key") == "retake_best"
+    ):
+        # 素材已短于目标或只需清理重读时，沿用原有绝对时长区间。
+        return source_ms, min(requested_min, requested_max), requested_max, requested_max
+    ratio_limit = source_ms * limit_pct // 100
+    if tightness == "standard":
+        ratio_limit = max(ratio_limit, requested_min)
+    limit_ms = min(requested_max, ratio_limit)
+    goal_ms = (
+        min(limit_ms, source_ms * goal_pct // 100) if tightness == "tight" else limit_ms
+    )
+    minimum_ms = min(goal_ms, max(min(requested_min, limit_ms), source_ms * low_pct // 100))
+    return source_ms, minimum_ms, goal_ms, limit_ms
+
+
 def _build_edl(
     segments: list[Any],
     raw: dict[str, Any],
@@ -685,6 +734,8 @@ def _build_edl(
     best: dict[str, Any] | None,
     label: str,
     request: dict[str, Any],
+    tightness: str = "standard",
+    repeat_hook: bool = False,
 ) -> dict[str, Any]:
     ids = [segment_id(segment) for segment in segments]
     aliases = alias_map(ids)
@@ -704,14 +755,51 @@ def _build_edl(
     kept = {item for item in ids if item not in drops}
     best_segment_id = (
         str(best.get("segment_id") or "")
-        if isinstance(best, dict)
+        if "hook_first" in request["intent"] and isinstance(best, dict)
         else ""
     )
-    if best_segment_id in aliases.values():
+    if best_segment_id in ids:
         kept.add(best_segment_id)
     order = [item for item in ids if item in kept]
     if best_segment_id in order:
+        if not repeat_hook:
+            order.remove(best_segment_id)
         order.insert(0, best_segment_id)
+
+    source_ms, minimum_ms, _goal_ms, limit_ms = _selection_budget(
+        segments, request, tightness,
+    )
+    durations = {segment_id(segment): segment_duration_ms(segment) for segment in segments}
+    before_ms = after_ms = sum(durations[item] for item in order)
+    trimmed_ids: list[str] = []
+    if after_ms > limit_ms:
+        # 沿用预算工具的低优先项先删和锁定保护。新 EDL 没有词级裁切，直接累计原句区间。
+        trim_first = raw.get("trim_first")
+        priorities = {}
+        if isinstance(trim_first, list):
+            for item in trim_first:
+                if isinstance(item, str):
+                    canonical = resolve_id(item, aliases)
+                    if canonical in kept:
+                        priorities.setdefault(canonical, len(priorities))
+        candidates = sorted(
+            (item for item in order if item != best_segment_id and durations[item] > 0),
+            key=lambda item: (
+                durations[item] <= limit_ms,
+                priorities.get(item, len(priorities)),
+                -durations[item],
+            ),
+        )
+        for item in candidates:
+            if after_ms <= limit_ms:
+                break
+            trimmed_ids.append(item)
+            after_ms -= durations[item]
+        if not 0 < after_ms <= limit_ms:
+            raise ValueError(f"已选整句无法满足 {_format_number(limit_ms / 1000)} 秒的时长上限")
+    trimmed = set(trimmed_ids)
+    kept.difference_update(trimmed)
+    order = [item for item in order if item not in trimmed]
 
     rows: list[dict[str, Any]] = []
     for segment in segments:
@@ -722,22 +810,30 @@ def _build_edl(
             "text": segment_text(segment),
         }
         drop = drops.get(item_id)
-        if drop is not None and drop.get("reason"):
+        if item_id in trimmed:
+            row["reason"] = "超时预算裁剪"
+        elif item_id not in kept and drop is not None and drop.get("reason"):
             row["reason"] = str(drop["reason"])[:15]
         if item_id == best_segment_id:
             row["role"] = "quote"
             row["locked"] = True
         rows.append(row)
 
-    minimum = request["duration_min_s"]
-    maximum = request["duration_max_s"]
     brief: dict[str, Any] = {
         "claim": label,
         "intent": list(request["intent"]),
         "intent_extra": request["intent_extra"],
-        "target_duration_s": _clean_number((minimum + maximum) / 2),
-        "tolerance_s": _clean_number((maximum - minimum) / 2),
+        "target_duration_s": _clean_number((minimum_ms + limit_ms) / 2000),
+        "tolerance_s": _clean_number((limit_ms - minimum_ms) / 2000),
         "title_suggestions": [],
+        "budget": {
+            "tightness": tightness,
+            "source_ms": source_ms,
+            "limit_ms": limit_ms,
+            "before_ms": before_ms,
+            "after_ms": after_ms,
+            "trimmed_ids": trimmed_ids,
+        },
     }
     if request.get("preset_key"):
         brief["preset_key"] = str(request["preset_key"])
@@ -822,7 +918,12 @@ def _intent_summary(intent: list[str], intent_extra: str) -> str:
 
 
 def _positive_number(value: Any, field: str) -> int | float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
         raise ValueError(f"{field} 必须是大于 0 的数字")
     return _clean_number(value)
 

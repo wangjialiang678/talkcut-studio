@@ -1635,6 +1635,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="逗号分隔的意图 key",
     )
     plan.add_argument("--brief", default="", help="自由补充剪辑意图")
+    plan.add_argument(
+        "--tightness",
+        choices=("standard", "tight"),
+        default="standard",
+        help="内容压缩强度：standard（保留约 60-70%%）或 tight（紧凑干货，保留约 45-60%%）",
+    )
+    plan.add_argument(
+        "--repeat-hook",
+        action="store_true",
+        help="允许把冷开场金句在正文原位置再次完整复播（默认不复播）",
+    )
     split_group = plan.add_mutually_exclusive_group()
     split_group.add_argument(
         "--split",
@@ -1747,8 +1758,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sem_parser.add_argument("--cut", default="default", help="目标 Cut（默认：default）")
     sem_parser.add_argument("--auto-apply", action="store_true", help="自动最小捞回被删原句 ID 并记录可撤回变更集")
     sem_parser.add_argument("--max-repairs", type=int, default=2, help="自动捞回最大迭代轮数（默认：2）")
-    sem_parser.add_argument("--max-restore-ids", type=int, default=12, help="单轮最大捞回句数（默认：12）")
-    sem_parser.add_argument("--max-restore-seconds", type=float, default=30.0, help="单轮最大捞回秒数（默认：30.0）")
+    sem_parser.add_argument("--max-restore-ids", type=int, default=2, help="单轮最大捞回句数（默认：2）")
+    sem_parser.add_argument("--max-restore-seconds", type=float, default=12.0, help="单轮最大捞回秒数（默认：12.0）")
+    sem_parser.add_argument("--max-total-seconds", type=float, default=None, help="可选成片总时长上限（秒），超出仅记录报告不自动捞回")
     sem_parser.add_argument("--prompts-dir", default=str(DEFAULT_PROMPTS_DIR), help="提示词目录")
     _add_shared_arguments(sem_parser)
 
@@ -1943,6 +1955,7 @@ def _build_parser() -> argparse.ArgumentParser:
     broll_plan.add_argument("--sources", default=None, help="逗号分隔来源白名单（local,stock,proof,graphic；local_lib 是 local 的别名）")
     broll_plan.add_argument("--offline", action="store_true")
     broll_plan.add_argument("--out", default=None, metavar="PATH")
+    broll_plan.add_argument("--context-summary", default=None, help="可选主片 2-3 句摘要（仅用于本片排序加分，不覆盖素材库事实）")
     broll_plan.add_argument("--no-sfx", action="store_true")
     _add_shared_arguments(broll_plan)
 
@@ -2790,6 +2803,8 @@ def _handle_plan(
             write_quote_candidates_fn=project.write_quote_candidates,
             progress_fn=progress,
             model=model,
+            tightness=getattr(args, "tightness", "standard"),
+            repeat_hook=bool(getattr(args, "repeat_hook", False)),
         )
     except Exception as exc:
         current = dict(project.read_state().get("plan_ai") or {})
@@ -3840,6 +3855,7 @@ def _handle_semantic_review(args: argparse.Namespace, workspace: Workspace) -> l
             assemble_prompt_fn=lambda: DEFAULT_SEMANTIC_REVIEW_SYSTEM_PROMPT,
             auto_apply=bool(args.auto_apply),
             policy=policy,
+            max_total_seconds=getattr(args, "max_total_seconds", None),
         )
     else:
         chat_json_fn, assemble_prompt_fn, model_name = _semantic_review_ai(
@@ -3852,6 +3868,7 @@ def _handle_semantic_review(args: argparse.Namespace, workspace: Workspace) -> l
             assemble_prompt_fn=assemble_prompt_fn,
             auto_apply=bool(args.auto_apply),
             policy=policy,
+            max_total_seconds=getattr(args, "max_total_seconds", None),
         )
 
     changeset_ids: list[str] = []
@@ -4933,6 +4950,7 @@ def _handle_broll(args: argparse.Namespace, workspace: Workspace) -> list[dict[s
             output_plan_path=args.out,
             enable_sfx=not bool(args.no_sfx),
             repo_root=_REPO_ROOT,
+            context_summary=getattr(args, "context_summary", None),
         )
         result["project_id"] = project_id or (payload["plan"].get("project_id") if isinstance(payload.get("plan"), dict) else None)
         result.update(payload)

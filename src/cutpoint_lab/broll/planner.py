@@ -49,7 +49,8 @@ MAX_SLOT_DURATION_MS = 6_000
 RICH_TARGET_MIN_SLOT_MS = 4_500
 RICH_MIN_SLOT_MS = 4_000
 RICH_MAX_SLOT_MS = 12_000
-RICH_REUSABLE_ASSET_MS = 14_000
+SOURCE_COOLDOWN_MS = 45_000
+CLOSEUP_COOLDOWN_MS = 60_000
 RICH_RUN_TARGET_MS = 18_000
 RICH_RUN_MAX_MS = 25_000
 RICH_BREATH_MS = 3_000
@@ -1024,6 +1025,7 @@ def _local_hit_to_candidate(hit: Mapping[str, Any], idx: int) -> dict[str, Any]:
         "width": int(hit.get("width") or 1080),
         "height": int(hit.get("height") or 1920),
         "duration_ms": int(hit.get("duration_ms") or 0),
+        "shot_type": hit.get("shot_type"),
         "fps": hit.get("fps"),
         "score": float(hit.get("score") or 0.0),
         "crop_loss": float(hit.get("crop_loss") or 0.0),
@@ -1046,6 +1048,32 @@ def _local_hit_to_candidate(hit: Mapping[str, Any], idx: int) -> dict[str, Any]:
             "source_url": None,
         },
     }
+
+
+SEGMENT_CANDIDATE_FIELDS = (
+    "segment_id", "segment_start_ms", "segment_end_ms", "scene_type", "reusable_as_distinct_shot",
+)
+
+
+def _local_candidates(hits: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for hit in hits:
+        segments = hit.get("segments") or []
+        if not segments:
+            candidates.append(_local_hit_to_candidate(hit, len(candidates) + 1))
+            continue
+        matches = [segment for segment in segments if segment["query_matches"]]
+        for segment in matches or segments[:1]:
+            candidate = _local_hit_to_candidate(hit, len(candidates) + 1)
+            candidate.update(
+                segment_id=segment["segment_id"], segment_start_ms=segment["start_ms"],
+                segment_end_ms=segment["end_ms"], scene_type=segment["scene_type"],
+                reusable_as_distinct_shot=bool(matches and segment["reusable_as_distinct_shot"]),
+            )
+            candidate["vlm_scores"]["brief_reason_zh"] = segment["visual_summary_zh"]
+            candidate["vlm_verified"] = True
+            candidates.append(candidate)
+    return candidates
 
 
 def _has_rich_local_inventory(library: BrollLibrary, orientation: str) -> bool:
@@ -1071,16 +1099,47 @@ def _has_rich_local_inventory(library: BrollLibrary, orientation: str) -> bool:
     return count >= AUTO_MIN_LOCAL_ASSETS and duration >= AUTO_MIN_LOCAL_DURATION_MS
 
 
-def _rich_local_offset(candidate: Mapping[str, Any], used_until: Mapping[str, int]) -> int | None:
-    sha = candidate["sha256"]
-    if sha not in used_until:
-        return 0
-    if candidate["media_type"] == "video" and candidate["duration_ms"] >= RICH_REUSABLE_ASSET_MS:
-        return used_until[sha]
+def candidate_source_key(candidate: Mapping[str, Any]) -> tuple[str, ...] | None:
+    if sha := candidate.get("sha256"):
+        return ("sha256", str(sha))
+    if remote_id := candidate.get("remote_id"):
+        return ("remote", str(candidate.get("provider") or "stock"), str(remote_id))
+    if url := candidate.get("download_url") or candidate.get("remote_url"):
+        return ("url", str(url))
+    if path := candidate.get("local_path"):
+        return ("path", str(path))
     return None
 
 
-def _schedule_rich_proposals(
+def can_place_source(
+    candidate: Mapping[str, Any], start: int, end: int,
+    prior_uses: Sequence[tuple[int, int, Mapping[str, Any]]],
+) -> bool:
+    def reusable(clip: Mapping[str, Any]) -> bool:
+        return (clip.get("scene_type") == "multi_scene_progression"
+                and clip.get("reusable_as_distinct_shot") is True and bool(clip.get("segment_id")))
+
+    for previous_start, previous_end, previous in prior_uses:
+        if (not reusable(candidate) or not reusable(previous)
+                or candidate["segment_id"] == previous["segment_id"]):
+            return False
+        cooldown = CLOSEUP_COOLDOWN_MS if any(
+            clip.get("shot_type") in {"closeup", "screen"} for clip in (candidate, previous)
+        ) else SOURCE_COOLDOWN_MS
+        if max(start - previous_end, previous_start - end) < cooldown:
+            return False
+    return True
+
+
+def _candidate_source_span(candidate: Mapping[str, Any], *, bound_whole_video: bool) -> int | None:
+    if candidate.get("segment_id"):
+        return candidate["segment_end_ms"] - candidate["segment_start_ms"]
+    if bound_whole_video and candidate["media_type"] == "video":
+        return candidate["duration_ms"]
+    return None
+
+
+def _schedule_proposals(
     proposals: Sequence[dict[str, Any]],
     *,
     cuts_ms: Sequence[int],
@@ -1088,16 +1147,23 @@ def _schedule_rich_proposals(
     outro_limit_ms: int,
     min_gap_ms: int,
     coverage_budget_ms: int,
+    rich: bool = True,
 ) -> list[dict[str, Any]]:
     kept: list[dict[str, Any]] = []
-    used_until: dict[str, int] = {}
+    uses: dict[tuple[str, ...], list[tuple[int, int, Mapping[str, Any]]]] = {}
     for item in proposals:
         # 按来源优先级排入槽位，已排的高优先级槽位固定不动。
         item_start = item["start_ms"]
         index = bisect_left(kept, item_start, key=lambda slot: slot["start_ms"])
         start = item_start
         run_ms = 0
-        if index:
+        end_limit = outro_limit_ms
+        if not rich:
+            if (index and kept[index - 1]["end_ms"] + min_gap_ms > start
+                    or index < len(kept) and item["end_ms"] + min_gap_ms > kept[index]["start_ms"]):
+                continue
+            max_duration = min(item["duration_ms"], coverage_budget_ms)
+        elif index:
             previous_end = kept[index - 1]["end_ms"]
             start = max(start, previous_end + min_gap_ms)
             edge = start
@@ -1109,73 +1175,88 @@ def _schedule_rich_proposals(
             if run_ms >= RICH_RUN_TARGET_MS:
                 start = previous_end + RICH_BREATH_MS
                 run_ms = 0
-        if start - item_start > RICH_BREATH_MS:
+        if rich and start - item_start > RICH_BREATH_MS:
             # 只在原锚点附近顺延，避免把空镜拖到另一段讲述里。
             continue
 
-        end_limit = outro_limit_ms
-        if index < len(kept):
+        if rich and index < len(kept):
             # 已排的后续段落前留出呼吸间隔，避免从左侧接成长串。
             end_limit = min(end_limit, kept[index]["start_ms"] - max(min_gap_ms, RICH_BREATH_MS))
-        for blocked_start, blocked_end in blocked_overlays:
-            if start < blocked_end:
-                end_limit = min(end_limit, blocked_start)
-                break
-        max_duration = min(RICH_MAX_SLOT_MS, RICH_RUN_MAX_MS - run_ms, coverage_budget_ms, end_limit - start)
-        if max_duration < RICH_MIN_SLOT_MS:
+        if rich:
+            for blocked_start, blocked_end in blocked_overlays:
+                if start < blocked_end:
+                    end_limit = min(end_limit, blocked_start)
+                    break
+            max_duration = min(RICH_MAX_SLOT_MS, RICH_RUN_MAX_MS - run_ms, coverage_budget_ms, end_limit - start)
+        min_duration = RICH_MIN_SLOT_MS if rich else MIN_SLOT_DURATION_MS
+        if max_duration < min_duration:
             continue
 
-        choices = item["candidates"] if item["source_kind"] == "local" else [None]
-        for candidate in choices:
+        media_slot = item["source_kind"] in {"local", "stock"}
+        rich_local = rich and item["source_kind"] == "local"
+        choices = item["candidates"] if media_slot else [None]
+        for candidate in choices or [None]:
             desired = item["duration_ms"]
             duration_limit = max_duration
-            offset = 0
+            key = None
             if candidate is not None:
-                offset = _rich_local_offset(candidate, used_until)
-                if offset is None or candidate["score"] < LOCAL_OFFLINE_MIN_SCORE:
+                key = candidate_source_key(candidate)
+                if item["source_kind"] == "local" and candidate["score"] < LOCAL_OFFLINE_MIN_SCORE:
                     continue
-                if candidate["media_type"] == "video":
-                    duration_limit = min(duration_limit, candidate["duration_ms"] - offset)
-                    desired = max(desired, RICH_TARGET_MIN_SLOT_MS, candidate["duration_ms"] // 3)
-            if duration_limit < RICH_MIN_SLOT_MS:
+                span = _candidate_source_span(candidate, bound_whole_video=rich_local)
+                if span is not None:
+                    duration_limit = min(duration_limit, span)
+                    if rich:
+                        # 已分段素材（~10s 子段）本身即是单镜窗口，直接持镜至子段可用时长，不再除以 3 压成 4.5s
+                        target_span = span if candidate.get("segment_id") else span // 3
+                        desired = max(desired, RICH_TARGET_MIN_SLOT_MS, target_span)
+            if duration_limit < min_duration or (not rich and desired > coverage_budget_ms):
                 continue
-            adjusted = _apply_cut_guardrails(
-                start,
-                start + min(desired, duration_limit),
-                item["trigger_word_start_ms"],
-                cuts_ms,
-                end_limit,
-                min_duration_ms=RICH_MIN_SLOT_MS,
-                max_duration_ms=duration_limit,
-            )
+            adjusted = (start, item["end_ms"])
+            if rich or desired > duration_limit:
+                adjusted = _apply_cut_guardrails(
+                    start, start + min(desired, duration_limit), item["trigger_word_start_ms"], cuts_ms,
+                    end_limit, min_duration_ms=min_duration, max_duration_ms=duration_limit,
+                )
             if adjusted is None:
                 continue
             slot_start, slot_end = adjusted
+            if key is not None and not can_place_source(candidate, slot_start, slot_end, uses.get(key, ())):
+                continue
             duration = slot_end - slot_start
             item.update(start_ms=slot_start, end_ms=slot_end, duration_ms=duration)
             if candidate is not None:
-                candidate["trim_start_ms"] = offset
-                used_until[candidate["sha256"]] = offset + duration
+                if rich_local or candidate.get("segment_id"):
+                    offset = candidate.get("segment_start_ms", 0)
+                    candidate.update(trim_start_ms=offset, trim_end_ms=offset + duration)
                 item["candidates"] = [candidate, *(c for c in choices if c is not candidate)]
+                if key is not None:
+                    uses.setdefault(key, []).append((slot_start, slot_end, candidate))
             kept.insert(index, item)
             coverage_budget_ms -= duration
             break
 
     # Gate B 换片沿用槽位裁切点，只提供该时间窗可用且尚未占用的备选。
     for item in kept:
-        if item["source_kind"] != "local":
+        if item["source_kind"] not in {"local", "stock"} or not item["candidates"]:
             continue
         chosen, *alternates = item["candidates"]
-        offset = chosen["trim_start_ms"]
-        end = offset + item["duration_ms"]
+        offset = chosen.get("segment_start_ms", 0)
+        rich_local = rich and item["source_kind"] == "local"
         item["candidates"] = [chosen]
         for alternate in alternates:
-            if _rich_local_offset(alternate, used_until) != offset:
+            if alternate.get("segment_start_ms", 0) != offset:
                 continue
-            if alternate["media_type"] == "video" and end > alternate["duration_ms"]:
+            span = _candidate_source_span(alternate, bound_whole_video=rich_local)
+            if span is not None and item["duration_ms"] > span:
                 continue
-            alternate["trim_start_ms"] = offset
-            used_until[alternate["sha256"]] = end
+            key = candidate_source_key(alternate)
+            if key is not None:
+                if not can_place_source(alternate, item["start_ms"], item["end_ms"], uses.get(key, ())):
+                    continue
+                uses.setdefault(key, []).append((item["start_ms"], item["end_ms"], alternate))
+            if rich_local or alternate.get("segment_id"):
+                alternate.update(trim_start_ms=offset, trim_end_ms=offset + item["duration_ms"])
             item["candidates"].append(alternate)
             if len(item["candidates"]) == 3:
                 break
@@ -1197,6 +1278,7 @@ def plan_broll_slots(
     protect_outro_ms: int = DEFAULT_PROTECT_OUTRO_MS,
     min_gap_ms: int | None = None,
     enable_sfx: bool = True,
+    context_summary: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """端到端确定性空镜规划：四源智能分流 + 全部硬时间护栏 + 铺放计算 + 图解契约生成。"""
 
@@ -1254,7 +1336,7 @@ def plan_broll_slots(
 
     # 2) 逐槽执行：触发词锚定 -> 硬护栏裁剪 -> 四源分流
     validated_proposals: list[dict[str, Any]] = []
-    used_local_shas_in_plan: set[str] = set()
+    routed_single_use_shas: set[str] = set()
     warnings: list[str] = []
     seen_warning_keys: set[tuple[str, str]] = set()
     offline_degraded: bool = bool(offline)
@@ -1339,7 +1421,6 @@ def plan_broll_slots(
         proof_target = prop.get("proof_target")
         graphic_spec = prop.get("graphic_spec")
         source_kind = raw_kind
-        pending_local_sha: str | None = None
 
         if raw_kind == "proof" and "proof" in enabled_sources:
             source_kind = "proof"
@@ -1440,13 +1521,15 @@ def plan_broll_slots(
                     "project_id": None if rich else timeline.project_id,
                     "limit": 15 if rich else 5,
                 }
-                raw_local = library.search(
+                if context_summary:
+                    search_options["context_summary"] = context_summary
+                local_hits = library.search(
                     local_query,
                     allow_frontal_face=bool(prop.get("allow_frontal_face", False)),
                     allow_text=bool(prop.get("allow_text", False)),
                     **search_options,
                 )
-                local_hits = [h for h in raw_local if h["sha256"] not in used_local_shas_in_plan]
+                local_hits = [hit for hit in local_hits if hit["sha256"] not in routed_single_use_shas]
                 # 用户自拍本地私房库常见活动现场人物与产品屏幕 UI：若无纯空景命中，放开纪实/UI 过滤（仅限本地库，网络图库仍严拦水印/抢镜正脸）
                 if not local_hits or (rich and not (prop.get("allow_frontal_face") and prop.get("allow_text"))):
                     raw_doc_local = library.search(
@@ -1455,7 +1538,7 @@ def plan_broll_slots(
                         allow_text=True,
                         **search_options,
                     )
-                    seen_shas = used_local_shas_in_plan | {h["sha256"] for h in local_hits}
+                    seen_shas = routed_single_use_shas | {h["sha256"] for h in local_hits}
                     local_hits.extend(h for h in raw_doc_local if h["sha256"] not in seen_shas)
                 if rich:
                     local_hits = [h for h in local_hits if h.get("media_type") == "image" or h["duration_ms"] >= min_slot_ms]
@@ -1464,12 +1547,11 @@ def plan_broll_slots(
 
             if local_hits and top_local_score >= LOCAL_HIGH_SCORE_THRESHOLD:
                 source_kind = "local"
-                candidates = [_local_hit_to_candidate(h, i + 1) for i, h in enumerate(local_hits if rich else local_hits[:3])]
-                pending_local_sha = local_hits[0]["sha256"]
+                candidates = _local_candidates(local_hits)
             else:
                 # 本地未高分命中：保留中分本地候选进池
                 if local_hits and top_local_score >= LOCAL_MID_SCORE_THRESHOLD:
-                    candidates.extend(_local_hit_to_candidate(h, i + 1) for i, h in enumerate(local_hits[:2]))
+                    candidates.extend(_local_candidates(local_hits[:2])[:2])
 
                 stock_cands: list[dict[str, Any]] = []
                 if "stock" in enabled_sources and stock_fetcher is not None:
@@ -1514,8 +1596,7 @@ def plan_broll_slots(
                     candidates = (([] if rich else candidates) + stock_cands)[:3]
                 elif local_hits and top_local_score >= LOCAL_OFFLINE_MIN_SCORE:
                     source_kind = "local"
-                    candidates = [_local_hit_to_candidate(h, i + 1) for i, h in enumerate(local_hits if rich else local_hits[:3])]
-                    pending_local_sha = local_hits[0]["sha256"]
+                    candidates = _local_candidates(local_hits)
                 elif "stock" in enabled_sources and raw_kind == "stock":
                     source_kind = "stock"
                 elif "graphic" in enabled_sources:
@@ -1564,8 +1645,11 @@ def plan_broll_slots(
             if style == "talking_head" and source_kind in {"local", "stock"}:
                 continue
 
-        if not rich and pending_local_sha is not None:
-            used_local_shas_in_plan.add(pending_local_sha)
+        # 常规密度沿用本地单次分流，让后续槽位有机会走 Stock；最终仍在实际落点复核。
+        if not rich and source_kind == "local" and candidates:
+            first = candidates[0]
+            if first.get("scene_type") != "multi_scene_progression" or not first.get("reusable_as_distinct_shot"):
+                routed_single_use_shas.add(first["sha256"])
 
         validated_proposals.append(
             {
@@ -1592,35 +1676,15 @@ def plan_broll_slots(
     # 3) 按来源优先级解决时间冲突，再按整片预算限制覆盖率。
     validated_proposals.sort(key=lambda p: (-p["priority"], p["start_ms"]))
     max_total_ms = int(timeline.duration_ms * coverage_cap)
-    if rich:
-        kept_proposals = _schedule_rich_proposals(
-            validated_proposals,
-            cuts_ms=timeline.cuts_ms,
-            blocked_overlays=blocked_overlays,
-            outro_limit_ms=outro_limit_ms,
-            min_gap_ms=effective_gap,
-            coverage_budget_ms=max_total_ms,
-        )
-    else:
-        kept_proposals = []
-        for cand in validated_proposals:
-            if not any(
-                cand["start_ms"] < prev["end_ms"] + effective_gap
-                and prev["start_ms"] < cand["end_ms"] + effective_gap
-                for prev in kept_proposals
-            ):
-                kept_proposals.append(cand)
-
-        if timeline.duration_ms > 0:
-            running = 0
-            capped: list[dict[str, Any]] = []
-            for item in kept_proposals:
-                if running + item["duration_ms"] <= max_total_ms:
-                    capped.append(item)
-                    running += item["duration_ms"]
-            kept_proposals = capped
-
-    kept_proposals.sort(key=lambda p: p["start_ms"])
+    kept_proposals = _schedule_proposals(
+        validated_proposals,
+        cuts_ms=timeline.cuts_ms,
+        blocked_overlays=blocked_overlays,
+        outro_limit_ms=outro_limit_ms,
+        min_gap_ms=effective_gap,
+        coverage_budget_ms=max_total_ms,
+        rich=rich,
+    )
 
     # 5) 计算每个槽位的铺放几何 + 过渡 + 强制静音 + SFX 冷却绑定
     final_slots: list[dict[str, Any]] = []
@@ -1650,8 +1714,8 @@ def plan_broll_slots(
         placement.pop("mute_audio", None)
 
         selected_id = top_cand["candidate_id"] if top_cand else None
-        rich_local = rich and item["source_kind"] == "local"
-        trim_start_ms = top_cand["trim_start_ms"] if rich_local and top_cand is not None else 0
+        trim_start_ms = int((top_cand or {}).get("segment_start_ms", 0))
+        trim_end_ms = trim_start_ms + item["duration_ms"]
         selected_block: dict[str, Any] | None = None
         if top_cand is not None:
             selected_block = {
@@ -1664,13 +1728,14 @@ def plan_broll_slots(
                 "height": asset_h,
                 "source_duration_ms": int(top_cand.get("duration_ms") or item["duration_ms"]),
                 "trim_start_ms": trim_start_ms,
-                "trim_end_ms": trim_start_ms + item["duration_ms"],
+                "trim_end_ms": trim_end_ms,
                 "archived_to_local_lib": item["source_kind"] == "local",
                 "local_lib_asset_id": top_cand.get("local_lib_asset_id"),
                 "overlay_spec_event_id": f"broll_graphic_{slot_id}" if item["source_kind"] == "graphic" else None,
                 "preview_png_rel_path": f"broll_assets/{slot_id}_graphic_preview.png" if item["source_kind"] == "graphic" else None,
                 "motion": placement.get("ken_burns") or {"type": "none"},
                 "attribution": top_cand.get("license"),
+                **{key: top_cand[key] for key in (*SEGMENT_CANDIDATE_FIELDS, "shot_type") if key in top_cand},
             }
 
         slot_obj: dict[str, Any] = {
@@ -1709,8 +1774,9 @@ def plan_broll_slots(
             "selected": selected_block,
             "_graphic_spec": item.get("_graphic_spec"),
         }
-        if rich_local:
+        if item["source_kind"] == "local" or trim_start_ms:
             slot_obj["trim_start_ms"] = trim_start_ms
+            slot_obj["trim_end_ms"] = trim_end_ms
         final_slots.append(slot_obj)
 
     assign_sfx_cues(final_slots, enabled=enable_sfx)

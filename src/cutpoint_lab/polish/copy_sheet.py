@@ -1,4 +1,6 @@
-"""Gate 2 渲染前文案锁版表（`画面文字编订.md`）双向生成器、解析器与防篡改校验器。
+from __future__ import annotations
+
+__doc__ = """Gate 2 渲染前文案锁版表（`画面文字编订.md`）双向生成器、解析器与防篡改校验器。
 
 覆盖：
 - 主副标题 / 中间说明 / 底部角标（支持 `[留空]` 显式省略）
@@ -11,8 +13,6 @@
 - 品牌 `copy_policy` 受众可见性防火墙与禁用词审计
 - 绝不覆盖原始草稿 `polish_spec.json`，安全编译写入 `polish_spec.compiled.json` 并同步 `overlay_spec.json`
 """
-
-from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import copy
@@ -49,6 +49,11 @@ _TIME_WINDOW_RE = re.compile(
 _CHAPTER_KEY_RE = re.compile(r"^chapter\.(\d+)\.(label|time)$")
 _OVERLAY_KEY_RE = re.compile(r"^overlay\.([^.]+)\.([a-zA-Z0-9_]+)$")
 _FONT_SIZE_KEY_RE = re.compile(r"^font_sizes\.([a-zA-Z0-9_]+)$")
+CAMERA_FILENAME_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:VID_\d{6,}(?:_\d{6})?|IMG_\d+|DJI_\d+|MOV_\d+|C\d{4})"
+    r"(?:\.(?:mp4|mov|m4v|mxf))?(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 # 不同动效 kind 抽取进编订表的文案字段及可选字数上限
 _OVERLAY_TEXT_FIELDS: dict[str, tuple[tuple[str, str, int | None], ...]] = {
@@ -553,8 +558,30 @@ def export_copy_sheet(
     subtitle_polished_sha256: str | None = None,
     subtitle_polish_diff_path: str | Path | None = None,
     subtitle_polish_diff_sha256: str | None = None,
+    discover_overlay: bool = True,
 ) -> dict[str, Any]:
     """生成并落盘 `画面文字编订.md`，返回路径、基准哈希与精校字幕/diff/动效文案哈希。"""
+
+    target = Path(out_path)
+    warnings: list[str] = []
+    inline_overlay = polish_spec.get("overlay_spec")
+    if (
+        discover_overlay
+        and not isinstance(polish_spec.get("clips"), list)
+        and not (isinstance(inline_overlay, Mapping) and inline_overlay.get("events"))
+        and not (overlay_spec and overlay_spec.get("events"))
+    ):
+        sibling_spec = target.resolve().with_name("polish_spec.json")
+        if sibling_spec.is_file() and read_json(sibling_spec) == polish_spec:
+            from .orchestrator import PolishOrchestrator
+
+            draft_overlay, warnings = PolishOrchestrator()._prepare_export_overlay(
+                sibling_spec.parent,
+                polish_spec,
+                subtitle_polish_enabled=bool(subtitle_polish_diff_md),
+            )
+            if draft_overlay is not None:
+                overlay_spec = draft_overlay
 
     resolved_psrt_sha = subtitle_polished_sha256
     if not resolved_psrt_sha and subtitle_polished_srt_path is not None:
@@ -588,7 +615,6 @@ def export_copy_sheet(
         subtitle_polished_sha256=resolved_psrt_sha,
         subtitle_polish_diff_sha256=resolved_pdiff_sha,
     )
-    target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(md_text, encoding="utf-8")
     return {
@@ -599,6 +625,7 @@ def export_copy_sheet(
         "subtitle_polish_diff_sha256": resolved_pdiff_sha,
         "overlay_copy_sha256": compute_overlay_copy_sha256(overlay_spec),
         "status": COPY_STATUS_PENDING,
+        "warnings": warnings,
     }
 
 
@@ -779,6 +806,11 @@ def _apply_clip_edits(
     title = edited_fields.get("title", "").strip()
     if not title:
         errors.append(f"[{clip_label}] title: 主标题不能为空")
+    cover_headline = edited_fields.get("cover.headline", "").strip()
+    for field, value in (("title", title), ("cover.headline", cover_headline)):
+        filename = CAMERA_FILENAME_RE.search(value)
+        if filename:
+            errors.append(f"[{clip_label}] {field}: 含原始相机文件名 {filename.group()!r}，请改成观众可读的标题")
     compiled["title"] = title
     compiled["subtitle"] = edited_fields.get("subtitle", "").strip()
     compiled["descriptor"] = edited_fields.get("descriptor", "").strip()
@@ -807,9 +839,19 @@ def _apply_clip_edits(
             ch_time = edited_fields.get(f"chapter.{idx}.time", "").strip()
             if not ch_label:
                 errors.append(f"[{clip_label}] chapter.{idx}.label: 章节标题不能为空")
+            base_ch = dict(orig_chapters[idx - 1]) if idx - 1 < len(orig_chapters) and isinstance(orig_chapters[idx - 1], Mapping) else {}
             s_ms, e_ms = 0, 0
             try:
-                s_ms, e_ms = parse_time_window_ms(ch_time)
+                original_start, original_end = base_ch.get("start_ms"), base_ch.get("end_ms")
+                if (
+                    type(original_start) is int
+                    and type(original_end) is int
+                    and 0 <= original_start < original_end
+                    and ch_time == f"{format_ms_mmss(original_start)}-{format_ms_mmss(original_end)}"
+                ):
+                    s_ms, e_ms = original_start, original_end
+                else:
+                    s_ms, e_ms = parse_time_window_ms(ch_time)
                 if prev_end >= 0 and s_ms < prev_end:
                     errors.append(
                         f"[{clip_label}] chapter.{idx}.time: 时间窗不单调（起点 {s_ms}ms 小于上一章终点 {prev_end}ms）"
@@ -818,7 +860,6 @@ def _apply_clip_edits(
             except ValueError as exc:
                 errors.append(f"[{clip_label}] chapter.{idx}.time: {exc}")
 
-            base_ch = dict(orig_chapters[idx - 1]) if idx - 1 < len(orig_chapters) and isinstance(orig_chapters[idx - 1], Mapping) else {}
             base_ch["index"] = idx
             base_ch["chapter_id"] = str(base_ch.get("chapter_id") or f"ch_{idx:02d}")
             base_ch["label"] = ch_label
@@ -957,7 +998,6 @@ def _apply_clip_edits(
 
     # 6. 封面文案
     cover = dict(compiled.get("cover") or {}) if isinstance(compiled.get("cover"), Mapping) else {}
-    cover_headline = edited_fields.get("cover.headline", "").strip()
     if not cover_headline:
         errors.append(f"[{clip_label}] cover.headline: 封面主标题不能为空")
     cover["headline"] = cover_headline
@@ -1036,8 +1076,10 @@ def apply_copy_sheet(
         if isinstance(loaded_ov, dict):
             raw_overlay = loaded_ov
     elif overlay_file is None:
-        # 自动探测同目录 overlay_spec.json（当编订表含 overlay.* 行或 base-sha256 与其匹配时一并纳入锁版）
+        # 与默认包装入口使用同一旁路文件优先级。
         sibling_ov = spec_file.with_name("overlay_spec.json")
+        if not sibling_ov.is_file() and spec_file.parent.name == "polish":
+            sibling_ov = spec_file.parent.parent / "overlay_spec.json"
         if sibling_ov.is_file():
             try:
                 cand_ov = read_json(sibling_ov)

@@ -48,6 +48,19 @@ TAGGING_SYSTEM_PROMPT = (
     "mood (calm|energetic|tech|cinematic|corporate|warm_life|dramatic|minimal 子集), quality_score (1.0..5.0)。"
 )
 
+SEGMENT_TAGGING_SYSTEM_PROMPT = (
+    "你是空镜素材编目员。输入从左到右是同一素材片段在 15%、50%、85% 的三帧。"
+    "只描述画面可证实的事实；看不清的文字、人物身份、用途保留未知。\n"
+    "严格只输出单个合法 JSON 对象（严禁任何额外说明）：\n"
+    '{"scene_type": "static_same_shot 或 multi_scene_progression", '
+    '"reusable_as_distinct_shot": true 或 false, '
+    '"visual_summary_zh": "中文简述", '
+    '"tags_zh": ["中文关键词1", "中文关键词2"]}\n'
+    "硬约束：scene_type 字段只能原样填英文枚举值 static_same_shot 或 multi_scene_progression，严禁填中文场景类别！"
+    "主体与构图基本不变（含手势、轻微移镜、同一界面上的小变化）填 static_same_shot，此时 reusable_as_distinct_shot 填 false；"
+    "主体、视角或可读页面内容有明显推进时填 multi_scene_progression，若画面清晰、内容有辨识度且适合独立用作空镜则 reusable_as_distinct_shot 填 true（纯虚焦/纯椅子背影过场填 false）。"
+)
+
 SCORING_SYSTEM_PROMPT = (
     "你是严谨的口播空镜质检审片员。根据口播语义与候选缩略图，严格输出单个合法 JSON 对象：\n"
     "relevance (1..5), cleanliness (1..5), face_safety (1..5), tone_harmony (1..5), "
@@ -340,6 +353,34 @@ class DualModeVlmClient:
         if fallback_model is not None:
             result["fallback_model"] = fallback_model
         return result
+
+    def tag_segment_strip(self, image_path: str | Path) -> dict[str, Any]:
+        """盲标片段三帧拼图，素材库只记录画面事实。"""
+
+        raw_text, _, model, _ = self._call_vlm_text_with_meta(
+            Path(image_path), SEGMENT_TAGGING_SYSTEM_PROMPT, "请按要求标注这段空镜。",
+        )
+        try:
+            parsed = extract_json_object(raw_text)
+            scene = parsed["scene_type"]
+            reusable = parsed["reusable_as_distinct_shot"]
+            visual = parsed["visual_summary_zh"]
+            tags = parsed["tags_zh"]
+            if (scene not in ("static_same_shot", "multi_scene_progression")
+                    or type(reusable) is not bool or not isinstance(visual, str) or not visual.strip()
+                    or not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags)):
+                raise ValueError
+        except (KeyError, ValueError):
+            raise ValueError("VLM 分段标注响应缺少有效字段") from None
+        if self.mode == "ollama":
+            model = model or os.environ.get("OLLAMA_VLM_MODEL") or DEFAULT_OLLAMA_VLM_MODEL
+        return {
+            "scene_type": scene,
+            "reusable_as_distinct_shot": reusable and scene == "multi_scene_progression",
+            "visual_summary_zh": visual.strip(),
+            "tags_zh": [tag.strip() for tag in tags if tag.strip()],
+            "tag_model": model or DEFAULT_MLX_VLM_MODEL,
+        }
 
     def score_candidate_thumbnail(
         self,

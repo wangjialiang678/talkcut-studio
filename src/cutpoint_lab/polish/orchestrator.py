@@ -1,4 +1,6 @@
-"""`video-polish` 总控编排与单遍 FFmpeg 复杂滤镜合成管线（Layer 1 零重依赖）。
+from __future__ import annotations
+
+__doc__ = """`video-polish` 总控编排与单遍 FFmpeg 复杂滤镜合成管线（Layer 1 零重依赖）。
 
 核心职责：
 1. 双入口归一化（`PolishInputContext`）：同时兼容 `talkcut` 产出的 `handoff.json (v1)` 与任意外部 `MP4 (+ 可选 SRT)`；
@@ -9,8 +11,6 @@
 5. 支持 `--preview-window` 极速短窗预演、SHA-256 阶段增量缓存（`.state.json`）、渲染后机器质检（`-xerror` + `ebur128` + `bt709`）与
    `talkcut.polish_manifest/v1` 强校验落盘（四态硬隔离，`human_review` 永不自动通过）。
 """
-
-from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -62,7 +62,12 @@ from ..style_pack import (
     compute_bgm_confirm_sha256,
     resolve_effective_plan,
 )
-from .copy_sheet import compute_overlay_copy_sha256, export_copy_sheet, verify_copy_confirmation
+from .copy_sheet import (
+    CAMERA_FILENAME_RE,
+    compute_overlay_copy_sha256,
+    export_copy_sheet,
+    verify_copy_confirmation,
+)
 from .gate2_snapshot import (
     compute_overlay_window_fingerprint,
     discover_effective_multicam_plan,
@@ -450,11 +455,15 @@ def discover_sidecars(
 
     overlay_data: dict[str, Any] | None = None
     if overlay_path is not None:
-        raw_ov = read_json(overlay_path)
-        errs = validate_contract(raw_ov, SCHEMA_OVERLAY_SPEC)
-        if errs:
-            raise PolishError(f"overlay_spec.json 契约校验失败: {'; '.join(errs)}")
-        overlay_data = raw_ov
+        raw_ov = overlay_path.read_text(encoding="utf-8").strip()
+        parsed_ov = json.loads(raw_ov) if raw_ov else {}
+        if overlay_spec_arg is None and parsed_ov == {}:
+            overlay_path = None
+        else:
+            errs = validate_contract(parsed_ov, SCHEMA_OVERLAY_SPEC)
+            if errs:
+                raise PolishError(f"overlay_spec.json 契约校验失败: {'; '.join(errs)}")
+            overlay_data = parsed_ov
 
     sfx_data: dict[str, Any] | None = None
     if sfx_path is not None:
@@ -1797,6 +1806,10 @@ def build_single_pass_filtergraph(
             raw_mode = str(slot.get("mode") or "cover").strip().lower()
             slot_placement = slot.get("placement") if isinstance(slot.get("placement"), Mapping) else {}
             slot_placement_mode = str(slot_placement.get("mode") or "").strip().lower()
+            sel_meta = slot.get("selected") if isinstance(slot.get("selected"), Mapping) else {}
+            sel_w = int(sel_meta.get("width") or 0)
+            sel_h = int(sel_meta.get("height") or 0)
+            is_native_portrait_broll = sel_w > 0 and sel_h > sel_w
             use_letterbox_blur = (
                 raw_mode == "letterbox_blur"
                 or slot_placement_mode == "letterbox_blur"
@@ -1804,6 +1817,7 @@ def build_single_pass_filtergraph(
                     str(broll_placement or "").strip().lower() == "letterbox_blur"
                     and target_h > target_w
                     and raw_mode == "cover"
+                    and not is_native_portrait_broll
                 )
             )
             b_lbl = f"br_v{broll_slots_applied}"
@@ -2376,46 +2390,163 @@ def _resolve_polish_style_bundle(
     }
 
 
+def _detect_opening_reorder_ms(
+    duration_ms: int,
+    cuts: Sequence[Mapping[str, Any]],
+    segments: Sequence[Mapping[str, Any]],
+) -> int:
+    limit = min(30_000, duration_ms * 35 // 100)
+    reorder_times = [
+        cut["timeline_ms"]
+        for cut in cuts
+        if isinstance(cut, Mapping)
+        and cut.get("kind") == "reorder"
+        and type(cut.get("timeline_ms")) is int
+        and 0 < cut["timeline_ms"] <= limit
+    ]
+    if reorder_times:
+        return min(reorder_times)
+
+    for spans, time_key in ((cuts, "timeline_ms"), (segments, "start_ms")):
+        previous_source = None
+        for span in spans:
+            if not isinstance(span, Mapping):
+                previous_source = None
+                continue
+            source_start = span.get("source_start_ms")
+            timeline = span.get(time_key)
+            if (
+                type(source_start) is int
+                and previous_source is not None
+                and source_start < previous_source
+                and type(timeline) is int
+                and 0 < timeline <= limit
+            ):
+                return timeline
+            previous_source = source_start if type(source_start) is int else None
+    return 0
+
+
 def _resolve_body_start_ms(
     duration_ms: int,
     chapters: Sequence[Mapping[str, Any]],
     segments: Sequence[Mapping[str, Any]],
     *,
+    cuts: Sequence[Mapping[str, Any]] = (),
+    handoff: Mapping[str, Any] | None = None,
     effective_plan: Mapping[str, Any] | None = None,
     style_state: Mapping[str, Any] | None = None,
 ) -> int:
     """推导开场段结束 / 正文起始时间戳（毫秒），供 `title_appear_section == 'body'` 与 `opening_only` 音效使用。"""
 
+    handoff = handoff or {}
+    reorder_ms = _detect_opening_reorder_ms(
+        duration_ms,
+        handoff.get("cuts") or cuts,
+        segments or handoff.get("segments") or (),
+    )
+    if reorder_ms:
+        return reorder_ms
+
     for src in (style_state, effective_plan):
         if isinstance(src, Mapping):
             for key in ("body_start_ms", "opening_end_ms"):
                 val = src.get(key)
-                if isinstance(val, int) and not isinstance(val, bool) and 0 < val < duration_ms:
+                if type(val) is int and 0 <= val < duration_ms:
                     return val
 
     valid_chapters = [ch for ch in chapters if isinstance(ch, Mapping)]
-    if len(valid_chapters) >= 2:
-        s2 = valid_chapters[1].get("start_ms")
-        if isinstance(s2, int) and 0 < s2 < duration_ms:
-            return s2
-    if valid_chapters:
-        e1 = valid_chapters[0].get("end_ms")
-        if isinstance(e1, int) and 0 < e1 < duration_ms:
-            return e1
+    if not valid_chapters:
+        return 0
+    first = valid_chapters[0]
+    start = first.get("start_ms", 0)
+    if first.get("kind") == "body":
+        return start if type(start) is int and 0 < start < duration_ms * 0.4 else 0
+    if start != 0:
+        return 0
+    title = str(first.get("title") or first.get("label") or first.get("short_title") or "").lower()
+    labeled_opening = any(
+        word in title for word in ("开场", "金句", "钩子", "导语", "片头", "引子", "序幕", "opening", "hook", "intro")
+    )
+    if len(valid_chapters) == 1:
+        end = first.get("end_ms")
+        if labeled_opening and type(end) is int and 0 < end <= min(30_000, duration_ms * 35 // 100):
+            return end
+    else:
+        next_start = valid_chapters[1].get("start_ms")
+        # 明确命名的短开场可以占短片较大比例，未命名章节须满足更紧的推断窗口。
+        chapter_limit = min(35_000, duration_ms // 2 if labeled_opening else duration_ms * 35 // 100)
+        if type(next_start) is int and 0 < next_start <= chapter_limit:
+            return next_start
+    return 0
 
-    valid_segs = [sg for sg in segments if isinstance(sg, Mapping)]
-    if len(valid_segs) >= 2:
-        s2 = valid_segs[1].get("start_ms")
-        if isinstance(s2, int) and 0 < s2 < duration_ms:
-            return s2
-    if valid_segs:
-        e1 = valid_segs[0].get("end_ms")
-        if isinstance(e1, int) and 0 < e1 < duration_ms:
-            return e1
 
-    if duration_ms > 800:
-        return min(8000, max(500, duration_ms // 4))
-    return max(1, duration_ms // 3)
+def _clean_default_title(raw_title: str) -> str:
+    cleaned = CAMERA_FILENAME_RE.sub(" ", raw_title)
+    cleaned = re.sub(r"\.(?:mp4|mov|m4v|mxf)$", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip(" _-—–·.()[]（）【】")
+
+
+def _default_polish_chapters(
+    ctx: PolishInputContext,
+    body_start_ms: int,
+    title: str,
+) -> list[dict[str, Any]]:
+    duration_ms = ctx.duration_ms
+    body_segments = sorted(
+        (
+            seg for seg in ctx.segments
+            if type(seg.get("start_ms")) is int and body_start_ms <= seg["start_ms"] < duration_ms
+        ),
+        key=lambda seg: seg["start_ms"],
+    )
+    boundaries = [body_start_ms]
+    body_duration = duration_ms - body_start_ms
+    if duration_ms >= 45_000 and body_duration >= 3_000:
+        count = 4 if duration_ms >= 120_000 and body_duration >= 4_000 else 3
+        natural_starts = sorted({seg["start_ms"] for seg in body_segments if seg["start_ms"] > body_start_ms})
+        next_candidate = 0
+        for index in range(1, count):
+            ideal = body_start_ms + body_duration * index // count
+            if len(natural_starts) >= count - 1:
+                # 留出足够的后续字幕边界，保证每章都有独立时间窗。
+                end_candidate = len(natural_starts) - (count - 1 - index)
+                picked = min(range(next_candidate, end_candidate), key=lambda i: abs(natural_starts[i] - ideal))
+                boundaries.append(natural_starts[picked])
+                next_candidate = picked + 1
+            else:
+                radius = body_duration // (2 * count)
+                candidates = (start for start in natural_starts if abs(start - ideal) < radius)
+                boundaries.append(min(candidates, key=lambda start: (abs(start - ideal), start), default=ideal))
+    boundaries.append(duration_ms)
+
+    chapters = []
+    for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]), start=1):
+        label = ""
+        if len(boundaries) > 2:
+            for seg in body_segments:
+                if not start <= seg["start_ms"] < end:
+                    continue
+                phrase = re.sub(
+                    r"^(?:(?:嗯+|啊+|然后|就是|就是说|那个|这个|那么)[ ，,、。]+)+",
+                    "",
+                    str(seg.get("text") or "").strip(),
+                )
+                phrase = re.split(r"[，。！？、；,.!?;]", phrase, maxsplit=1)[0].strip()
+                if len(phrase) >= 3:
+                    label = " ".join(phrase.split()[:5])[:16].strip()
+                    break
+        label = label or (f"第{index}节" if len(boundaries) > 2 else title)
+        chapters.append({
+            "chapter_id": f"ch_{index:02d}",
+            "index": index,
+            "kind": "body",
+            "title": label,
+            "short_title": label[:8],
+            "start_ms": start,
+            "end_ms": end,
+        })
+    return chapters
 
 
 def _select_visual_layout_mode(
@@ -3205,6 +3336,7 @@ def _sync_transitional_manifest_after_video_replace(
     *,
     final_video_meta: Mapping[str, Any],
     machine_qc: Mapping[str, Any],
+    delivery_checklist: Mapping[str, Any],
 ) -> None:
     """紧接 `os.replace` 后立即同步过渡清单的新成片 SHA 与 `human_review=pending`，防止后续阶段异常留下失配清单。"""
 
@@ -3226,6 +3358,7 @@ def _sync_transitional_manifest_after_video_replace(
         qc = {}
         prev["qc"] = qc
     qc["machine_qc"] = copy.deepcopy(dict(machine_qc))
+    qc["delivery_checklist"] = copy.deepcopy(dict(delivery_checklist))
     qc["human_review"] = {
         "status": "pending",
         "board_html_rel_path": None,
@@ -3397,6 +3530,196 @@ class PolishOrchestrator:
                 error={"code": exc.exit_category.name, "message": exc.message},
             )
 
+    def _prepare_draft_overlay(
+        self,
+        ctx: PolishInputContext,
+        sidecars: Mapping[str, Any],
+        *,
+        style_bundle: Mapping[str, Any],
+        aspect: str,
+        polish_spec: Mapping[str, Any],
+        visual_segments: Sequence[Mapping[str, Any]],
+        refresh_stale: bool = False,
+    ) -> tuple[dict[str, Any] | None, Path | None, list[str]]:
+        """复用 Track B 自动规划，给 Gate 2 编订表提供可审阅的动效文案。"""
+
+        effective_plan = style_bundle["effective_plan"]
+        brand_profile = sidecars["brand_profile"]
+        warnings: list[str] = []
+        overlay_spec: dict[str, Any] | None = (
+            copy.deepcopy(dict(sidecars["overlay_spec"]))
+            if isinstance(sidecars.get("overlay_spec"), Mapping)
+            else None
+        )
+        overlay_spec_path: Path | None = sidecars.get("overlay_spec_path")
+        plan_overlay_cfg = effective_plan.get("overlay") if isinstance(effective_plan.get("overlay"), Mapping) else {}
+        auto_overlay_enabled = bool(plan_overlay_cfg.get("auto_overlay_enabled"))
+        ov_plugin_ok = (self.plugin_runner.repo_root / "plugins" / "overlay_bridge").is_dir()
+
+        if overlay_spec is not None and _is_auto_planned_overlay_spec(overlay_spec) and not auto_overlay_enabled:
+            overlay_spec = None
+            overlay_spec_path = None
+        elif auto_overlay_enabled and not ctx.visual_only and ov_plugin_ok:
+            target_size = resolve_target_size(aspect, (ctx.width, ctx.height))
+            chapters = [dict(c) for c in (polish_spec.get("chapters") or ctx.chapters) if isinstance(c, Mapping)]
+            body_start_ms = _resolve_body_start_ms(
+                ctx.duration_ms,
+                chapters,
+                ctx.segments,
+                cuts=ctx.cuts,
+                effective_plan=effective_plan,
+                style_state=sidecars.get("style_state"),
+            )
+            copy_hash = _compute_copy_sheet_hash_for_overlay(polish_spec)
+            multicam_plan = sidecars.get("multicam_plan")
+            auto_ov_fp = _compute_auto_overlay_plan_fingerprint(
+                style_id=style_bundle["pack_id"],
+                aspect=aspect,
+                target_size=target_size,
+                fps=ctx.fps,
+                duration_ms=ctx.duration_ms,
+                body_start_ms=body_start_ms,
+                preview_window=None,
+                copy_hash=copy_hash,
+                effective_plan=effective_plan,
+                brand_profile=brand_profile,
+                broll_plan=sidecars.get("broll_plan"),
+                segments=visual_segments,
+                chapters=chapters,
+                speakers=ctx.speakers,
+                quotes=ctx.quotes,
+                theme=ctx.theme,
+                multicam_plan=multicam_plan,
+            )
+            need_auto_plan = (
+                overlay_spec is None
+                or not overlay_spec.get("events")
+                or (
+                    refresh_stale
+                    and _is_auto_planned_overlay_spec(overlay_spec)
+                    and str(overlay_spec.get("plan_fingerprint") or "") != auto_ov_fp
+                )
+            )
+            if need_auto_plan:
+                work_dir = ctx.polish_dir / "work"
+                work_dir.mkdir(parents=True, exist_ok=True)
+                auto_spec_target = ctx.polish_dir / "overlay_spec.json"
+                synth_handoff = _build_synthesized_handoff(
+                    ctx,
+                    video_path=ctx.video_path,
+                    duration_ms=ctx.duration_ms,
+                    segments=visual_segments,
+                    chapters=chapters,
+                    cuts=ctx.cuts,
+                    cuts_ms=ctx.cuts_ms,
+                )
+                plan_backend = str(plan_overlay_cfg.get("backend") or "auto").strip().lower()
+                brand_backend = str((brand_profile.get("engines") or {}).get("overlay_backend") or "auto").strip().lower()
+                overlay_backend = (
+                    plan_backend
+                    if plan_backend in {"rk", "hyperframes"}
+                    else (brand_backend if brand_backend in {"auto", "rk", "hyperframes"} else "auto")
+                )
+                ap_params: dict[str, Any] = {
+                    "handoff": synth_handoff,
+                    "effective_plan": effective_plan,
+                    "aspect": aspect,
+                    "style_id": style_bundle["pack_id"],
+                    "preview_window": None,
+                    "copy_hash": copy_hash,
+                    "plan_fingerprint": auto_ov_fp,
+                    "copy_sheet": polish_spec,
+                    "brand_profile": brand_profile,
+                    "broll_plan": sidecars.get("broll_plan"),
+                    "body_start_ms": body_start_ms,
+                    "backend": overlay_backend,
+                    "canvas": {
+                        "width": target_size[0],
+                        "height": target_size[1],
+                        "fps": ctx.fps,
+                        "duration_ms": ctx.duration_ms,
+                    },
+                }
+                if isinstance(multicam_plan, Mapping):
+                    ap_params["multicam_plan"] = dict(multicam_plan)
+                ap_result = self._try_run_plugin(
+                    "overlay_bridge",
+                    [],
+                    input_payload={
+                        "schema_version": "talkcut.plugin_req/v1",
+                        "action": "auto_plan",
+                        "workdir": str(work_dir),
+                        "params": ap_params,
+                    },
+                    output_path=work_dir / "overlay_auto_plan_init_result.json",
+                )
+                if ap_result is not None and ap_result.ok and isinstance(ap_result.output_data, Mapping):
+                    ap_data = (
+                        ap_result.output_data.get("data")
+                        if isinstance(ap_result.output_data.get("data"), Mapping)
+                        else ap_result.output_data
+                    )
+                    planned_spec = ap_data.get("overlay_spec")
+                    if isinstance(planned_spec, Mapping):
+                        overlay_spec = dict(planned_spec)
+                        overlay_spec_path = auto_spec_target
+                        atomic_write_json(auto_spec_target, overlay_spec)
+                    for w in ap_result.warnings:
+                        if w not in warnings:
+                            warnings.append(w)
+                else:
+                    ap_err = (
+                        (ap_result.error or {}).get("message")
+                        if ap_result is not None and isinstance(ap_result.error, Mapping)
+                        else "auto_plan 执行失败"
+                    )
+                    warnings.append(f"编订表预跑 overlay_bridge auto_plan 不可用 ({ap_err})，编订表暂不含自动动效草案")
+
+        return overlay_spec, overlay_spec_path, warnings
+
+    def _prepare_export_overlay(
+        self,
+        polish_dir: Path,
+        polish_spec: Mapping[str, Any],
+        *,
+        subtitle_polish_enabled: bool,
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        input_ref = polish_spec.get("input_rel_path")
+        source = polish_dir / input_ref if isinstance(input_ref, str) and input_ref else None
+        if source is None or not source.is_file():
+            source = _find_handoff_in_dir(polish_dir.parent)
+        if source is None:
+            return None, []
+        is_handoff = _is_handoff_json_file(source)
+        with self._acquire_cut_lock(source.parent if is_handoff else polish_dir.parent):
+            ctx, sidecars = load_polish_input_context(
+                source,
+                workdir=polish_dir if is_handoff else polish_dir.parent,
+                visual_only=polish_spec.get("visual_only") is True,
+                ffprobe_bin=self.ffprobe_bin,
+            )
+            style_bundle = _resolve_polish_style_bundle(
+                ctx,
+                brand_profile=sidecars["brand_profile"],
+                is_picture_locked=_is_picture_locked_context(ctx),
+                style_state=sidecars.get("style_state"),
+                spec_meta=polish_spec,
+            )
+            visual_segments = ctx.segments
+            if subtitle_polish_enabled and (diff_path := polish_dir / "subtitle_polish_diff.json").is_file():
+                diff = read_json(diff_path)
+                if isinstance(diff, Mapping) and isinstance(diff.get("polished_segments"), list):
+                    visual_segments = diff["polished_segments"]
+            overlay, _, warnings = self._prepare_draft_overlay(
+                ctx,
+                sidecars,
+                style_bundle=style_bundle,
+                aspect=normalize_aspect_label(str(polish_spec.get("aspect") or "9:16")),
+                polish_spec=polish_spec,
+                visual_segments=visual_segments,
+            )
+            return overlay, warnings
+
     @_locked_input_op
     def init_project(
         self,
@@ -3468,17 +3791,24 @@ class PolishOrchestrator:
         # 生成初始 polish_spec.json（草稿，后续由 copy_sheet 编译为 polish_spec.compiled.json）
         if not spec_path.is_file():
             palette = brand_profile.get("palette") or {}
-            typo = brand_profile.get("typography") or {}
-            chapters = ctx.chapters or [
-                {
-                    "chapter_id": "ch_01",
-                    "index": 1,
-                    "title": ctx.theme.get("title") or ctx.project_id,
-                    "short_title": (ctx.theme.get("title") or "正文")[:8],
-                    "start_ms": 0,
-                    "end_ms": ctx.duration_ms,
-                }
-            ]
+            typo = effective_plan["typography"]
+            title = _clean_default_title(str(ctx.theme.get("title") or ctx.project_id)) or "视频分享"
+            body_start_ms = _resolve_body_start_ms(
+                ctx.duration_ms,
+                ctx.chapters,
+                ctx.segments,
+                cuts=ctx.cuts,
+                effective_plan=effective_plan,
+                style_state=sidecars.get("style_state"),
+            )
+            chapters = (
+                _default_polish_chapters(ctx, body_start_ms, title)
+                if not ctx.chapters or (len(ctx.chapters) == 1 and ctx.duration_ms >= 45_000)
+                else ctx.chapters
+            )
+            if len(chapters) == 1 and CAMERA_FILENAME_RE.search(str(chapters[0].get("title") or "")):
+                chapter_title = _clean_default_title(str(chapters[0]["title"])) or title
+                chapters = [{**chapters[0], "title": chapter_title, "short_title": chapter_title[:8]}]
             raw_init_subtitle = str(ctx.theme.get("subtitle") or "")
             init_title_style = str(effective_plan["visual"].get("title_style") or "").strip()
             if init_title_style == "editorial_frameless" and _looks_like_personal_bio(raw_init_subtitle):
@@ -3492,11 +3822,13 @@ class PolishOrchestrator:
                 "clip_id": ctx.cut_name,
                 "project_id": ctx.project_id,
                 "cut_name": ctx.cut_name,
+                "input_rel_path": _rel_posix(ctx.handoff_path or ctx.video_path, ctx.polish_dir),
+                "visual_only": ctx.visual_only,
                 "aspect": norm_aspect,
                 "scene": style_bundle["scene"],
                 "style_pack": style_bundle["pack_id"],
                 "effective_plan_sha256": effective_plan["plan_sha256"],
-                "title": str(ctx.theme.get("title") or ctx.project_id),
+                "title": title,
                 "subtitle": raw_init_subtitle,
                 "descriptor": "",
                 "footer": "",
@@ -3504,7 +3836,7 @@ class PolishOrchestrator:
                 "chapters": chapters,
                 "quotes": ctx.quotes,
                 "cover": {
-                    "headline": str(ctx.theme.get("title") or ctx.project_id),
+                    "headline": title,
                     "subhead": str(ctx.theme.get("subtitle") or ""),
                     "badge": _clean_brand_text((brand_profile.get("identity") or {}).get("channel_name")),
                 },
@@ -3516,9 +3848,9 @@ class PolishOrchestrator:
                     "title": 62,
                     "subtitle": 54,
                     "caption": int(
-                        typo.get("subtitle_size_9_16", typo.get("subtitle_size_9x16", 62))
+                        typo.get("subtitle_size_9_16", 62)
                         if norm_aspect == "9:16"
-                        else typo.get("subtitle_size_16_9", typo.get("subtitle_size_16x9", 46))
+                        else typo.get("subtitle_size_16_9", 46)
                     ),
                 },
             }
@@ -3547,136 +3879,16 @@ class PolishOrchestrator:
             polish_spec["aspect"] = norm_aspect
             atomic_write_json(spec_path, polish_spec)
 
-        # P1-01 + P1-04：启用 auto_overlay_enabled 时在 init 阶段先行自动编排 overlay_spec.json，使动效文案草案纳入 Gate 2 编订表审阅
-        init_warnings: list[str] = list(sidecars.get("warnings") or [])
-        init_overlay_spec: dict[str, Any] | None = (
-            copy.deepcopy(dict(sidecars["overlay_spec"]))
-            if isinstance(sidecars.get("overlay_spec"), Mapping)
-            else None
+        init_overlay_spec, init_overlay_spec_path, overlay_warnings = self._prepare_draft_overlay(
+            ctx,
+            sidecars,
+            style_bundle=style_bundle,
+            aspect=norm_aspect,
+            polish_spec=polish_spec,
+            visual_segments=sub_polish["visible_segments"] if sub_polish is not None else ctx.segments,
+            refresh_stale=True,
         )
-        init_overlay_spec_path: Path | None = sidecars.get("overlay_spec_path")
-        init_plan_overlay_cfg = effective_plan.get("overlay") if isinstance(effective_plan.get("overlay"), Mapping) else {}
-        init_auto_overlay_enabled = bool(init_plan_overlay_cfg.get("auto_overlay_enabled"))
-        init_ov_plugin_ok = (self.plugin_runner.repo_root / "plugins" / "overlay_bridge").is_dir()
-
-        if init_overlay_spec is not None and _is_auto_planned_overlay_spec(init_overlay_spec) and not init_auto_overlay_enabled:
-            init_overlay_spec = None
-            init_overlay_spec_path = None
-        elif init_auto_overlay_enabled and not ctx.visual_only and init_ov_plugin_ok:
-            init_target_size = resolve_target_size(norm_aspect, (ctx.width, ctx.height))
-            init_chapters = [dict(c) for c in (polish_spec.get("chapters") or ctx.chapters) if isinstance(c, Mapping)]
-            init_body_start_ms = _resolve_body_start_ms(
-                ctx.duration_ms,
-                init_chapters,
-                ctx.segments,
-                effective_plan=effective_plan,
-                style_state=sidecars.get("style_state"),
-            )
-            init_visual_segments = sub_polish["visible_segments"] if sub_polish is not None else ctx.segments
-            init_copy_hash = _compute_copy_sheet_hash_for_overlay(polish_spec)
-            init_multicam_plan = sidecars.get("multicam_plan")
-            init_auto_ov_fp = _compute_auto_overlay_plan_fingerprint(
-                style_id=style_bundle["pack_id"],
-                aspect=norm_aspect,
-                target_size=init_target_size,
-                fps=ctx.fps,
-                duration_ms=ctx.duration_ms,
-                body_start_ms=init_body_start_ms,
-                preview_window=None,
-                copy_hash=init_copy_hash,
-                effective_plan=effective_plan,
-                brand_profile=brand_profile,
-                broll_plan=sidecars.get("broll_plan"),
-                segments=init_visual_segments,
-                chapters=init_chapters,
-                speakers=ctx.speakers,
-                quotes=ctx.quotes,
-                theme=ctx.theme,
-                multicam_plan=init_multicam_plan,
-            )
-            need_init_auto_plan = (
-                init_overlay_spec is None
-                or (
-                    _is_auto_planned_overlay_spec(init_overlay_spec)
-                    and str(init_overlay_spec.get("plan_fingerprint") or "") != init_auto_ov_fp
-                )
-            )
-            if need_init_auto_plan:
-                init_work_dir = ctx.polish_dir / "work"
-                init_work_dir.mkdir(parents=True, exist_ok=True)
-                init_auto_spec_target = ctx.polish_dir / "overlay_spec.json"
-                synth_handoff_init = _build_synthesized_handoff(
-                    ctx,
-                    video_path=ctx.video_path,
-                    duration_ms=ctx.duration_ms,
-                    segments=init_visual_segments,
-                    chapters=init_chapters,
-                    cuts=ctx.cuts,
-                    cuts_ms=ctx.cuts_ms,
-                )
-                init_plan_backend = str(init_plan_overlay_cfg.get("backend") or "auto").strip().lower()
-                init_brand_backend = str((brand_profile.get("engines") or {}).get("overlay_backend") or "auto").strip().lower()
-                init_overlay_backend = (
-                    init_plan_backend
-                    if init_plan_backend in {"rk", "hyperframes"}
-                    else (init_brand_backend if init_brand_backend in {"auto", "rk", "hyperframes"} else "auto")
-                )
-                init_ap_params: dict[str, Any] = {
-                    "handoff": synth_handoff_init,
-                    "effective_plan": effective_plan,
-                    "aspect": norm_aspect,
-                    "style_id": style_bundle["pack_id"],
-                    "preview_window": None,
-                    "copy_hash": init_copy_hash,
-                    "plan_fingerprint": init_auto_ov_fp,
-                    "copy_sheet": polish_spec,
-                    "brand_profile": brand_profile,
-                    "broll_plan": sidecars.get("broll_plan"),
-                    "body_start_ms": init_body_start_ms,
-                    "backend": init_overlay_backend,
-                    "canvas": {
-                        "width": init_target_size[0],
-                        "height": init_target_size[1],
-                        "fps": ctx.fps,
-                        "duration_ms": ctx.duration_ms,
-                    },
-                    "out_spec_path": str(init_auto_spec_target),
-                }
-                if isinstance(init_multicam_plan, Mapping):
-                    init_ap_params["multicam_plan"] = dict(init_multicam_plan)
-                ap_init = self._try_run_plugin(
-                    "overlay_bridge",
-                    [],
-                    input_payload={
-                        "schema_version": "talkcut.plugin_req/v1",
-                        "action": "auto_plan",
-                        "workdir": str(init_work_dir),
-                        "params": init_ap_params,
-                    },
-                    output_path=init_work_dir / "overlay_auto_plan_init_result.json",
-                )
-                if ap_init is not None and ap_init.ok and isinstance(ap_init.output_data, Mapping):
-                    ap_data = (
-                        ap_init.output_data.get("data")
-                        if isinstance(ap_init.output_data.get("data"), Mapping)
-                        else ap_init.output_data
-                    )
-                    planned_spec = ap_data.get("overlay_spec")
-                    if isinstance(planned_spec, Mapping):
-                        init_overlay_spec = dict(planned_spec)
-                        init_overlay_spec_path = init_auto_spec_target
-                        if not init_auto_spec_target.is_file():
-                            atomic_write_json(init_auto_spec_target, init_overlay_spec)
-                    for w in ap_init.warnings:
-                        if w not in init_warnings:
-                            init_warnings.append(w)
-                else:
-                    ap_err = (
-                        (ap_init.error or {}).get("message")
-                        if ap_init is not None and isinstance(ap_init.error, Mapping)
-                        else "auto_plan 执行失败"
-                    )
-                    init_warnings.append(f"init 阶段 overlay_bridge auto_plan 不可用 ({ap_err})，编订表暂不含自动动效草案")
+        init_warnings = [*(sidecars.get("warnings") or []), *overlay_warnings]
 
         # 导出 Gate 2 画面文字编订.md（附带展示字幕精校对比区块与精校/动效文案哈希供人工确认锁版）
         sheet_path = ctx.polish_dir / "画面文字编订.md"
@@ -3689,6 +3901,7 @@ class PolishOrchestrator:
             subtitle_polish_diff_md=sub_polish["diff_markdown"] if sub_polish else None,
             subtitle_polished_srt_path=sub_polish["srt_path"] if sub_polish else None,
             subtitle_polish_diff_path=sub_polish["diff_json_path"] if sub_polish else None,
+            discover_overlay=False,
         )
 
         # 若 auto_activated 且尚无 camera_plan.json，则自动产出 camera_plan
@@ -4045,7 +4258,7 @@ class PolishOrchestrator:
         eff_broll_plan = copy.deepcopy(sidecars.get("broll_plan")) if isinstance(sidecars.get("broll_plan"), Mapping) else None
         eff_overlay_spec = copy.deepcopy(sidecars.get("overlay_spec")) if isinstance(sidecars.get("overlay_spec"), Mapping) else None
         eff_multicam_plan = copy.deepcopy(sidecars.get("multicam_plan")) if isinstance(sidecars.get("multicam_plan"), Mapping) else None
-        eff_chapters = [dict(c) for c in (compiled_spec.get("chapters") or ctx.chapters) if isinstance(c, Mapping)]
+        eff_chapters = [dict(c) for c in (spec_meta.get("chapters") or ctx.chapters) if isinstance(c, Mapping)]
         if is_preview and preview_window is not None:
             req_dur_ms = max(200, int(round(float(preview_window) * 1000.0)))
             win_start_ms = 0
@@ -4361,10 +4574,12 @@ class PolishOrchestrator:
         stage_timings["camera_plan"] = int((time.monotonic() - t0) * 1000)
 
         # 阶段 3（前置）：Track B overlay_bridge（P1-04 来源指纹失效重算 + P1-01 Gate 2 动效锁版防漂移 + P1-05 失败联动跳过毛玻璃与保底静态标题）
+        opening_hook_detected = bool(_detect_opening_reorder_ms(eff_ctx.duration_ms, eff_ctx.cuts, eff_ctx.segments))
         resolved_body_start_ms = _resolve_body_start_ms(
             eff_ctx.duration_ms,
             eff_chapters,
             eff_ctx.segments,
+            cuts=eff_ctx.cuts,
             effective_plan=effective_plan,
             style_state=raw_style_state,
         )
@@ -4768,7 +4983,11 @@ class PolishOrchestrator:
         ass_path: Path | None = None
         fonts_dir: Path | None = None
         layout_mode = _select_visual_layout_mode(norm_aspect, camera_plan, (eff_ctx.width, eff_ctx.height))
-        eff_title = str(compiled_spec.get("title") if compiled_spec.get("title") is not None else (eff_ctx.theme.get("title") or ""))
+        eff_title = (
+            str(spec_meta["title"])
+            if spec_meta.get("title") is not None
+            else _clean_default_title(str(eff_ctx.theme.get("title") or ""))
+        )
         raw_title_style = effective_plan["visual"].get("title_style")
         resolved_title_style: str | None = (
             str(raw_title_style).strip()
@@ -4825,6 +5044,8 @@ class PolishOrchestrator:
             if isinstance(raw_title_delay_s, (int, float)) and not isinstance(raw_title_delay_s, bool)
             else None
         )
+        if resolved_body_start_ms == 0:
+            resolved_title_delay_s = 0.0
         resolved_title_delay_ms = int(round((resolved_title_delay_s or 0.0) * 1000.0))
         valid_ov_eids: set[str] = set() if (disable_track_b or dry_run) else _collect_window_event_ids(valid_ov_pairs)
         raw_suppress_plate = effective_plan["visual"].get("suppress_static_title_plate")
@@ -5522,6 +5743,39 @@ class PolishOrchestrator:
             tail_pad_s=eff_tail_pad_s,
             tail_fade_out_s=eff_tail_fade_out_s,
         )
+        overlay_events = (effective_overlay_for_sfx or {}).get("events") or []
+        title_starts_in_video = (
+            type(resolved_title_enable_ms) is int
+            and 0 <= resolved_title_enable_ms < eff_ctx.duration_ms
+        )
+        title_visible = bool(
+            title_starts_in_video
+            and eff_title.strip()
+            and (title_plate_png or backdrop_png)
+            and (resolved_title_disable_ms is None or resolved_title_disable_ms > resolved_title_enable_ms)
+        ) or _has_frosted_title_event(effective_overlay_for_sfx)
+        completeness_warnings: list[str] = []
+        late_title = (
+            type(resolved_title_enable_ms) is int
+            and resolved_title_enable_ms >= eff_ctx.duration_ms * 0.5
+        )
+        if late_title:
+            completeness_warnings.append(
+                f"顶标起显时间 {resolved_title_enable_ms}ms 已到达成片中点或更晚，包装完整度质检失败"
+            )
+        if auto_overlay_enabled and not disable_track_b and not overlay_events:
+            completeness_warnings.append("当前风格已启用自动动效，但 Track B 没有可用动效事件")
+        warnings.extend(completeness_warnings)
+        delivery_checklist = {
+            "body_start_ms": resolved_body_start_ms,
+            "opening_hook_detected": opening_hook_detected,
+            "title_visible": title_visible,
+            "chapter_count": len(eff_chapters),
+            "overlay_event_count": len(overlay_events),
+            "sfx_cue_count": active_sfx_count,
+            "broll_slot_count": fg["broll_slots_applied"],
+            "completeness_warnings": completeness_warnings,
+        }
         filter_script_path = (active_work_dir / "filter_complex_preview.txt") if is_preview else (ctx.polish_dir / "filter_complex.txt")
         filter_script_path.write_text(fg["filter_complex_text"], encoding="utf-8")
 
@@ -5781,7 +6035,7 @@ class PolishOrchestrator:
             vinfo = mqc_raw["video_info"]
             final_video_sha = file_sha256(final_video_path)
             machine_qc = {
-                "status": mqc_raw["status"],
+                "status": "fail" if late_title else mqc_raw["status"],
                 "checked_at": mqc_raw["checked_at"],
                 "decode_ok": mqc_raw["decode_ok"],
                 "audio_lufs_ok": mqc_raw["audio_lufs_ok"],
@@ -5791,7 +6045,7 @@ class PolishOrchestrator:
                 "color_bt709_ok": mqc_raw["color_bt709_ok"],
                 "overlay_stills_checked": len(overlay_windows),
                 "overlay_stills_passed": len(overlay_windows),
-                "warnings": mqc_raw["warnings"],
+                "warnings": [*mqc_raw["warnings"], *completeness_warnings],
             }
             final_video_meta = {
                 "rel_path": _rel_posix(final_video_path, ctx.polish_dir),
@@ -5812,10 +6066,11 @@ class PolishOrchestrator:
                     target_manifest_path,
                     final_video_meta=final_video_meta,
                     machine_qc=machine_qc,
+                    delivery_checklist=delivery_checklist,
                 )
         else:
             machine_qc = {
-                "status": "pending",
+                "status": "fail" if late_title else "pending",
                 "checked_at": _utc_now_iso(),
                 "decode_ok": False,
                 "audio_lufs_ok": False,
@@ -5823,7 +6078,7 @@ class PolishOrchestrator:
                 "color_bt709_ok": False,
                 "overlay_stills_checked": 0,
                 "overlay_stills_passed": 0,
-                "warnings": ["dry_run 模式未执行实际编码"],
+                "warnings": ["dry_run 模式未执行实际编码", *completeness_warnings],
             }
             final_video_sha = ""
             final_video_meta = {
@@ -6134,6 +6389,7 @@ class PolishOrchestrator:
                 "semantic_review": semantic_review,
                 "copy_confirmation": copy_confirmation,
                 "human_review": human_review,
+                "delivery_checklist": delivery_checklist,
             },
         }
 

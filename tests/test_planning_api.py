@@ -287,7 +287,7 @@ class PlanningApiTests(unittest.TestCase):
                 self.assertEqual(project.read_edl("default"), before_default)
                 self.assertEqual(
                     project.read_edl("ai-plan")["order"],
-                    ["s2", "s1", "s2", "s3"],
+                    ["s2", "s1", "s3"],
                 )
                 self.assertEqual(
                     project.read_edl("ai-plan")["label"],
@@ -306,7 +306,7 @@ class PlanningApiTests(unittest.TestCase):
             original_chat_json = selector.client.chat_json
 
             def blocking_chat_json(system: str, user: str, **kwargs):
-                if '"drop"' in system and "[s3]" in user:
+                if '"drop"' in system and "[s3 | " in user:
                     entered.set()
                     if not release.wait(2):
                         raise AssertionError("测试未释放第二主题筛选")

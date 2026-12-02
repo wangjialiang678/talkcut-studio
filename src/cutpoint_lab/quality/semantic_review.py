@@ -1,11 +1,11 @@
-"""独立语义反审员：8 类语义风险校验 + 零改字只允许最小捞回原句 ID 硬护栏 + 可撤回变更集。"""
-
 from __future__ import annotations
 
 import copy
 import json
+import math
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from ..models import Transcript, TranscriptSegment
@@ -48,10 +48,21 @@ class SemanticReviewPolicy:
 
     max_repairs: int = 2
     format_retries: int = 1
-    max_restore_ids: int = 12
-    max_restore_seconds: float = 30.0
+    max_restore_segments: int = 2
+    max_restore_seconds: float = 12.0
     context_padding_segments: int = 3
     chunk_max_segments: int = 120
+    max_total_seconds: float | None = None
+    max_restore_ids: int | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # 兼容 CLI、Studio 与旧调用传入的关键字。
+        if self.max_restore_ids is not None:
+            object.__setattr__(self, "max_restore_segments", self.max_restore_ids)
+        if self.max_total_seconds is not None and (
+            not math.isfinite(self.max_total_seconds) or self.max_total_seconds < 0
+        ):
+            raise ValueError("max_total_seconds 必须是有限非负秒数")
 
 
 def _normalize_selection_rows(transcript: Transcript, selection: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str] | None]:
@@ -88,6 +99,21 @@ def _normalize_selection_rows(transcript: Transcript, selection: dict[str, Any])
 
 def _base_segment_id(segment_id: str) -> str:
     return segment_id.partition("#")[0]
+
+
+def _playback_duration_ms(
+    transcript: Transcript,
+    rows: list[dict[str, Any]],
+    order: list[str] | None,
+) -> int:
+    """按实际保留的词区间估时，显式 order 中的复播逐次计入。"""
+    edited = apply_editor_rows(transcript, rows)
+    play_counts = Counter(order) if order is not None else None
+    return sum(
+        max(0, segment.end_ms - segment.start_ms)
+        * (1 if play_counts is None else play_counts[_base_segment_id(segment.id)])
+        for segment in edited.selected_segments()
+    )
 
 
 def build_semantic_review_payload(
@@ -427,36 +453,15 @@ def apply_semantic_restores(
         return copy.deepcopy(selection), None, None
 
     # 硬护栏 4：最小恢复预算熔断
-    if len(restore_ids) > policy.max_restore_ids:
+    restore_count = len(set(restore_ids).union(restore_cuts_by_seg))
+    if restore_count > policy.max_restore_segments:
         return (
             copy.deepcopy(selection),
             None,
-            f"单次建议捞回句数超限（{len(restore_ids)} > max_restore_ids={policy.max_restore_ids}），已自动降级为 manual",
+            f"单次建议恢复涉及句数超限（{restore_count} > max_restore_segments={policy.max_restore_segments}），已转人工",
         )
 
-    restored_ms = sum(max(0, segments_by_id[sid].end_ms - segments_by_id[sid].start_ms) for sid in restore_ids)
-    # 累加被撤销句内裁切的时长
     rows_init, order_init = _normalize_selection_rows(transcript, selection)
-    rows_init_map = {r["id"]: r for r in rows_init}
-    for sid, cut_indices in restore_cuts_by_seg.items():
-        seg = segments_by_id[sid]
-        valid_tokens = seg.valid_tokens
-        raw_cuts = rows_init_map[sid].get("cuts") if isinstance(rows_init_map[sid].get("cuts"), list) else []
-        for ci in cut_indices:
-            if 0 <= ci < len(raw_cuts) and valid_tokens:
-                cut = raw_cuts[ci]
-                st = max(0, int(cut.get("start_token", 0)))
-                en = min(len(valid_tokens) - 1, int(cut.get("end_token", st)))
-                if st <= en:
-                    restored_ms += max(0, valid_tokens[en].end_ms - valid_tokens[st].start_ms)
-
-    if restored_ms > policy.max_restore_seconds * 1000.0:
-        return (
-            copy.deepcopy(selection),
-            None,
-            f"单次建议捞回总时长超限（{restored_ms / 1000.0:.1f}s > max_restore_seconds={policy.max_restore_seconds:.1f}s），已自动降级为 manual",
-        )
-
     updated = copy.deepcopy(selection)
     rows_list = updated.get("rows")
     if not isinstance(rows_list, list):
@@ -562,6 +567,23 @@ def apply_semantic_restores(
 
     if new_order is not None:
         updated["order"] = new_order
+
+    rows_next, order_next = _normalize_selection_rows(transcript, updated)
+    before_ms = _playback_duration_ms(transcript, rows_init, order_init)
+    after_ms = _playback_duration_ms(transcript, rows_next, order_next)
+    restored_seconds = (after_ms - before_ms) / 1000
+    if restored_seconds > policy.max_restore_seconds:
+        return (
+            copy.deepcopy(selection),
+            None,
+            f"单次建议恢复总时长超限（{restored_seconds:g}s > max_restore_seconds={policy.max_restore_seconds:g}s），已转人工",
+        )
+    if policy.max_total_seconds is not None and after_ms / 1000 > policy.max_total_seconds:
+        return (
+            copy.deepcopy(selection),
+            None,
+            f"建议恢复后总时长超限（{after_ms / 1000:g}s > max_total_seconds={policy.max_total_seconds:g}s），已转人工",
+        )
 
     changeset = new_changeset(
         f"语义反审最小捞回 {len(restore_ids)} 句 / {sum(len(v) for v in restore_cuts_by_seg.values())} 处词裁切",
@@ -716,15 +738,24 @@ def run_semantic_review(
     assemble_prompt_fn: Callable[[], str],
     auto_apply: bool = False,
     policy: SemanticReviewPolicy | None = None,
+    max_total_seconds: float | None = None,
 ) -> dict[str, Any]:
     """执行独立语义反审。
 
     - auto_apply=False：单轮审查，不修改 selection，返回建议捞回清单；
     - auto_apply=True：最多迭代 policy.max_repairs 轮，直到 pass 或 manual；产出可撤回 changeset。
+    - max_total_seconds：覆盖 policy 中的恢复后总播放时长上限。
     """
 
     pol = policy or SemanticReviewPolicy()
-    system_prompt = str(assemble_prompt_fn())
+    if max_total_seconds is not None:
+        pol = replace(pol, max_total_seconds=max_total_seconds)
+    system_prompt = (
+        str(assemble_prompt_fn())
+        + "\n\n仅在缺主语、跨句断头，或核心原意被实质反转时建议最小恢复并返回 repair。"
+        "请指出具体的接缝、受影响的语义以及恢复所需的最少原声。"
+        "单纯让背景更丰满或过渡更圆顺不构成恢复理由。其他需要人工裁决的语义风险可返回 manual。"
+    )
     cur_selection = copy.deepcopy(selection)
 
     # 无任何删减直接短路零费用通过

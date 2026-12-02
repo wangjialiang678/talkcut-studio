@@ -3621,9 +3621,11 @@ class StudioApplication:
         sync_mode = bool(payload.get("sync", False))
         policy = SemanticReviewPolicy(
             max_repairs=int(payload.get("max_repairs", 2)),
-            max_restore_ids=int(payload.get("max_restore_ids", 12)),
-            max_restore_seconds=float(payload.get("max_restore_seconds", 30.0)),
+            max_restore_ids=int(payload.get("max_restore_ids", 2)),
+            max_restore_seconds=float(payload.get("max_restore_seconds", 12.0)),
         )
+        raw_max_total = payload.get("max_total_seconds")
+        max_total_seconds = float(raw_max_total) if raw_max_total is not None else None
         initial = build_semantic_review_payload(
             transcript,
             selection,
@@ -3664,6 +3666,7 @@ class StudioApplication:
                     assemble_prompt_fn=self._semantic_prompt_text,
                     auto_apply=auto_apply,
                     policy=policy,
+                    max_total_seconds=max_total_seconds,
                 )
                 changeset_ids: list[str] = []
                 if auto_apply:
