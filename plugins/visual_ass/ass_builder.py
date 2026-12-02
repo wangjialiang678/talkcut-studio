@@ -261,12 +261,15 @@ def find_best_split(
     measurer: TextMeasurer,
     font_size: int,
     max_width: int,
+    *,
+    uniform_subtitle_lock: bool = False,
 ) -> tuple[int | None, int]:
     """像素级双行最优断句求解器（对齐 03-polish-motion-sfx-cover.md §1.5.1）。
 
     返回 `(split_idx, scale_pct)`:
     - `split_idx is None`: 单行即可完整容纳，无需断行；
-    - `scale_pct`: 行级微缩百分比（默认 100；轻微超宽 ≤14% 返回 90；极端超宽按比例兜底防溢屏）。
+    - `scale_pct`: 统一模式始终为 100，旧模式保留行级微缩。
+    - 统一模式下超宽且没有合适断点时，由调用方按时间拆 cue。
     """
 
     total_w = measurer.measure(text, font_size)
@@ -276,15 +279,18 @@ def find_best_split(
     best_idx: int | None = None
     best_cost = float("inf")
     best_max_w = float("inf")
+    emergency_idx: int | None = None
+    emergency_cost = float("inf")
 
     for i in range(1, len(text)):
         left_ch = text[i - 1]
         right_ch = text[i]
 
-        # 硬约束 1：英文/数字/版本号/百分比原子保护 + 数字量词保护（绝不劈 `23|年`、`MIT`、`AI`）
-        if is_latin_token_char(left_ch) and is_latin_token_char(right_ch):
-            continue
-        if left_ch.isdigit() and right_ch in _DIGIT_UNIT_RIGHT_CHARS:
+        splits_token = (
+            (is_latin_token_char(left_ch) and is_latin_token_char(right_ch))
+            or (left_ch.isdigit() and right_ch in _DIGIT_UNIT_RIGHT_CHARS)
+        )
+        if splits_token and not uniform_subtitle_lock:
             continue
         # 硬约束 2：行首避头禁则
         if right_ch in HEAD_FORBIDDEN:
@@ -301,6 +307,14 @@ def find_best_split(
         w_left = measurer.measure(left_str, font_size)
         w_right = measurer.measure(right_str, font_size)
         max_line_w = max(w_left, w_right)
+        if uniform_subtitle_lock:
+            if max_line_w > max_width:
+                continue
+            if splits_token:
+                if abs(w_left - w_right) < emergency_cost:
+                    emergency_idx = i
+                    emergency_cost = abs(w_left - w_right)
+                continue
 
         if left_ch in CLAUSE_PAUSE_CHARS or right_ch == " ":
             factor = 0.76
@@ -325,7 +339,10 @@ def find_best_split(
             best_idx = i
             best_max_w = max_line_w
 
-    # 若字符串全为不可拆的连续拉丁长词（极罕见），退回微缩单行而不强拆单词，确保缩放后绝不越过安全宽
+    if uniform_subtitle_lock:
+        return (best_idx if best_idx is not None else emergency_idx), 100
+
+    # 旧版排版允许缩放以保留不可拆的长词。
     if best_idx is None:
         if total_w <= max_width:
             return None, 100
@@ -354,15 +371,25 @@ def _split_cue_once(
     measurer: TextMeasurer,
     font_size: int,
     warnings: list[str],
+    *,
+    uniform_subtitle_lock: bool = False,
+    protected_terms: Sequence[tuple[str, str]] = (),
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """将超过两行容量的长 cue 拆为 2 条时间严格连续（cue1.end_ms == cue2.start_ms）的子 cue。"""
 
     text = str(cue.get("text", "")).strip()
     start_ms = int(cue["start_ms"])
     end_ms = int(cue["end_ms"])
-    if len(text) < 4 or end_ms - start_ms < 240:
+    min_piece_ms = 20 if uniform_subtitle_lock else 100
+    min_duration_ms = 2 * min_piece_ms if uniform_subtitle_lock else 240
+    if len(text) < (2 if uniform_subtitle_lock else 4) or end_ms - start_ms < min_duration_ms:
         return None
 
+    protected_splits = {
+        idx
+        for start, end, _ in _find_non_overlapping_spans(text, protected_terms)
+        for idx in range(start + 1, end)
+    }
     tokens = cue.get("tokens")
     tokens_valid = isinstance(tokens, list) and len(tokens) >= 2 and _tokens_match_text(text, tokens)
     if tokens_valid:
@@ -391,7 +418,7 @@ def _split_cue_once(
                     bonus -= 0.18
                 if gap_ms >= 80:
                     bonus -= 0.14
-                score = dist_ratio + bonus
+                score = dist_ratio + bonus + (1.0 if acc in protected_splits else 0.0)
                 if score < best_score:
                     best_score = score
                     best_k = k
@@ -404,7 +431,7 @@ def _split_cue_once(
                 if left_text and right_text:
                     mid_ms = int(left_toks[-1].get("end_ms", (start_ms + end_ms) // 2))
                     next_start = int(right_toks[0].get("start_ms", mid_ms))
-                    split_ms = max(start_ms + 100, min(end_ms - 100, (mid_ms + next_start) // 2))
+                    split_ms = max(start_ms + min_piece_ms, min(end_ms - min_piece_ms, (mid_ms + next_start) // 2))
                     cue1 = {
                         **cue,
                         "id": f"{cue.get('id', 'seg')}_a",
@@ -439,13 +466,17 @@ def _split_cue_once(
         bonus = -2.5 if text[i - 1] in CLAUSE_PAUSE_CHARS else 0.0
         if (text[i - 1] + text[i]) in _PROTECTED_2CHAR_WORDS:
             bonus += 4.5
+        if i in protected_splits:
+            bonus += len(text)
         dist = abs(i - mid_idx) + bonus
         if dist < best_dist:
             best_dist = dist
             split_idx = i
 
     if split_idx is None:
-        return None
+        if not uniform_subtitle_lock:
+            return None
+        split_idx = mid_idx
 
     left_text = text[:split_idx].strip()
     right_text = text[split_idx:].strip()
@@ -454,7 +485,7 @@ def _split_cue_once(
 
     ratio = len(left_text) / max(1, len(left_text) + len(right_text))
     split_ms = start_ms + int(round((end_ms - start_ms) * ratio))
-    split_ms = max(start_ms + 100, min(end_ms - 100, split_ms))
+    split_ms = max(start_ms + min_piece_ms, min(end_ms - min_piece_ms, split_ms))
     cue1 = {**cue, "id": f"{cue.get('id', 'seg')}_a", "start_ms": start_ms, "end_ms": split_ms, "text": left_text, "tokens": []}
     cue2 = {**cue, "id": f"{cue.get('id', 'seg')}_b", "start_ms": split_ms, "end_ms": end_ms, "text": right_text, "tokens": []}
     return cue1, cue2
@@ -467,22 +498,44 @@ def split_long_cue(
     max_width: int,
     warnings: list[str],
     *,
+    uniform_subtitle_lock: bool = False,
+    protected_terms: Sequence[tuple[str, str]] = (),
     _depth: int = 0,
 ) -> list[dict[str, Any]]:
-    """递归拆分像素宽度超过 1.92 * max_width 的超长字幕 cue。"""
+    """递归拆分双行容不下的长字幕，旧模式保留原有测宽阈值。"""
 
     text = sanitize_ass_text(str(cue.get("text", "")))
     normalized = {**cue, "text": text}
-    if _depth >= 3 or measurer.measure(text, font_size) <= 1.92 * max_width:
+    if uniform_subtitle_lock:
+        if measurer.measure(text, font_size) <= max_width:
+            return [normalized]
+        split_idx, _ = find_best_split(text, measurer, font_size, max_width, uniform_subtitle_lock=True)
+        if split_idx is not None:
+            return [normalized]
+    elif _depth >= 3 or measurer.measure(text, font_size) <= 1.92 * max_width:
         return [normalized]
 
-    pair = _split_cue_once(normalized, measurer, font_size, warnings)
+    pair = _split_cue_once(
+        normalized, measurer, font_size, warnings,
+        uniform_subtitle_lock=uniform_subtitle_lock, protected_terms=protected_terms,
+    )
     if pair is None:
+        if uniform_subtitle_lock:
+            raise SafeAreaViolationError(
+                field="caption", axis="x",
+                value=math.ceil(measurer.measure(text, font_size)), min_px=0, max_px=2 * max_width,
+            )
         return [normalized]
     c1, c2 = pair
     return (
-        split_long_cue(c1, measurer, font_size, max_width, warnings, _depth=_depth + 1)
-        + split_long_cue(c2, measurer, font_size, max_width, warnings, _depth=_depth + 1)
+        split_long_cue(
+            c1, measurer, font_size, max_width, warnings,
+            uniform_subtitle_lock=uniform_subtitle_lock, protected_terms=protected_terms, _depth=_depth + 1,
+        )
+        + split_long_cue(
+            c2, measurer, font_size, max_width, warnings,
+            uniform_subtitle_lock=uniform_subtitle_lock, protected_terms=protected_terms, _depth=_depth + 1,
+        )
     )
 
 
@@ -630,6 +683,7 @@ def inject_highlights_across_newline(
     base_ass_color: str,
     *,
     base_scale_pct: int = 100,
+    uniform_subtitle_lock: bool = False,
 ) -> tuple[str, list[str]]:
     """跨 \\N 安全多词高亮注入（对齐 03-polish-motion-sfx-cover.md §1.5.2）。
 
@@ -648,7 +702,12 @@ def inject_highlights_across_newline(
         else:
             split_spans.append((a, b, col))
 
-    hl_scale = int(round(base_scale_pct * 1.06))
+    if uniform_subtitle_lock:
+        highlight_scale_tag = reset_scale_tag = ""
+    else:
+        hl_scale = int(round(base_scale_pct * 1.06))
+        highlight_scale_tag = f"\\fscx{hl_scale}\\fscy{hl_scale}"
+        reset_scale_tag = f"\\fscx{base_scale_pct}\\fscy{base_scale_pct}"
 
     def _render_slice(slice_start: int, slice_end: int) -> str:
         out_parts: list[str] = []
@@ -663,8 +722,8 @@ def inject_highlights_across_newline(
             piece = text[sa:sb]
             if piece:
                 out_parts.append(
-                    f"{{\\c{col}\\fscx{hl_scale}\\fscy{hl_scale}}}{piece}"
-                    f"{{\\c{base_ass_color}\\fscx{base_scale_pct}\\fscy{base_scale_pct}}}"
+                    f"{{\\c{col}{highlight_scale_tag}}}{piece}"
+                    f"{{\\c{base_ass_color}{reset_scale_tag}}}"
                 )
             cursor = sb
         if cursor < slice_end:
@@ -678,7 +737,7 @@ def inject_highlights_across_newline(
         line2 = _render_slice(split_idx, len(text)).lstrip()
         rendered = f"{line1}\\N{line2}"
 
-    if base_scale_pct != 100:
+    if not uniform_subtitle_lock and base_scale_pct != 100:
         rendered = f"{{\\fscx{base_scale_pct}\\fscy{base_scale_pct}}}{rendered}"
     return rendered, matched_terms
 
@@ -1131,6 +1190,7 @@ def build_ass(
     keyword_highlight_color: str | None = None,
     secondary_accent_color: str | None = None,
     subtitle_fade_ms: int | Sequence[int] | None = None,
+    uniform_subtitle_lock: bool | None = None,
     safe_area_9_16: Mapping[str, Any] | None = None,
     safe_area_policy: str = "clamp",
 ) -> dict[str, Any]:
@@ -1145,6 +1205,9 @@ def build_ass(
             f"未知 progress_bar_appear_section {progress_bar_appear_section!r}，允许范围 {sorted(VALID_PROGRESS_BAR_APPEAR_SECTIONS)}"
         )
 
+    typo_map = typography if isinstance(typography, Mapping) else {}
+    if uniform_subtitle_lock is None:
+        uniform_subtitle_lock = bool(typo_map.get("uniform_subtitle_lock", True))
     warnings: list[str] = []
     layout = resolve_layout(
         layout_mode,
@@ -1154,11 +1217,11 @@ def build_ass(
         font_sizes=font_sizes,
         safe_area_9_16=safe_area_9_16,
         safe_area_policy=safe_area_policy,
+        uniform_subtitle_lock=uniform_subtitle_lock,
         warnings=warnings,
     )
     safe_area_clamped = bool(warnings)
 
-    typo_map = typography if isinstance(typography, Mapping) else {}
     family = font_family
     if not family:
         for k in ("font_family_subtitle", "subtitle_font", "body_font", "font_family"):
@@ -1227,7 +1290,10 @@ def build_ass(
         and isinstance((brand_profile.get("safe_zones") or {})[layout.aspect_ratio].get("subtitle_y_px"), int)
     )
     if enforce_safe_area:
-        norm_safe_area = normalize_safe_area_9_16(safe_area_9_16)
+        norm_safe_area = normalize_safe_area_9_16(
+            safe_area_9_16,
+            caption_bottom_limit_y=layout.safe_zone.bottom_limit_y if uniform_subtitle_lock else None,
+        )
         safe_bounds_px = safe_area_to_pixels(norm_safe_area, layout.width, layout.height)
         x_min_px, x_max_px, y_min_px, y_max_px = safe_bounds_px
         custom_narrow_x = bool(
@@ -1266,7 +1332,7 @@ def build_ass(
 
         # \an2 锚定在字幕底部：底盒下沿为 eff_caption_y + pad_y_bottom，两行顶沿约为 eff_caption_y - 2.3*caption_size - pad_y_top
         max_cap_y = y_max_px - pad_y_bottom
-        est_block_h = int(math.ceil(layout.caption_size * 1.15)) + pad_y_top
+        est_block_h = math.ceil(layout.caption_size * (2.3 if uniform_subtitle_lock else 1.15)) + pad_y_top
         min_cap_y = y_min_px + est_block_h
         if min_cap_y > max_cap_y:
             raise SafeAreaViolationError(
@@ -1277,7 +1343,8 @@ def build_ass(
                 max_px=y_max_px,
             )
         if eff_caption_y > max_cap_y or eff_caption_y < min_cap_y:
-            if explicit_brand_sub_y and safe_area_policy == "strict":
+            explicit_y = "subtitle_y_9_16" in typo_map if uniform_subtitle_lock else explicit_brand_sub_y
+            if explicit_y and safe_area_policy == "strict":
                 raise SafeAreaViolationError(
                     field="caption",
                     axis="y",
@@ -1299,14 +1366,7 @@ def build_ass(
         suppress_ranges,
     )
 
-    # 2. 长 cue 词级/比例拆分
-    expanded_cues: list[dict[str, Any]] = []
-    for seg in surviving_segments:
-        expanded_cues.extend(
-            split_long_cue(seg, measurer, layout.caption_size, eff_caption_max_w, warnings)
-        )
-
-    # 3. 整理关键词高亮映射（handoff 显式 highlights > 全局 highlight_terms > 朝白自动核心词提取）
+    # 2. 整理关键词高亮映射（handoff 显式 highlights > 全局 highlight_terms > 朝白自动核心词提取）
     explicit_by_seg: dict[str, list[tuple[str, str]]] = {}
     for hl in highlights:
         sid = str(hl.get("segment_id") or "")
@@ -1320,6 +1380,17 @@ def build_ass(
     global_terms: list[tuple[str, str]] = [
         (str(t), hl_ass_primary) for t in highlight_terms if str(t).strip()
     ]
+
+    # 3. 长 cue 词级/比例拆分。优先在完整高亮词之外换 cue。
+    expanded_cues: list[dict[str, Any]] = []
+    for seg in surviving_segments:
+        protected_terms = explicit_by_seg.get(str(seg.get("id") or ""), global_terms) if uniform_subtitle_lock else ()
+        expanded_cues.extend(
+            split_long_cue(
+                seg, measurer, layout.caption_size, eff_caption_max_w, warnings,
+                uniform_subtitle_lock=uniform_subtitle_lock, protected_terms=protected_terms,
+            )
+        )
 
     explicit_kh = keyword_highlight_enabled
     if explicit_kh is None and "keyword_highlight_enabled" in typo_map and isinstance(typo_map["keyword_highlight_enabled"], bool):
@@ -1479,9 +1550,11 @@ def build_ass(
     for item in cue_candidates:
         cue = item["cue"]
         text = item["text"]
-        split_idx, scale_pct = find_best_split(text, measurer, layout.caption_size, eff_caption_max_w)
+        split_idx, scale_pct = find_best_split(
+            text, measurer, layout.caption_size, eff_caption_max_w, uniform_subtitle_lock=uniform_subtitle_lock,
+        )
         cue_y = eff_caption_y
-        if enforce_safe_area and safe_bounds_px is not None:
+        if not uniform_subtitle_lock and enforce_safe_area and safe_bounds_px is not None:
             _, _, y_min_px, y_max_px = safe_bounds_px
             max_cap_y = y_max_px - pad_y_bottom
             line_count_est = 2 if split_idx is not None else 1
@@ -1533,6 +1606,7 @@ def build_ass(
             item["terms"],
             white_ass_override,
             base_scale_pct=scale_pct,
+            uniform_subtitle_lock=uniform_subtitle_lock,
         )
         if matched:
             final_highlighted_count += 1
@@ -1674,6 +1748,7 @@ def build_ass(
         "progress_backing_strip": ass_backing_strip_wh,
         "filtered_cold_open_chapters": filtered_cold_open_chapters,
         "subtitle_backdrop": subtitle_backdrop,
+        "uniform_subtitle_lock": uniform_subtitle_lock,
         "keyword_highlight_enabled": bool(hl_enabled),
         "auto_keyword_highlight": bool(auto_highlight),
         "subtitle_fade_ms": [fade_in_ms, fade_out_ms] if fade_in_ms > 0 else None,

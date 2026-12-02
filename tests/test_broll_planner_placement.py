@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import os
+import io
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from cutpoint_lab.broll.library import BrollLibrary
+from cutpoint_lab.broll.library import BrollLibrary, MediaMeta
 from cutpoint_lab.broll.pipeline import fetch_broll, lock_broll, plan_broll
 from cutpoint_lab.broll.placement import (
     assign_sfx_cues,
@@ -22,6 +25,7 @@ from cutpoint_lab.broll.placement import (
 )
 from cutpoint_lab.broll.planner import (
     BrollPlanError,
+    NormalizedTimeline,
     contains_blacklisted_abstract_term,
     load_external_video_srt_input,
     load_handoff_input,
@@ -37,6 +41,7 @@ from cutpoint_lab.contracts import (
     read_json,
     validate_contract,
 )
+from cutpoint_lab.cli import main as cli_main
 
 
 def _synth_video(dest: Path, *, width: int = 360, height: int = 640, duration_s: float = 2.5, color: str = "navy") -> Path:
@@ -153,7 +158,348 @@ def _sample_handoff_payload() -> dict:
     }
 
 
+def _seed_library_mount(
+    library: BrollLibrary,
+    mount_root: Path,
+    assets: list[dict],
+    *,
+    mount_id: str,
+) -> dict:
+    """用轻量伪媒体探测器建立真实 SQLite 索引，不启动 ffmpeg。"""
+
+    mount_root.mkdir(parents=True, exist_ok=True)
+    by_name: dict[str, dict] = {}
+    for asset in assets:
+        media_path = mount_root / asset["name"]
+        media_path.parent.mkdir(parents=True, exist_ok=True)
+        media_path.write_bytes(asset.get("content", asset["name"].encode("utf-8")))
+        by_name[media_path.name] = asset
+
+    def prober(path: Path) -> MediaMeta:
+        asset = by_name[path.name]
+        orientation = asset.get("orientation", "portrait")
+        width, height = (360, 640) if orientation == "portrait" else (640, 360)
+        if orientation == "square":
+            width = height = 480
+        media_type = asset.get("media_type", "video")
+        return MediaMeta(
+            media_type=media_type,
+            width=width,
+            height=height,
+            aspect_ratio=width / height,
+            orientation=orientation,
+            fps=30.0 if media_type == "video" else None,
+            duration_ms=int(asset.get("duration_ms", 27_000 if media_type == "video" else 0)),
+            codec="h264" if media_type == "video" else None,
+            has_audio=False,
+            needs_tonemap=False,
+        )
+
+    def make_thumb(_path: Path, sha: str, thumb_root: Path, _meta: MediaMeta) -> Path:
+        thumb = thumb_root / f"{sha}.jpg"
+        thumb.parent.mkdir(parents=True, exist_ok=True)
+        thumb.write_bytes(b"test-thumbnail")
+        return thumb
+
+    def tagger(_strip: Path, _meta: MediaMeta, path: Path) -> dict:
+        asset = by_name[path.name]
+        return {
+            "desc_zh": asset.get("desc_zh", "暗调工作室敲代码笔记本特写"),
+            "desc_en": asset.get("desc_en", "developer typing code on glowing laptop dark studio"),
+            "tags_zh": asset.get("tags_zh", ["敲代码", "电脑", "本地模型"]),
+            "tags_en": asset.get("tags_en", ["coding", "laptop", "typing", "developer"]),
+            "quality_score": 4.9,
+            "tag_status": "vlm_cloud",
+        }
+
+    return library.scan(
+        mount_root,
+        mount_id=mount_id,
+        tagger=tagger,
+        prober=prober,
+        thumb_extractor=make_thumb,
+        concurrency=1,
+    )
+
+
+def _rich_fixture_timeline(*, duration_ms: int = 60_000) -> tuple[NormalizedTimeline, list[dict]]:
+    """创建密集触发词时间轴，锚点间隔 10.8 秒并具有精确词级时间戳。"""
+
+    trigger_starts = [4_000, 14_800, 25_600, 36_400, 47_200]
+    segments: list[dict] = []
+    proposals: list[dict] = []
+    for idx, trigger_start in enumerate(trigger_starts, start=1):
+        segment_id = f"seg_rich_{idx:02d}"
+        sentence = f"我们继续敲代码推进第{idx}项工作"
+        segments.append(
+            {
+                "id": segment_id,
+                "start_ms": trigger_start - 250,
+                "end_ms": trigger_start + 10_000,
+                "text": sentence,
+                "tokens": [
+                    {"text": "继续", "start_ms": trigger_start - 100, "end_ms": trigger_start},
+                    {"text": "敲代码", "start_ms": trigger_start, "end_ms": trigger_start + 600},
+                ],
+            }
+        )
+        proposals.append(
+            {
+                "segment_id": segment_id,
+                "source_kind": "concrete",
+                "trigger_word": "敲代码",
+                "zh_concept": "敲代码",
+                "mode": "cover",
+            }
+        )
+
+    timeline = NormalizedTimeline(
+        project_id="rich_profile_test",
+        cut_name="default",
+        handoff_sha256="a" * 64,
+        timing_precision="word_exact",
+        width=1080,
+        height=1920,
+        fps=30.0,
+        duration_ms=duration_ms,
+        orientation="portrait",
+        segments=segments,
+    )
+    return timeline, proposals
+
+
 class BrollPlannerAndPlacementTests(unittest.TestCase):
+    def test_rich_density_reuses_long_local_video_with_breathing_room(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = BrollLibrary(root / "lib")
+            _seed_library_mount(
+                lib,
+                root / "local_media",
+                [{"name": "coding_27s.mp4", "content": b"single-long-source", "duration_ms": 27_000}],
+                mount_id="rich_local",
+            )
+            timeline, proposals = _rich_fixture_timeline()
+
+            rich, _ = plan_broll_slots(
+                timeline,
+                library=lib,
+                density="rich",
+                allowed_sources=("local",),
+                offline=True,
+                brief_slots=proposals,
+                enable_sfx=False,
+            )
+            balanced, _ = plan_broll_slots(
+                timeline,
+                library=lib,
+                density="balanced",
+                allowed_sources=("local",),
+                offline=True,
+                brief_slots=proposals,
+                enable_sfx=False,
+            )
+
+            self.assertEqual(rich["constraints"]["density"], "rich")
+            self.assertEqual(rich["constraints"]["min_interval_ms"], 1_800)
+            self.assertEqual(balanced["constraints"]["density"], "balanced")
+            self.assertEqual(balanced["constraints"]["min_interval_ms"], 7_000)
+
+            rich_slots = rich["slots"]
+            balanced_slots = balanced["slots"]
+            self.assertGreaterEqual(len(rich_slots), 3)
+            self.assertGreater(
+                sum(s["duration_ms"] for s in rich_slots),
+                sum(s["duration_ms"] for s in balanced_slots) * 1.5,
+            )
+            self.assertTrue(any(s["duration_ms"] > 6_000 for s in rich_slots))
+            self.assertLessEqual(max(s["duration_ms"] for s in rich_slots), 12_000)
+            self.assertLessEqual(sum(s["duration_ms"] for s in rich_slots), int(timeline.duration_ms * 0.55))
+
+            # 首尾分别留出 3500ms / 4000ms 真人窗口，精确词级时间戳绝不抢拍。
+            for slot in rich_slots:
+                self.assertGreaterEqual(slot["start_ms"], 3_500)
+                self.assertLessEqual(slot["end_ms"], timeline.duration_ms - 4_000)
+                self.assertGreaterEqual(slot["start_ms"], slot["anchor"]["trigger_word_start_ms"])
+                self.assertGreaterEqual(slot["duration_ms"], 4_000)
+
+            gaps = [nxt["start_ms"] - prev["end_ms"] for prev, nxt in zip(rich_slots, rich_slots[1:])]
+            self.assertTrue(any(gap == 1_800 for gap in gaps), gaps)
+            breath_found = False
+            for idx in range(1, len(rich_slots)):
+                accumulated_ms = sum(s["duration_ms"] for s in rich_slots[:idx])
+                gap_ms = rich_slots[idx]["start_ms"] - rich_slots[idx - 1]["end_ms"]
+                if 18_000 <= accumulated_ms <= 25_000 and gap_ms >= 2_500:
+                    breath_found = True
+                    break
+            self.assertTrue(breath_found, list(zip(gaps, [s["duration_ms"] for s in rich_slots[:-1]])))
+
+            # 同一长视频可以复用，但每个半开源区间互不相交且不越过 27 秒源时长。
+            sha_values = {slot["sha256"] for slot in rich_slots}
+            self.assertEqual(len(sha_values), 1)
+            source_duration_ms = 27_000
+            source_intervals: list[tuple[int, int]] = []
+            for slot in rich_slots:
+                chosen = slot["selected"]
+                self.assertIsNotNone(chosen)
+                trim_start_ms = chosen["trim_start_ms"]
+                trim_end_ms = chosen["trim_end_ms"]
+                self.assertEqual(slot["trim_start_ms"], trim_start_ms)
+                self.assertEqual(trim_end_ms - trim_start_ms, slot["duration_ms"])
+                self.assertLessEqual(trim_end_ms, source_duration_ms)
+                self.assertEqual(chosen["source_duration_ms"], source_duration_ms)
+                selected_candidate = next(
+                    c for c in slot["candidates"] if c["candidate_id"] == slot["selected_candidate_id"]
+                )
+                self.assertEqual(selected_candidate["trim_start_ms"], trim_start_ms)
+                source_intervals.append((trim_start_ms, trim_end_ms))
+
+            source_intervals.sort()
+            for previous, current in zip(source_intervals, source_intervals[1:]):
+                self.assertGreaterEqual(current[0], previous[1])
+
+    def test_auto_density_uses_online_native_matching_sha_inventory(self) -> None:
+        timeline, _ = _rich_fixture_timeline(duration_ms=90_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = BrollLibrary(root / "lib")
+            positive_assets = [
+                {"name": f"coding_{idx}.mp4", "content": f"unique-video-{idx}".encode(), "duration_ms": 27_000}
+                for idx in range(3)
+            ]
+            positive_assets.append(
+                {"name": "coding_0_alias.mp4", "content": b"unique-video-0", "duration_ms": 27_000}
+            )
+            summary = _seed_library_mount(lib, root / "online_good", positive_assets, mount_id="online_good")
+            self.assertEqual(summary.deduplicated_aliases, 1)
+            with lib._connect() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0], 3)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM asset_paths").fetchone()[0], 4)
+
+            rich, _ = plan_broll_slots(
+                timeline,
+                library=lib,
+                density="auto",
+                allowed_sources=("local",),
+                offline=True,
+                brief_slots=[],
+                enable_sfx=False,
+            )
+            self.assertEqual(rich["constraints"]["density"], "rich")
+            self.assertEqual(rich["constraints"]["min_interval_ms"], 1_800)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = BrollLibrary(root / "lib")
+
+            # 三个路径指向同一在线竖屏视频，只能按一个 SHA 计数。
+            _seed_library_mount(
+                lib,
+                root / "online_duplicate",
+                [
+                    {"name": f"same_{idx}.mp4", "content": b"one-unique-video", "duration_ms": 27_000}
+                    for idx in range(3)
+                ],
+                mount_id="online_duplicate",
+            )
+            # 在线横屏视频和竖屏图片均不满足「同画幅原生视频」。
+            _seed_library_mount(
+                lib,
+                root / "online_landscape",
+                [
+                    {
+                        "name": f"landscape_{idx}.mp4",
+                        "content": f"landscape-{idx}".encode(),
+                        "duration_ms": 27_000,
+                        "orientation": "landscape",
+                    }
+                    for idx in range(3)
+                ],
+                mount_id="online_landscape",
+            )
+            _seed_library_mount(
+                lib,
+                root / "online_images",
+                [
+                    {
+                        "name": f"portrait_{idx}.jpg",
+                        "content": f"portrait-image-{idx}".encode(),
+                        "media_type": "image",
+                        "orientation": "portrait",
+                        "duration_ms": 27_000,
+                    }
+                    for idx in range(3)
+                ],
+                mount_id="online_images",
+            )
+            _seed_library_mount(
+                lib,
+                root / "offline_portrait",
+                [
+                    {"name": f"offline_{idx}.mp4", "content": f"offline-{idx}".encode(), "duration_ms": 27_000}
+                    for idx in range(3)
+                ],
+                mount_id="offline_portrait",
+            )
+            with lib._connect() as conn:
+                conn.execute(
+                    "UPDATE mounts SET root_path = ? WHERE mount_id = ?",
+                    (str(root / "removed_offline_mount"), "offline_portrait"),
+                )
+
+            balanced, _ = plan_broll_slots(
+                timeline,
+                library=lib,
+                density="auto",
+                allowed_sources=("local",),
+                offline=True,
+                brief_slots=[],
+                enable_sfx=False,
+            )
+            self.assertEqual(balanced["constraints"]["density"], "balanced")
+            self.assertEqual(balanced["constraints"]["min_interval_ms"], 7_000)
+
+    def test_cli_sources_accepts_local_lib_alias_and_outputs_local(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "lib"
+            lib = BrollLibrary(lib_dir)
+            _seed_library_mount(
+                lib,
+                root / "local_media",
+                [{"name": "coding.mp4", "content": b"cli-local-coding", "duration_ms": 27_000}],
+                mount_id="cli_local",
+            )
+            handoff_file = root / "project" / "handoff.json"
+            atomic_write_json(handoff_file, _sample_handoff_payload())
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = cli_main(
+                    [
+                        "broll",
+                        "plan",
+                        str(handoff_file),
+                        "--library-dir",
+                        str(lib_dir),
+                        "--sources",
+                        "local_lib",
+                        "--offline",
+                        "--no-sfx",
+                        "--json",
+                    ]
+                )
+
+            self.assertEqual(exit_code, 0, stderr.getvalue())
+            manifest = json.loads(stdout.getvalue())
+            self.assertTrue(manifest["ok"], manifest)
+            plan = manifest["results"][0]["plan"]
+            self.assertEqual(plan["constraints"]["density"], "balanced")
+            self.assertGreaterEqual(len(plan["slots"]), 1)
+            self.assertTrue(all(slot["source_kind"] == "local" for slot in plan["slots"]))
+
     def test_planner_hard_guardrails_cut_snap_and_four_source_routing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

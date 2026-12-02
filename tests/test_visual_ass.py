@@ -110,8 +110,9 @@ class VisualAssPureLogicTests(unittest.TestCase):
             layout = plate_mod.resolve_layout(mode)
             self.assertEqual((layout.width, layout.height), exp_size)
             if mode in {"wide_in_vertical", "portrait_full"}:
-                # universal_cn 严格避开右侧 920 图标栏（保底 30px 缓冲）与底部 1630 禁区
-                self.assertLessEqual(layout.caption_x + layout.caption_max_w // 2, 890)
+                # 双行字幕以 x=540 居中，并在左右各留 72px 安全边距。
+                self.assertEqual(layout.caption_x, 540)
+                self.assertEqual(layout.caption_x + layout.caption_max_w // 2, layout.width - 72)
                 self.assertLess(layout.caption_y, 1630)
 
         # 校验 1×H RGBA 渐变条带中间完全透明、顶部/底部达到设定 alpha

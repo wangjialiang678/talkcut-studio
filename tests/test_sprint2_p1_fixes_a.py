@@ -199,6 +199,7 @@ class TestP1_12_VisualAssNoResurrectAndGuards(unittest.TestCase):
                     safe_area_9_16={"x_min": 0.05, "x_max": 0.85, "y_min": 0.45, "y_max": 0.51},
                     safe_area_policy="strict",
                     font_sizes={"caption_size": 74},
+                    uniform_subtitle_lock=False,
                 )
 
             # clamp 策略下自动缩放到能安全落入垂直安全区
@@ -210,6 +211,7 @@ class TestP1_12_VisualAssNoResurrectAndGuards(unittest.TestCase):
                 safe_area_9_16={"x_min": 0.05, "x_max": 0.85, "y_min": 0.45, "y_max": 0.51},
                 safe_area_policy="clamp",
                 font_sizes={"caption_size": 74},
+                uniform_subtitle_lock=False,
             )
             self.assertTrue(res["safe_area_clamped"])
 
@@ -220,6 +222,7 @@ class TestP1_12_VisualAssNoResurrectAndGuards(unittest.TestCase):
                 output_path=Path(tmp) / "normal.ass",
                 layout_mode="portrait_full",
                 font_sizes={"caption_size": 74},
+                uniform_subtitle_lock=False,
             )
             self.assertEqual(normal_res["caption_font_size"], 74)
             self.assertEqual(normal_res["captions"][0]["scale_pct"], 100)

@@ -187,6 +187,8 @@ class TestSprint4EmphasisPresetsAndLowerThird(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+        # 此用例验证历史开场重点动效契约，显式开启旧版开场钩子。
+        plan["overlay"]["opening_captions_enabled"] = True
         handoff = _wang_dashu_handoff()
         copy_sheet = {
             "opening_hooks": [
@@ -398,6 +400,8 @@ class TestSprint4EmphasisPresetsAndLowerThird(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+        # 此用例沿用旧版综合样式计划，显式开启开场钩子以保留原有时间窗行为。
+        plan["overlay"]["opening_captions_enabled"] = True
         handoff = _wang_dashu_handoff()
         mc = _short_first_shot_multicam_plan()
 
@@ -431,13 +435,14 @@ class TestSprint4EmphasisPresetsAndLowerThird(unittest.TestCase):
         self.assertLess(wang["start_ms"], dashu["start_ms"])
         self.assertLess(wang["end_ms"], dashu["start_ms"])
 
-        # 9:16 严守胸口安全区 y=1044..1256（零重叠 88px 字幕带）
+        # 9:16 名牌位于 y=1280..1438，与 y=1620 字幕基线保持至少 40px 间隔。
         for ev in (wang, dashu):
             self.assertEqual(ev["position"]["x"], 64)
-            self.assertEqual(ev["position"]["y"], 1044)
+            self.assertGreaterEqual(ev["position"]["y"], 1280)
+            self.assertLessEqual(ev["position"]["y"], 1310)
             self.assertEqual(ev["size"]["width"], 852)
-            self.assertEqual(ev["size"]["height"], 212)
-            self.assertEqual(ev["position"]["y"] + ev["size"]["height"], 1256)
+            self.assertEqual(ev["size"]["height"], 158)
+            self.assertLessEqual(ev["position"]["y"] + ev["size"]["height"], 1468)
 
         qc = VISUAL_QC.run_visual_qc(spec)
         self.assertEqual(qc["status"], "pass", msg=json.dumps(qc, ensure_ascii=False))
@@ -452,6 +457,8 @@ class TestSprint4EmphasisPresetsAndLowerThird(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+        # 此用例验证历史开场钩子对应的音效映射，显式开启旧版开场钩子。
+        plan["overlay"]["opening_captions_enabled"] = True
         handoff = _wang_dashu_handoff()
         copy_sheet = {
             "opening_hooks": [
@@ -614,6 +621,8 @@ class TestSprint4EmphasisPresetsAndLowerThird(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=root / "empty_packs",
             )
+            # 此渲染用例验证历史开场重点动效，显式开启旧版开场钩子。
+            plan["overlay"]["opening_captions_enabled"] = True
             handoff = _wang_dashu_handoff()
             copy_sheet = {
                 "opening_hooks": [

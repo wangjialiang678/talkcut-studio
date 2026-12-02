@@ -268,7 +268,7 @@ class Sprint3VisualAlignmentTests(unittest.TestCase):
         self.assertEqual(plan["visual"]["title_style"], "editorial_frameless")
         self.assertEqual(plan["visual"]["progress_bar_style"], "chaobai_gold")
         self.assertEqual(plan["visual"]["progress_bar_appear_section"], "body")
-        self.assertEqual(plan["typography"]["subtitle_size_9_16"], 88)
+        self.assertEqual(plan["typography"]["subtitle_size_9_16"], 62)
         self.assertEqual(plan["typography"]["subtitle_size_16_9"], 70)
         self.assertEqual(plan["typography"]["subtitle_color"], "#FFFFFF")
         self.assertEqual(plan["typography"]["title_size_9_16"], 74)
@@ -555,20 +555,20 @@ class Sprint3VisualAlignmentTests(unittest.TestCase):
         )
         text_916 = ass_916.read_text(encoding="utf-8")
         self.assertEqual(res_916["caption_x"], 540)
-        self.assertGreaterEqual(res_916["caption_y"], 1382)
-        self.assertLessEqual(res_916["caption_y"], 1498)
-        self.assertEqual(res_916["caption_font_size"], 88)
+        self.assertEqual(res_916["caption_y"], 1620)
+        self.assertEqual(res_916["caption_font_size"], 62)
         self.assertEqual(res_916["suppressed_count"], 1)
 
-        # Style: Cap 检查纯白 &H00FFFFFF、88px、Outline=3.2、Shadow=2.2、对称 MarginL=72 / MarginR=72
+        # Style: Cap 检查纯白 &H00FFFFFF、62px、Outline=3.2、Shadow=2.2、对称 MarginL=72 / MarginR=72
         cap_line = next(ln for ln in text_916.splitlines() if ln.startswith("Style: Cap,"))
         fields = cap_line.split(",")
-        self.assertEqual(int(fields[2]), 88)
+        self.assertEqual(int(fields[2]), 62)
         self.assertEqual(fields[3], "&H00FFFFFF")
         self.assertAlmostEqual(float(fields[16]), 3.2, places=6)
         self.assertAlmostEqual(float(fields[17]), 2.2, places=6)
         self.assertEqual(int(fields[19]), 72)  # MarginL
         self.assertEqual(int(fields[20]), 72)  # MarginR
+        self.assertEqual(int(fields[21]), 300)  # MarginV
         # 关键词亮金 #F5C451 (&H51C4F5&) 且切回纯白 (&HFFFFFF&)
         self.assertIn(r"\c&H51C4F5&", text_916)
         self.assertIn(r"\c&HFFFFFF&", text_916)

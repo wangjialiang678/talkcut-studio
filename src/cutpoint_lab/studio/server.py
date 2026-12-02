@@ -46,6 +46,7 @@ from ..asr_local import (
     LocalSubprocessAsrRunner,
     resolve_local_engine,
 )
+from ..audio_enhance import enhance_export_audio
 from ..brand_profile import list_brands, load_brand_profile
 from ..broll import plan_broll
 from ..contracts import atomic_write_json, canonical_sha256, file_sha256
@@ -3055,6 +3056,10 @@ class StudioApplication:
         pcm_crossfade_raw = payload.get("pcm_crossfade_ms")
         pcm_crossfade_ms: float | None = float(pcm_crossfade_raw) if pcm_crossfade_raw is not None else None
 
+        denoise = payload.get("denoise", "off")
+        if denoise not in ("off", "auto", "deepfilter", "ffmpeg"):
+            raise ValueError(f"未知降噪模式：{denoise!r}")
+
         raw_qa_mode = payload.get("qa_mode")
         parsed_qa_mode: str | None = None
         if raw_qa_mode is not None and str(raw_qa_mode).strip() != "":
@@ -3090,12 +3095,13 @@ class StudioApplication:
         plan = plan_result["plan"]
         stamp = time.strftime("%Y%m%d-%H%M%S")
         job_id = f"exp_{stamp}_{uuid.uuid4().hex[:6]}"
+        file_stamp = job_id.removeprefix("exp_") if denoise != "off" else stamp
         exports_dir = project.cut_exports_dir(cut)
-        output_video = exports_dir / f"edited-{stamp}.mp4"
-        output_srt = exports_dir / f"edited-{stamp}.srt"
-        versioned_handoff = exports_dir / f"handoff-{stamp}.json"
+        output_video = exports_dir / f"edited-{file_stamp}.mp4"
+        output_srt = exports_dir / f"edited-{file_stamp}.srt"
+        versioned_handoff = exports_dir / f"handoff-{file_stamp}.json"
         latest_handoff = project.cut_dir(cut) / "handoff.json"
-        work_dir = exports_dir / f"segments-{stamp}"
+        work_dir = exports_dir / f"segments-{file_stamp}"
         rows = project.read_edl(cut).get("rows") or []
         source_transcript = self._transcript_with_source(project, cut=cut)
         transcript = apply_editor_rows(source_transcript, rows) if rows else source_transcript
@@ -3109,6 +3115,7 @@ class StudioApplication:
             use_speed = abs(speed - 1.0) > 1e-6
             use_pcm_master = bool(normalize_lufs is not None or pcm_crossfade_ms is not None)
             audio_master_result: AudioMasterResult | None = None
+            denoise_result: dict[str, Any] | None = None
             export_warnings: list[str] = []
             try:
                 source = project.source_path
@@ -3157,6 +3164,8 @@ class StudioApplication:
                             speed=speed,
                             work_dir=work_dir / "pcm_work",
                         )
+                        if denoise != "off":
+                            denoise_result = enhance_export_audio(assembled_wav, mode=denoise, mix=0.90)
                         target_dur_s = max(0.05, ffprobe_duration_ms(current_video) / 1000.0)
                         master_m4a = work_dir / "master.m4a"
                         if normalize_lufs is not None:
@@ -3186,6 +3195,13 @@ class StudioApplication:
                         export_warnings.append("源媒体不含音轨，已跳过 48kHz PCM 母带")
                         if current_video != output_video:
                             shutil.copy2(current_video, output_video)
+
+                if denoise != "off" and denoise_result is None:
+                    denoise_result = enhance_export_audio(output_video, mode=denoise, mix=0.90)
+                if denoise_result and denoise_result.get("error"):
+                    error = _redact_known_secrets(str(denoise_result["error"]))
+                    denoise_result["error"] = error
+                    export_warnings.append(f"已保留原音轨，降噪失败：{error}")
 
                 if use_speed:
                     write_retimed_srt(transcript, plan, output_srt, speed=speed)
@@ -3258,6 +3274,8 @@ class StudioApplication:
                     "warnings": export_warnings,
                     "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 }
+                if denoise_result is not None:
+                    export_state["denoise"] = denoise_result
                 shutil.rmtree(work_dir, ignore_errors=True)
                 with self._lock:
                     if self._export_threads.get(export_key) is threading.current_thread():

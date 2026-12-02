@@ -33,20 +33,20 @@ Layer 3 · 版本化文件契约总线 + 12 节点 SHA-256 增量缓存 DAG
           ┌───────────┴───────────────────────────────┐
           ▼                                           ▼
 Layer 1 · 纯净零重依赖内核 (src/cutpoint_lab/)  Layer 2 · uv 隔离按需插件池 (plugins/*/)
-  • 仅 Python 3.11+ 标准库 + ffmpeg/ffprobe        • 9 个按需独立插件目录
+  • 仅 Python 3.11+ 标准库 + ffmpeg/ffprobe        • 10 个按需独立插件目录
   • 唯一稳定门面 engine.py                           • UV_PROJECT_ENVIRONMENT 外置隔离
   • AST 静态门禁：严禁引入重第三方依赖               • 严格子进程三通道（--in / --out / stdout NDJSON）
 ```
 
 ### 🛑 Layer 1 零重依赖红线（AST 静态门禁强校验）
 - **`src/cutpoint_lab/` 严禁直接或间接 import 以下任何重量级依赖**：
-  `torch`, `cv2` (opencv-python), `PIL` (Pillow), `mlx`, `playwright`, `sherpa_onnx`, `numpy`, `opentimelineio` (OTIO)。
+  `torch`, `cv2` (opencv-python), `PIL` (Pillow), `mlx`, `playwright`, `sherpa_onnx`, `numpy`, `opentimelineio` (OTIO), `soundfile`, `df` (DeepFilterNet)。
 - 内核仅允许使用 **Python 3.11+ 标准库** + 系统 `ffmpeg`/`ffprobe`。
 - 凡需要上述计算、图像分析、动效渲染或工程导出的逻辑，必须且只能下沉至 **Layer 2 (`plugins/`)**，通过 `src/cutpoint_lab/plugin_runner.py` 发起独立的 `uv run --project` 子进程调用。
 
 ---
 
-## 三、Layer 2：9 个独立沙箱插件一览
+## 三、Layer 2：10 个独立沙箱插件一览
 
 每个插件均拥有独立的 `pyproject.toml`，通过 `uv` 隔离管理环境依赖，按需懒加载并缓存至 `~/.talkcut/cache/venvs/`：
 
@@ -61,6 +61,7 @@ Layer 1 · 纯净零重依赖内核 (src/cutpoint_lab/)  Layer 2 · uv 隔离按
 | `cover_engine/` | 3:4 / 4:3 / 16:9 三画幅封面排版生成与图文合成 | Pillow (PIL) |
 | `broll_engine/` | 本地 SQLite FTS5 空镜库打标检索、免版权 API 检索与 Playwright 网页实证 | sqlite3 / httpx / playwright |
 | `nle_export/` | 导出可二次精修的非编工程文件 | OpenTimelineIO / 剪映草稿规范 (JianYing Draft) |
+| `audio_enhance/` | 可选人声降噪，导出默认关闭，支持底噪评估与自动降级 | DeepFilterNet3 / ClearerVoice / Resemble Enhance 隔离运行，FFmpeg 降级 |
 
 ---
 

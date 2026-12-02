@@ -50,8 +50,8 @@ $PE broll-lib search "程序员 敲代码" --orientation portrait --json
 ## 2. 规划空镜与四源智能分流（`pe broll plan`）
 
 ```bash
-# 入口 1：承接 talkcut（推荐：必须使用已定稿且完成 trim-fillers 后的 handoff.json）
-$PE broll plan <项目id> --density balanced --json
+# 入口 1：承接 talkcut（使用定稿且完成 trim-fillers 后的 handoff.json）
+$PE broll plan <项目id> --density auto --json
 # 入口 2：任意外部成片（SRT 自动线性插值 + 120ms 保守缓冲防抢拍）
 $PE broll plan edited.mp4 --srt edited.srt --out ./work/broll_plan.json --json
 ```
@@ -59,7 +59,11 @@ $PE broll plan edited.mp4 --srt edited.srt --out ./work/broll_plan.json --json
 - **硬时间、时间轴重对齐与 9:16 构图护栏**：
   - 绝不抢拍：所有槽位严格满足 `slot.start_ms >= trigger_word.start_ms`；若上游执行了 `trim-fillers` 导致时间轴收缩，**严禁复用旧 `broll_plan.json`**，必须按新词级时间戳重跑 `pe broll plan` 重新锚定。
   - **9:16 横屏空镜 `letterbox_blur` 锁底法则**：横屏空镜放入 9:16 竖屏时居中展示、上下以同源画面重度高斯模糊自填充，**视窗下沿精准锁死 `y = 0.600`**（上方让给常驻顶标与出处，下方模糊带托举 `y ≈ 0.67–0.71` 主字幕）。
-  - 节奏守卫：开场 `3.5s` 与收尾 `4.0s` 保真人出镜；单段 `2.0s–6.0s`；相邻间隔 `>= 7.0s`（`sparse: 10s / balanced: 7s / dense: 4.5s`）；跨 `cuts_ms` 自动吸附防双闪。
+  - 节奏守卫：开场 `3.5s` 与收尾 `4.0s` 保真人出镜，跨 `cuts_ms` 自动吸附防双闪。常规档单段 `2–6s`，相邻最短间隔 `sparse: 10s / balanced: 7s / dense: 4.5s`。
+- **本地实拍素材丰富时用 `--density rich` 或 `--density auto`**。本地实拍总时长 `>= 60s` 或达到主片时长 `25%` 时优先选这两档，按主题或案例连续铺放，目标覆盖 `35%–55%`，上限 `55%`。`auto` 在在线本地库有至少 3 条同方向原生视频且合计 `>= 60s` 时选 `rich`，其余选 `balanced`。素材只够铺部分段落时，以实际匹配结果为准。
+  - `rich` 相邻最短间隔 `1.8s`，本地持镜目标 `4.5–12s`，短素材或护栏裁切允许缩到 `4s`。连续空镜累计达到 `18–25s` 后留 `3s` 真人呼吸锚点，已有更长真人段落可直接作为锚点。
+  - 同一条 `>= 14s` 的本地视频可在相关段落复用。规划器按素材 SHA 分配互不重叠的时间子窗，在候选和槽位记录 `trim_start_ms`，并在 `selected` 记录完整裁切区间。NLE 导出已读取该偏移，当前 `video-polish` FFmpeg 合成从源片第 0 秒读取，多子窗成片需先把子窗裁成独立素材。
+  - `--sources local` 只用本地库，也接受旧写法 `--sources local_lib`。
 - **四源分流原则**：
   1. 提及官网/GitHub/论文/工具/真实日志 → `proof`（Playwright 截屏/滚动/终端卡，**严禁伪造日志**）；
   2. 抽象概念/流程步骤/量化对比 → `graphic`（输出 `overlay_spec` 图解卡，**绝不硬搜蓝光大脑或假笑握手**）；
@@ -73,6 +77,8 @@ $PE broll review <项目id> --serve --open   # 本机交互选片页（试听原
 $PE broll review <项目id>                  # 或生成零外链离线单文件 broll_contact_sheet.html 发同事审阅
 $PE broll lock <项目id> --from <plan.json> # 离线回传 JSON 后执行锁定（status=locked）
 ```
+
+当前 Contact Sheet 网页的时长控件和确认上限为 `6s`。`rich` 长槽位由人工审片后，将选片决定保存到单独的计划 JSON，再用 `pe broll lock --from` 锁定，保留原规划时长与裁切区间。
 
 严禁在未锁定时跳过选片直接下载高清原片；`pe broll fetch` 对 `status != "locked"` 默认返回退出码 `2` 拦截。
 

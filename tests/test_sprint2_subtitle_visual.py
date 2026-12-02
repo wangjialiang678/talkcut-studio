@@ -391,7 +391,7 @@ class VisualAssSprint2Tests(unittest.TestCase):
 
         port_default = plate_mod.resolve_layout("portrait_full")
         self.assertGreaterEqual(port_default.title_size, 62)
-        self.assertGreaterEqual(port_default.caption_size, 72)
+        self.assertEqual(port_default.caption_size, 62)
 
         # 2) typography 显式字号覆盖（优先级高于 brand_profile 的旧小字号 54/46）
         bp = default_brand_profile("default")
@@ -474,6 +474,7 @@ class VisualAssSprint2Tests(unittest.TestCase):
                     "subtitle_fade_ms": 120,
                     "word_karaoke_enabled": False,
                 },
+                uniform_subtitle_lock=False,
             )
             self.assertEqual(res["caption_count"], 7)  # s2 (hidden=True) 自动跳过
             self.assertTrue(res["keyword_highlight_enabled"])

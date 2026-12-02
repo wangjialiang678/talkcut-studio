@@ -128,19 +128,19 @@ class VisualAssV3AssAndLayoutTests(unittest.TestCase):
                 layout_mode="portrait_full",
                 progress_bar_enabled=False,
             )
-            # 垂直锚点对齐 y ≈ 0.68–0.71（绝不跌破 y_max=0.78）
-            self.assertGreaterEqual(res["caption_y_ratio"], 0.68)
-            self.assertLessEqual(res["caption_y_ratio"], 0.71)
-            self.assertLessEqual(res["caption_y"], int(0.78 * 1920))
+            # 统一字幕固定在底部基线 y=1620，底部边距为 300px。
+            self.assertEqual(res["caption_y"], 1620)
+            self.assertAlmostEqual(res["caption_y_ratio"], 1620 / 1920, places=3)
             # progress_bar_enabled=False 禁用导航事件
             self.assertFalse(res["progress_bar_enabled"])
             self.assertEqual(res["nav_event_count"], 0)
 
             content = out_ass.read_text(encoding="utf-8")
             cap_fields = next(ln for ln in content.splitlines() if ln.startswith("Style: Cap,")).split(",")
-            # MarginL = ceil(0.05 * 1080) = 54, MarginR = 1080 - floor(0.85 * 1080) = 162
-            self.assertEqual(int(cap_fields[19]), 54)
-            self.assertEqual(int(cap_fields[20]), 162)
+            # 统一字幕规范左右各留 72px 边距。
+            self.assertEqual(int(cap_fields[19]), 72)
+            self.assertEqual(int(cap_fields[20]), 72)
+            self.assertEqual(int(cap_fields[-2]), 300)
 
             # 若 brand_profile 传入跌破 y_max=0.78 的 subtitle_y_px，默认 clamp 并记录 warning
             bp = default_brand_profile("default")
@@ -150,6 +150,7 @@ class VisualAssV3AssAndLayoutTests(unittest.TestCase):
                 segments=segments,
                 layout_mode="portrait_full",
                 brand_profile=bp,
+                uniform_subtitle_lock=False,
             )
             self.assertTrue(res_clamped["safe_area_clamped"])
             self.assertLessEqual(res_clamped["caption_y"], int(0.78 * 1920))
@@ -163,6 +164,7 @@ class VisualAssV3AssAndLayoutTests(unittest.TestCase):
                     layout_mode="portrait_full",
                     brand_profile=bp,
                     safe_area_policy="strict",
+                    uniform_subtitle_lock=False,
                 )
 
 
@@ -709,6 +711,7 @@ class VisualAssV3PillowPixelTests(unittest.TestCase):
                 brand_profile=bp_edge,
                 subtitle_backdrop="pill",
                 safe_area_policy="clamp",
+                uniform_subtitle_lock=False,
             )
             self.assertLessEqual(res_ass_clamp["caption_y"], y_max_px - 16)
             self.assertTrue(res_ass_clamp["safe_area_clamped"])
@@ -720,6 +723,7 @@ class VisualAssV3PillowPixelTests(unittest.TestCase):
                     brand_profile=bp_edge,
                     subtitle_backdrop="pill",
                     safe_area_policy="strict",
+                    uniform_subtitle_lock=False,
                 )
 
 

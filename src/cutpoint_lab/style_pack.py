@@ -342,8 +342,12 @@ _ENGINE_SAFE_DEFAULTS: dict[str, dict[str, Any]] = {
         "placement": "cover",
         "broll_letterbox_y_bottom": 0.62,
     },
-    "typography": {},
-    "overlay": {},
+    "typography": {
+        "uniform_subtitle_lock": True,
+        "subtitle_size_9_16": 62,
+        "subtitle_y_9_16": 1620,
+    },
+    "overlay": {"opening_captions_enabled": False},
     "motion": {},
 }
 
@@ -568,8 +572,19 @@ def _validate_defaults_block(
         if extra_val is not None and not isinstance(extra_val, Mapping):
             errors.append(f"{prefix}.{extra_sec}: 必须为对象 (dict)")
 
+    typography = block.get("typography")
+    if isinstance(typography, Mapping):
+        if "uniform_subtitle_lock" in typography and not isinstance(typography["uniform_subtitle_lock"], bool):
+            errors.append(f"{prefix}.typography.uniform_subtitle_lock: 必须为布尔值 (bool)")
+        if "subtitle_y_9_16" in typography:
+            y = typography["subtitle_y_9_16"]
+            if not _is_number(y) or not 0 < y < 1920:
+                errors.append(f"{prefix}.typography.subtitle_y_9_16: 必须为 (0, 1920) 范围内数值")
+
     overlay_blk = block.get("overlay")
     if isinstance(overlay_blk, Mapping):
+        if "opening_captions_enabled" in overlay_blk and not isinstance(overlay_blk["opening_captions_enabled"], bool):
+            errors.append(f"{prefix}.overlay.opening_captions_enabled: 必须为布尔值 (bool)")
         presets = overlay_blk.get("emphasis_presets")
         if presets is not None:
             if not isinstance(presets, Mapping):
@@ -1312,7 +1327,14 @@ def resolve_effective_plan(
     merged = deep_merge(merged, scene_spec.get("defaults", {}))
 
     # Layer 3: Style Pack 平级 defaults
-    merged = deep_merge(merged, style_pack.get("defaults", {}))
+    pack_defaults = style_pack.get("defaults", {})
+    merged = deep_merge(merged, pack_defaults)
+    # 场景旧默认包仍带旧字号。迁移其隐式配置，同时保留主动声明字幕策略的风格包。
+    default_pack_ids = {spec["default_pack_id"] for spec in SCENE_FORMATS.values()} | {DEFAULT_STYLE_PACK_ID}
+    pack_typography = pack_defaults.get("typography")
+    if resolved_pack_id in default_pack_ids and isinstance(pack_typography, Mapping):
+        if "uniform_subtitle_lock" not in pack_typography:
+            merged["typography"]["subtitle_size_9_16"] = _ENGINE_SAFE_DEFAULTS["typography"]["subtitle_size_9_16"]
 
     # Layer 4: Brand 身份轴映射（兼容旧 brand_profile，保持三维正交）
     brand_axis = _extract_brand_axis(brand_profile)

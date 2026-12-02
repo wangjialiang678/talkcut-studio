@@ -6,7 +6,7 @@ import os
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -385,10 +385,17 @@ class SafeAreaViolationError(ValueError):
         )
 
 
-def normalize_safe_area_9_16(raw: Mapping[str, Any] | None = None) -> dict[str, float]:
-    """归一化并校验 9:16 比例安全区，并与平台硬区域（x∈[0.05, 0.85], y∈[0.08, 0.78]）求交。"""
+def normalize_safe_area_9_16(
+    raw: Mapping[str, Any] | None = None,
+    *,
+    caption_bottom_limit_y: int | None = None,
+) -> dict[str, float]:
+    """归一化 9:16 安全区。统一字幕的下沿按当前平台底栏计算。"""
 
-    merged = dict(DEFAULT_SAFE_AREA_9_16)
+    limits = dict(DEFAULT_SAFE_AREA_9_16)
+    if caption_bottom_limit_y is not None:
+        limits["y_max"] = caption_bottom_limit_y / 1920
+    merged = dict(limits)
     if isinstance(raw, Mapping):
         for key in ("x_min", "x_max", "y_min", "y_max"):
             if key in raw and raw[key] is not None:
@@ -398,7 +405,9 @@ def normalize_safe_area_9_16(raw: Mapping[str, Any] | None = None) -> dict[str, 
                 fval = float(val)
                 if not math.isfinite(fval):
                     raise ValueError(f"无效 safe_area_9_16.{key}: 不能为 NaN/Inf")
-                merged[key] = fval
+                # 旧风格包的默认 0.78 仍用于上部视觉元素，字幕采用平台底栏上沿。
+                if key != "y_max" or caption_bottom_limit_y is None or fval != DEFAULT_SAFE_AREA_9_16["y_max"]:
+                    merged[key] = fval
 
     x_min, x_max = merged["x_min"], merged["x_max"]
     y_min, y_max = merged["y_min"], merged["y_max"]
@@ -411,7 +420,7 @@ def normalize_safe_area_9_16(raw: Mapping[str, Any] | None = None) -> dict[str, 
     inter_x_min = max(DEFAULT_SAFE_AREA_9_16["x_min"], x_min)
     inter_x_max = min(DEFAULT_SAFE_AREA_9_16["x_max"], x_max)
     inter_y_min = max(DEFAULT_SAFE_AREA_9_16["y_min"], y_min)
-    inter_y_max = min(DEFAULT_SAFE_AREA_9_16["y_max"], y_max)
+    inter_y_max = min(limits["y_max"], y_max)
     if inter_x_min >= inter_x_max:
         raise SafeAreaViolationError(
             field="safe_area_9_16",
@@ -562,6 +571,7 @@ def resolve_layout(
     font_sizes: Mapping[str, Any] | None = None,
     safe_area_9_16: Mapping[str, Any] | None = None,
     safe_area_policy: str = "clamp",
+    uniform_subtitle_lock: bool | None = None,
     warnings: list[str] | None = None,
 ) -> LayoutSpec:
     """解析布局规格，融合安全区预设、v3 `safe_area_9_16` 硬锁、`typography`/`font_sizes` 与 `brand_profile` 覆盖。"""
@@ -594,6 +604,10 @@ def resolve_layout(
     caption_max_w = base.caption_max_w
     title_y = base.title_y
     explicit_subtitle_y = False
+    typo = typography if isinstance(typography, Mapping) else {}
+    uniform_portrait = base.aspect_ratio == "9x16" and (
+        typo.get("uniform_subtitle_lock", True) if uniform_subtitle_lock is None else uniform_subtitle_lock
+    )
 
     if isinstance(brand_profile, Mapping):
         sz_map = brand_profile.get("safe_zones")
@@ -625,6 +639,11 @@ def resolve_layout(
                     else:
                         title_y = ty_cand
 
+    if uniform_portrait:
+        caption_y = int(typo.get("subtitle_y_9_16", 1620))
+        explicit_subtitle_y = "subtitle_y_9_16" in typo
+
+    if isinstance(brand_profile, Mapping):
         sub_style = brand_profile.get("subtitle_style")
         if isinstance(sub_style, Mapping):
             if sub_style.get("progress_bar_position") == "above_subtitle":
@@ -634,7 +653,7 @@ def resolve_layout(
                     nav_text_y = nav_bar_y - 34
 
     resolved_sizes = resolve_font_sizes(
-        base,
+        replace(base, caption_size=62) if uniform_portrait else base,
         brand_profile=brand_profile,
         typography=typography,
         font_sizes=font_sizes,
@@ -645,17 +664,20 @@ def resolve_layout(
     desc_size = resolved_sizes["desc_size"]
     footer_size = resolved_sizes["footer_size"]
 
-    # 在非归档竖屏模式下约束字幕底边不侵入底部禁区；9:16 居中主字幕保持左右对称（绝不被 right_rail_x 推偏左！）
+    # 竖屏底栏限定字幕锚点。旧版模式额外预留 40px，统一模式由 ASS 校验描边与底盒。
     if base.aspect_ratio == "9x16":
-        caption_y = min(caption_y, safe_zone.bottom_limit_y - 40)
+        caption_y = min(caption_y, safe_zone.bottom_limit_y - (0 if uniform_portrait else 40))
 
     # v3 / Sprint 3 9:16 像素级安全区校验：
-    # - 垂直方向严格遵守 y∈[y_min, y_max]（默认 [0.08, 0.78]）；
+    # - 统一字幕以下方平台安全区为界，旧模式沿用 [0.08, 0.78]；
     # - 水平方向：默认标准 safe_area (x_min<=0.05, x_max>=0.85) 下，居中字幕使用左右对称留白 MarginL=72 / MarginR=72 (center_x=540)，
     #   仅当调用方显式收窄自定义水平 safe_area 时才按自定义水平边界夹紧；
     # - 顶部区域 (y < 0.25) 视频号无右侧交互按钮遮挡，严禁拿 x_max=0.85 裁剪顶部章节进度条宽度。
     if base.aspect_ratio == "9x16" and (safe_area_9_16 is not None or base.mode != "archive_clean"):
-        norm_sa = normalize_safe_area_9_16(safe_area_9_16)
+        norm_sa = normalize_safe_area_9_16(
+            safe_area_9_16,
+            caption_bottom_limit_y=safe_zone.bottom_limit_y if uniform_portrait else None,
+        )
         x_min_px, x_max_px, y_min_px, y_max_px = safe_area_to_pixels(norm_sa, base.width, base.height)
         sa_width = x_max_px - x_min_px
         sa_height = y_max_px - y_min_px

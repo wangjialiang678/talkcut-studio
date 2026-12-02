@@ -176,6 +176,8 @@ class Sprint2AutoSpecAndFrostedRegionsTests(unittest.TestCase):
     def test_auto_plan_916_and_169_contract_qc_frosted_regions_and_guardrails(self) -> None:
         handoff = _sample_interview_handoff()
         plan = _flagship_effective_plan()
+        # 显式开启旧式开场钩子，覆盖兼容路径；统一字幕默认关闭该叠层。
+        plan["overlay"]["opening_captions_enabled"] = True
         copy_sheet = {
             "title": "现代亲密关系的破局之道",
             "subtitle": "刘擎 × Joan 深度对话",
@@ -227,14 +229,18 @@ class Sprint2AutoSpecAndFrostedRegionsTests(unittest.TestCase):
                 self.assertTrue(ltev["payload"]["frosted_backdrop"])
                 self.assertGreaterEqual(ltev["start_ms"], tev["end_ms"])
                 if aspect == "9:16":
-                    # 9:16 严格落在 x∈[0.05, 0.85] 安全区（#140: x=64, w=852），y≈0.544 胸口安全区（与 88px 双行字幕零重叠）
+                    # 9:16 名牌落在安全区，且与统一字幕基线 y=1620 保持清晰间距。
                     x1 = ltev["position"]["x"]
                     x2 = x1 + ltev["size"]["width"]
                     self.assertGreaterEqual(x1 / 1080.0, 0.05)
                     self.assertLessEqual(x2 / 1080.0, 0.85)
-                    self.assertAlmostEqual(ltev["position"]["y"] / 1920.0, 0.544, delta=0.02)
+                    lt_y = ltev["position"]["y"]
+                    lt_h = ltev["size"]["height"]
+                    self.assertGreaterEqual(lt_y, 1280)
+                    self.assertLessEqual(lt_y, 1310)
+                    self.assertGreaterEqual(1620 - (lt_y + lt_h), 40)
 
-            # 5. 校验冷开场格 1 双色粗衬线 popIn（主色 #FFFFFF + 核心词 #2EC9F3，1–2 个，≤14 字，全在 0..18000ms 内，含 suppress_ass）
+            # 5. 显式兼容开场钩子：双色粗衬线 popIn（主色 #FFFFFF + 核心词 #2EC9F3，1–2 个，≤14 字）
             pop_evs = [e for e in spec["events"] if e["kind"] == "popIn"]
             self.assertGreaterEqual(len(pop_evs), 1)
             self.assertLessEqual(len(pop_evs), 2)
@@ -548,6 +554,8 @@ class Sprint2SfxPlannerLinkageTests(unittest.TestCase):
     def test_opening_and_chapter_scope_and_sfx_event_map_natural_linkage(self) -> None:
         handoff = _sample_interview_handoff()
         plan_cfg = _flagship_effective_plan()
+        # 此用例覆盖开场钩子与 SFX 的兼容联动，显式选择旧式开场叠层。
+        plan_cfg["overlay"]["opening_captions_enabled"] = True
         overlay_spec = auto_spec_mod.auto_plan_overlay_spec(
             handoff,
             effective_plan=plan_cfg,

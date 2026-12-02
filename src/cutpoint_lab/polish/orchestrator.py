@@ -1777,7 +1777,19 @@ def build_single_pass_filtergraph(
                 # 静态空镜（如网页截图 PNG/JPG）按目标帧率循环补齐整段槽长，防止单帧在 alpha=0 处消失
                 inputs.append(["-loop", "1", "-framerate", f"{target_fps:.4f}", "-t", f"{dur_s:.6f}", "-i", str(bpath)])
             else:
-                inputs.append(["-i", str(bpath)])
+                selected_cand = slot.get("selected") if isinstance(slot.get("selected"), Mapping) else {}
+                raw_trim_start = slot.get("trim_start_ms")
+                if raw_trim_start is None:
+                    raw_trim_start = selected_cand.get("trim_start_ms")
+                trim_start_s = (
+                    max(0.0, float(raw_trim_start) / 1000.0)
+                    if isinstance(raw_trim_start, (int, float)) and not isinstance(raw_trim_start, bool)
+                    else 0.0
+                )
+                if trim_start_s > 0.0:
+                    inputs.append(["-ss", f"{trim_start_s:.6f}", "-i", str(bpath)])
+                else:
+                    inputs.append(["-i", str(bpath)])
             visual_input_files.append((f"broll_{broll_slots_applied}", str(bpath)))
 
             fade_s = max(0.05, min(0.35, int(slot.get("fade_ms") or 200) / 1000.0))
@@ -2779,6 +2791,47 @@ def _is_auto_planned_overlay_spec(spec: Mapping[str, Any] | None) -> bool:
     return False
 
 
+def _auto_overlay_matches_subtitle_policy(
+    spec: Mapping[str, Any],
+    *,
+    opening_captions_enabled: bool,
+    uniform_subtitle_lock: bool,
+    portrait: bool,
+) -> bool:
+    """防止旧 Gate 2 文案锁版沿用已停用的开场字幕或旧版竖屏名牌。"""
+
+    meta = spec.get("auto_plan_meta") if isinstance(spec.get("auto_plan_meta"), Mapping) else {}
+    for event in spec.get("events") or []:
+        if not isinstance(event, Mapping):
+            continue
+        event_id = str(event.get("event_id") or "")
+        payload = event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
+        is_opening_caption = event_id.startswith(("ov_open_caption_", "ov_hook_pop_", "ov_hook_slam_")) or (
+            payload.get("role") in ("opening_caption", "opening_hook")
+        )
+        if not opening_captions_enabled and is_opening_caption:
+            return False
+        if portrait and event_id.startswith("ov_lt_") and bool(meta.get("uniform_subtitle_lock")) != uniform_subtitle_lock:
+            return False
+    return True
+
+
+def _strip_legacy_opening_captions(spec: dict[str, Any]) -> dict[str, Any]:
+    """移除旧版开场替代字幕及其渲染缓存，保留其余手工动效。"""
+
+    events = spec.get("events") or []
+    kept = [
+        event for event in events
+        if not isinstance(event, Mapping) or not str(event.get("event_id") or "").startswith("ov_open_caption_")
+    ]
+    if len(kept) == len(events):
+        return spec
+    stripped = {**spec, "events": kept}
+    stripped.pop("render_windows", None)
+    stripped.pop("suppress_ranges", None)
+    return stripped
+
+
 def _compute_copy_sheet_hash_for_overlay(spec_meta: Mapping[str, Any] | None) -> str:
     """对 auto_spec 实际消费的语义文案切片计算稳定 SHA-256（polish_spec 与未改动 compiled_spec 哈希一致）。"""
 
@@ -2855,6 +2908,7 @@ def _compute_auto_overlay_plan_fingerprint(
                     continue
     identity = brand_profile.get("identity") if isinstance(brand_profile.get("identity"), Mapping) else {}
     palette = brand_profile.get("palette") if isinstance(brand_profile.get("palette"), Mapping) else {}
+    typography = effective_plan.get("typography") if isinstance(effective_plan.get("typography"), Mapping) else {}
     seg_digest = [
         {
             "s": int(s.get("start_ms", 0) or 0),
@@ -2877,6 +2931,7 @@ def _compute_auto_overlay_plan_fingerprint(
         "copy_hash": str(copy_hash or ""),
         "overlay_cfg": effective_plan.get("overlay") if isinstance(effective_plan.get("overlay"), Mapping) else {},
         "motion_cfg": effective_plan.get("motion") if isinstance(effective_plan.get("motion"), Mapping) else {},
+        "uniform_subtitle_lock": typography.get("uniform_subtitle_lock", True),
         "brand_visual": {
             "display_name": str(brand_profile.get("display_name") or ""),
             "identity": dict(identity),
@@ -3461,9 +3516,9 @@ class PolishOrchestrator:
                     "title": 62,
                     "subtitle": 54,
                     "caption": int(
-                        typo.get("subtitle_size_9x16", 54)
+                        typo.get("subtitle_size_9_16", typo.get("subtitle_size_9x16", 62))
                         if norm_aspect == "9:16"
-                        else typo.get("subtitle_size_16x9", 46)
+                        else typo.get("subtitle_size_16_9", typo.get("subtitle_size_16x9", 46))
                     ),
                 },
             }
@@ -4314,6 +4369,9 @@ class PolishOrchestrator:
             style_state=raw_style_state,
         )
         plan_overlay_cfg = effective_plan.get("overlay") if isinstance(effective_plan.get("overlay"), Mapping) else {}
+        opening_captions_enabled = plan_overlay_cfg.get("opening_captions_enabled") is True
+        plan_typography = effective_plan.get("typography") or {}
+        uniform_subtitle_lock = bool(plan_typography.get("uniform_subtitle_lock", True))
         plan_auto_rules = (
             plan_overlay_cfg.get("auto_overlay_rules")
             if isinstance(plan_overlay_cfg.get("auto_overlay_rules"), Mapping)
@@ -4405,7 +4463,16 @@ class PolishOrchestrator:
                             duration_ms=eff_ctx.duration_ms,
                         )
                     )
-                    if force or is_preview or (stored_fp != expected_auto_overlay_fp and not matches_gate2_locked_copy):
+                    matches_subtitle_policy = _auto_overlay_matches_subtitle_policy(
+                        overlay_spec,
+                        opening_captions_enabled=opening_captions_enabled,
+                        uniform_subtitle_lock=uniform_subtitle_lock,
+                        portrait=norm_aspect == "9:16",
+                    )
+                    if (
+                        force or is_preview or not matches_subtitle_policy
+                        or (stored_fp != expected_auto_overlay_fp and not matches_gate2_locked_copy)
+                    ):
                         overlay_spec = None
                         overlay_spec_path_resolved = None
                         warnings.append(
@@ -4514,6 +4581,11 @@ class PolishOrchestrator:
                     )
 
             if isinstance(overlay_spec, Mapping):
+                if not opening_captions_enabled:
+                    filtered_spec = _strip_legacy_opening_captions(overlay_spec)
+                    if filtered_spec is not overlay_spec:
+                        overlay_spec = filtered_spec
+                        overlay_spec_path_resolved = None
                 if not frosted_regions and isinstance(overlay_spec.get("frosted_regions"), Sequence):
                     frosted_regions = [
                         dict(r) for r in (overlay_spec.get("frosted_regions") or []) if isinstance(r, Mapping)
@@ -4778,10 +4850,12 @@ class PolishOrchestrator:
                 )
             )
 
-        # Sprint 3: 冷开场防双字幕打架——将 Track B 占据字幕区的 suppress_ranges 透传给 visual_ass 自动静默普通 ASS 字幕
+        # 统一字幕模式持续渲染底部 ASS，旧版字幕替代模式仍按有效 Track B 窗口让位。
         resolved_suppress_ranges: list[dict[str, int]] = (
             []
-            if disable_track_b
+            if disable_track_b or (
+                uniform_subtitle_lock and not opening_captions_enabled and _is_auto_planned_overlay_spec(overlay_spec)
+            )
             else _extract_track_b_suppress_ranges(
                 overlay_spec,
                 raw_suppress_ranges=overlay_suppress_ranges,

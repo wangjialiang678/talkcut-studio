@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,6 +32,7 @@ DENSITY_MIN_GAP_MS: dict[str, int] = {
     "sparse": 10_000,
     "balanced": 7_000,
     "dense": 4_500,
+    "rich": 1_800,
 }
 
 SOURCE_PRIORITY: dict[str, int] = {
@@ -44,6 +46,16 @@ DEFAULT_PROTECT_HOOK_MS = 3_500
 DEFAULT_PROTECT_OUTRO_MS = 4_000
 MIN_SLOT_DURATION_MS = 2_000
 MAX_SLOT_DURATION_MS = 6_000
+RICH_TARGET_MIN_SLOT_MS = 4_500
+RICH_MIN_SLOT_MS = 4_000
+RICH_MAX_SLOT_MS = 12_000
+RICH_REUSABLE_ASSET_MS = 14_000
+RICH_RUN_TARGET_MS = 18_000
+RICH_RUN_MAX_MS = 25_000
+RICH_BREATH_MS = 3_000
+RICH_COVERAGE_CAP = 0.55
+AUTO_MIN_LOCAL_ASSETS = 3
+AUTO_MIN_LOCAL_DURATION_MS = 60_000
 CUT_ENTRY_SNAP_MS = 250
 CUT_EXIT_GUARD_MS = 300
 CUT_EXIT_SHRINK_MARGIN_MS = 350
@@ -750,10 +762,13 @@ def _apply_cut_guardrails(
     trigger_start_ms: int,
     cuts_ms: Sequence[int],
     outro_limit_ms: int,
+    *,
+    min_duration_ms: int = MIN_SLOT_DURATION_MS,
+    max_duration_ms: int = MAX_SLOT_DURATION_MS,
 ) -> tuple[int, int] | None:
     """应用 §2.2 跨切点防闪烁缓冲：
     - 规则 A（入点藏跳切）：0 <= c - trigger_start_ms <= 250 时吸附 start_ms = c；
-    - 规则 B（出点防双闪）：abs(c - end_ms) < 300 时延展至 c（<=6s 且不触尾保护）或收缩至 c - 350（<2s 丢弃）。
+    - 规则 B（出点防双闪）：abs(c - end_ms) < 300 时，优先吸附到切点，越界则收缩至 c - 350。
     """
 
     s = max(start_ms, trigger_start_ms)
@@ -766,13 +781,13 @@ def _apply_cut_guardrails(
             break
 
     # 确保最短时长
-    if e - s < MIN_SLOT_DURATION_MS:
-        e = min(outro_limit_ms, s + MIN_SLOT_DURATION_MS)
-    if e - s > MAX_SLOT_DURATION_MS:
-        e = s + MAX_SLOT_DURATION_MS
+    if e - s < min_duration_ms:
+        e = min(outro_limit_ms, s + min_duration_ms)
+    if e - s > max_duration_ms:
+        e = s + max_duration_ms
     if e > outro_limit_ms:
         e = outro_limit_ms
-    if e - s < MIN_SLOT_DURATION_MS:
+    if e - s < min_duration_ms:
         return None
 
     # 规则 B：出点防双闪
@@ -781,18 +796,18 @@ def _apply_cut_guardrails(
             continue
         dist = abs(c - e)
         if 0 < dist < CUT_EXIT_GUARD_MS:
-            if MIN_SLOT_DURATION_MS <= (c - s) <= MAX_SLOT_DURATION_MS and c <= outro_limit_ms:
+            if min_duration_ms <= (c - s) <= max_duration_ms and c <= outro_limit_ms:
                 e = c
             else:
                 shrunk = c - CUT_EXIT_SHRINK_MARGIN_MS
-                if shrunk - s >= MIN_SLOT_DURATION_MS:
+                if shrunk - s >= min_duration_ms:
                     e = shrunk
                 else:
                     return None
             break
 
     # 最终二次校验防抢拍 + 时长硬限
-    if s < trigger_start_ms or (e - s) < MIN_SLOT_DURATION_MS or (e - s) > MAX_SLOT_DURATION_MS or e > outro_limit_ms:
+    if s < trigger_start_ms or not min_duration_ms <= e - s <= max_duration_ms or e > outro_limit_ms:
         return None
     return s, e
 
@@ -1033,6 +1048,140 @@ def _local_hit_to_candidate(hit: Mapping[str, Any], idx: int) -> dict[str, Any]:
     }
 
 
+def _has_rich_local_inventory(library: BrollLibrary, orientation: str) -> bool:
+    # 按索引中的原生素材 SHA 聚合，排除离线挂载和同一文件的重复路径。
+    online_mounts = library.online_mount_ids()
+    if not online_mounts:
+        return False
+    placeholders = ",".join("?" for _ in online_mounts)
+    with library._connect() as conn:
+        count, duration = conn.execute(
+            f"""
+            SELECT COUNT(*), COALESCE(SUM(a.duration_ms), 0)
+            FROM assets a
+            WHERE a.orientation = ? AND a.media_type = 'video' AND a.duration_ms > 0
+                AND a.source_type IN ('local_personal', 'local_team')
+                AND EXISTS (
+                    SELECT 1 FROM asset_paths ap
+                    WHERE ap.sha256 = a.sha256 AND ap.mount_id IN ({placeholders})
+                )
+            """,
+            (orientation, *online_mounts),
+        ).fetchone()
+    return count >= AUTO_MIN_LOCAL_ASSETS and duration >= AUTO_MIN_LOCAL_DURATION_MS
+
+
+def _rich_local_offset(candidate: Mapping[str, Any], used_until: Mapping[str, int]) -> int | None:
+    sha = candidate["sha256"]
+    if sha not in used_until:
+        return 0
+    if candidate["media_type"] == "video" and candidate["duration_ms"] >= RICH_REUSABLE_ASSET_MS:
+        return used_until[sha]
+    return None
+
+
+def _schedule_rich_proposals(
+    proposals: Sequence[dict[str, Any]],
+    *,
+    cuts_ms: Sequence[int],
+    blocked_overlays: Sequence[tuple[int, int]],
+    outro_limit_ms: int,
+    min_gap_ms: int,
+    coverage_budget_ms: int,
+) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    used_until: dict[str, int] = {}
+    for item in proposals:
+        # 按来源优先级排入槽位，已排的高优先级槽位固定不动。
+        item_start = item["start_ms"]
+        index = bisect_left(kept, item_start, key=lambda slot: slot["start_ms"])
+        start = item_start
+        run_ms = 0
+        if index:
+            previous_end = kept[index - 1]["end_ms"]
+            start = max(start, previous_end + min_gap_ms)
+            edge = start
+            for previous in reversed(kept[:index]):
+                if edge - previous["end_ms"] >= RICH_BREATH_MS:
+                    break
+                run_ms += previous["duration_ms"]
+                edge = previous["start_ms"]
+            if run_ms >= RICH_RUN_TARGET_MS:
+                start = previous_end + RICH_BREATH_MS
+                run_ms = 0
+        if start - item_start > RICH_BREATH_MS:
+            # 只在原锚点附近顺延，避免把空镜拖到另一段讲述里。
+            continue
+
+        end_limit = outro_limit_ms
+        if index < len(kept):
+            # 已排的后续段落前留出呼吸间隔，避免从左侧接成长串。
+            end_limit = min(end_limit, kept[index]["start_ms"] - max(min_gap_ms, RICH_BREATH_MS))
+        for blocked_start, blocked_end in blocked_overlays:
+            if start < blocked_end:
+                end_limit = min(end_limit, blocked_start)
+                break
+        max_duration = min(RICH_MAX_SLOT_MS, RICH_RUN_MAX_MS - run_ms, coverage_budget_ms, end_limit - start)
+        if max_duration < RICH_MIN_SLOT_MS:
+            continue
+
+        choices = item["candidates"] if item["source_kind"] == "local" else [None]
+        for candidate in choices:
+            desired = item["duration_ms"]
+            duration_limit = max_duration
+            offset = 0
+            if candidate is not None:
+                offset = _rich_local_offset(candidate, used_until)
+                if offset is None or candidate["score"] < LOCAL_OFFLINE_MIN_SCORE:
+                    continue
+                if candidate["media_type"] == "video":
+                    duration_limit = min(duration_limit, candidate["duration_ms"] - offset)
+                    desired = max(desired, RICH_TARGET_MIN_SLOT_MS, candidate["duration_ms"] // 3)
+            if duration_limit < RICH_MIN_SLOT_MS:
+                continue
+            adjusted = _apply_cut_guardrails(
+                start,
+                start + min(desired, duration_limit),
+                item["trigger_word_start_ms"],
+                cuts_ms,
+                end_limit,
+                min_duration_ms=RICH_MIN_SLOT_MS,
+                max_duration_ms=duration_limit,
+            )
+            if adjusted is None:
+                continue
+            slot_start, slot_end = adjusted
+            duration = slot_end - slot_start
+            item.update(start_ms=slot_start, end_ms=slot_end, duration_ms=duration)
+            if candidate is not None:
+                candidate["trim_start_ms"] = offset
+                used_until[candidate["sha256"]] = offset + duration
+                item["candidates"] = [candidate, *(c for c in choices if c is not candidate)]
+            kept.insert(index, item)
+            coverage_budget_ms -= duration
+            break
+
+    # Gate B 换片沿用槽位裁切点，只提供该时间窗可用且尚未占用的备选。
+    for item in kept:
+        if item["source_kind"] != "local":
+            continue
+        chosen, *alternates = item["candidates"]
+        offset = chosen["trim_start_ms"]
+        end = offset + item["duration_ms"]
+        item["candidates"] = [chosen]
+        for alternate in alternates:
+            if _rich_local_offset(alternate, used_until) != offset:
+                continue
+            if alternate["media_type"] == "video" and end > alternate["duration_ms"]:
+                continue
+            alternate["trim_start_ms"] = offset
+            used_until[alternate["sha256"]] = end
+            item["candidates"].append(alternate)
+            if len(item["candidates"]) == 3:
+                break
+    return kept
+
+
 def plan_broll_slots(
     timeline: NormalizedTimeline,
     *,
@@ -1051,16 +1200,33 @@ def plan_broll_slots(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """端到端确定性空镜规划：四源智能分流 + 全部硬时间护栏 + 铺放计算 + 图解契约生成。"""
 
-    if density not in DENSITY_MIN_GAP_MS:
-        raise BrollPlanError(f"非法 density: {density!r}，可选 {sorted(DENSITY_MIN_GAP_MS)}", exit_code=2)
+    if density != "auto" and density not in DENSITY_MIN_GAP_MS:
+        raise BrollPlanError(f"非法 density: {density!r}，可选 {sorted((*DENSITY_MIN_GAP_MS, 'auto'))}", exit_code=2)
     if style not in {"talking_head", "tutorial"}:
         raise BrollPlanError(f"非法 style: {style!r}，可选 talking_head | tutorial", exit_code=2)
 
-    effective_gap = int(min_gap_ms) if min_gap_ms is not None else DENSITY_MIN_GAP_MS[density]
-    coverage_cap = 0.60 if style == "tutorial" else 0.40
-    enabled_sources = set(allowed_sources or ("proof", "graphic", "local", "stock"))
+    enabled_sources = {
+        "local" if source == "local_lib" else source
+        for source in (allowed_sources or ("proof", "graphic", "local", "stock"))
+    }
     if offline:
         enabled_sources.discard("stock")
+    if density == "auto":
+        density = "rich" if (
+            library is not None and "local" in enabled_sources
+            and _has_rich_local_inventory(library, timeline.orientation)
+        ) else "balanced"
+    rich = density == "rich"
+    effective_gap = int(min_gap_ms) if min_gap_ms is not None else DENSITY_MIN_GAP_MS[density]
+    coverage_cap = 0.60 if style == "tutorial" else 0.40
+    min_slot_ms = MIN_SLOT_DURATION_MS
+    max_slot_ms = MAX_SLOT_DURATION_MS
+    if rich:
+        effective_gap = max(effective_gap, DENSITY_MIN_GAP_MS["rich"])
+        coverage_cap = RICH_COVERAGE_CAP
+        min_slot_ms, max_slot_ms = RICH_MIN_SLOT_MS, RICH_MAX_SLOT_MS
+        protect_hook_ms = max(protect_hook_ms, DEFAULT_PROTECT_HOOK_MS)
+        protect_outro_ms = max(protect_outro_ms, DEFAULT_PROTECT_OUTRO_MS)
 
     outro_limit_ms = max(0, timeline.duration_ms - protect_outro_ms)
     blocked_overlays = _extract_blocked_overlay_windows(timeline.overlay_spec)
@@ -1124,6 +1290,8 @@ def plan_broll_slots(
         requested_start = int(prop.get("start_ms") if prop.get("start_ms") is not None else trig_start_ms)
         # 绝不抢拍铁律：start_ms >= trig_start_ms
         slot_start = max(requested_start, trig_start_ms, seg_start)
+        if rich:
+            slot_start = max(slot_start, protect_hook_ms)
 
         if prop.get("duration_ms") is not None:
             desired_dur = int(prop["duration_ms"])
@@ -1131,7 +1299,7 @@ def plan_broll_slots(
             desired_dur = int(prop["end_ms"]) - slot_start
         else:
             desired_dur = max(MIN_SLOT_DURATION_MS, min(4200, seg_end - slot_start))
-        desired_dur = max(MIN_SLOT_DURATION_MS, min(MAX_SLOT_DURATION_MS, desired_dur))
+        desired_dur = max(RICH_TARGET_MIN_SLOT_MS if rich else min_slot_ms, min(max_slot_ms, desired_dur))
         slot_end = slot_start + desired_dur
 
         # 切点吸附与防双闪
@@ -1141,6 +1309,8 @@ def plan_broll_slots(
             trig_start_ms,
             timeline.cuts_ms,
             outro_limit_ms,
+            min_duration_ms=min_slot_ms,
+            max_duration_ms=max_slot_ms,
         )
         if adjusted is None:
             continue
@@ -1152,7 +1322,7 @@ def plan_broll_slots(
             continue
         slot_start, slot_end = avoided
         slot_dur = slot_end - slot_start
-        if slot_dur < MIN_SLOT_DURATION_MS or slot_dur > MAX_SLOT_DURATION_MS:
+        if not min_slot_ms <= slot_dur <= max_slot_ms:
             continue
 
         # 确定源类型（proof > graphic > local > stock）与默认铺放模式
@@ -1262,36 +1432,39 @@ def plan_broll_slots(
             local_hits: list[dict[str, Any]] = []
             if library is not None and "local" in enabled_sources:
                 local_query = f"{trigger_word} {prop.get('zh_concept') or seg_text} {en_queries[0]}"
+                search_options = {
+                    "orientation": timeline.orientation,
+                    "mode": mode,
+                    "min_duration_ms": min_slot_ms if rich else slot_dur,
+                    # 富素材重排按本次计划的子窗去重，允许重新规划已取材的同一项目。
+                    "project_id": None if rich else timeline.project_id,
+                    "limit": 15 if rich else 5,
+                }
                 raw_local = library.search(
                     local_query,
-                    orientation=timeline.orientation,
-                    mode=mode,
-                    min_duration_ms=slot_dur,
                     allow_frontal_face=bool(prop.get("allow_frontal_face", False)),
                     allow_text=bool(prop.get("allow_text", False)),
-                    project_id=timeline.project_id,
-                    limit=5,
+                    **search_options,
                 )
                 local_hits = [h for h in raw_local if h["sha256"] not in used_local_shas_in_plan]
                 # 用户自拍本地私房库常见活动现场人物与产品屏幕 UI：若无纯空景命中，放开纪实/UI 过滤（仅限本地库，网络图库仍严拦水印/抢镜正脸）
-                if not local_hits:
+                if not local_hits or (rich and not (prop.get("allow_frontal_face") and prop.get("allow_text"))):
                     raw_doc_local = library.search(
                         local_query,
-                        orientation=timeline.orientation,
-                        mode=mode,
-                        min_duration_ms=slot_dur,
                         allow_frontal_face=True,
                         allow_text=True,
-                        project_id=timeline.project_id,
-                        limit=5,
+                        **search_options,
                     )
-                    local_hits = [h for h in raw_doc_local if h["sha256"] not in used_local_shas_in_plan]
+                    seen_shas = used_local_shas_in_plan | {h["sha256"] for h in local_hits}
+                    local_hits.extend(h for h in raw_doc_local if h["sha256"] not in seen_shas)
+                if rich:
+                    local_hits = [h for h in local_hits if h.get("media_type") == "image" or h["duration_ms"] >= min_slot_ms]
 
             top_local_score = float(local_hits[0]["score"]) if local_hits else 0.0
 
             if local_hits and top_local_score >= LOCAL_HIGH_SCORE_THRESHOLD:
                 source_kind = "local"
-                candidates = [_local_hit_to_candidate(h, i + 1) for i, h in enumerate(local_hits[:3])]
+                candidates = [_local_hit_to_candidate(h, i + 1) for i, h in enumerate(local_hits if rich else local_hits[:3])]
                 pending_local_sha = local_hits[0]["sha256"]
             else:
                 # 本地未高分命中：保留中分本地候选进池
@@ -1338,11 +1511,10 @@ def plan_broll_slots(
 
                 if stock_cands:
                     source_kind = "stock"
-                    candidates.extend(stock_cands)
-                    candidates = candidates[:3]
+                    candidates = (([] if rich else candidates) + stock_cands)[:3]
                 elif local_hits and top_local_score >= LOCAL_OFFLINE_MIN_SCORE:
                     source_kind = "local"
-                    candidates = [_local_hit_to_candidate(h, i + 1) for i, h in enumerate(local_hits[:3])]
+                    candidates = [_local_hit_to_candidate(h, i + 1) for i, h in enumerate(local_hits if rich else local_hits[:3])]
                     pending_local_sha = local_hits[0]["sha256"]
                 elif "stock" in enabled_sources and raw_kind == "stock":
                     source_kind = "stock"
@@ -1392,7 +1564,7 @@ def plan_broll_slots(
             if style == "talking_head" and source_kind in {"local", "stock"}:
                 continue
 
-        if pending_local_sha is not None:
+        if not rich and pending_local_sha is not None:
             used_local_shas_in_plan.add(pending_local_sha)
 
         validated_proposals.append(
@@ -1417,31 +1589,36 @@ def plan_broll_slots(
             }
         )
 
-    # 3) 冷却间隔消解（冲突时严格按 proof > graphic > local > stock 保留高价值槽位）
+    # 3) 按来源优先级解决时间冲突，再按整片预算限制覆盖率。
     validated_proposals.sort(key=lambda p: (-p["priority"], p["start_ms"]))
-    kept_proposals: list[dict[str, Any]] = []
-    for cand in validated_proposals:
-        conflict = False
-        for prev in kept_proposals:
-            # 两个槽位需满足前段结束与后段开始至少相隔 effective_gap
-            if cand["start_ms"] < prev["end_ms"] + effective_gap and prev["start_ms"] < cand["end_ms"] + effective_gap:
-                conflict = True
-                break
-        if not conflict:
-            kept_proposals.append(cand)
+    max_total_ms = int(timeline.duration_ms * coverage_cap)
+    if rich:
+        kept_proposals = _schedule_rich_proposals(
+            validated_proposals,
+            cuts_ms=timeline.cuts_ms,
+            blocked_overlays=blocked_overlays,
+            outro_limit_ms=outro_limit_ms,
+            min_gap_ms=effective_gap,
+            coverage_budget_ms=max_total_ms,
+        )
+    else:
+        kept_proposals = []
+        for cand in validated_proposals:
+            if not any(
+                cand["start_ms"] < prev["end_ms"] + effective_gap
+                and prev["start_ms"] < cand["end_ms"] + effective_gap
+                for prev in kept_proposals
+            ):
+                kept_proposals.append(cand)
 
-    # 4) 全片覆盖率上限裁剪（talking_head <= 40%, tutorial <= 60%）
-    if timeline.duration_ms > 0:
-        max_total_ms = int(timeline.duration_ms * coverage_cap)
-        # 按优先级降序累加，超出上限则剔除低优先级槽位
-        kept_proposals.sort(key=lambda p: (-p["priority"], p["start_ms"]))
-        running = 0
-        capped: list[dict[str, Any]] = []
-        for item in kept_proposals:
-            if running + item["duration_ms"] <= max_total_ms:
-                capped.append(item)
-                running += item["duration_ms"]
-        kept_proposals = capped
+        if timeline.duration_ms > 0:
+            running = 0
+            capped: list[dict[str, Any]] = []
+            for item in kept_proposals:
+                if running + item["duration_ms"] <= max_total_ms:
+                    capped.append(item)
+                    running += item["duration_ms"]
+            kept_proposals = capped
 
     kept_proposals.sort(key=lambda p: p["start_ms"])
 
@@ -1473,6 +1650,8 @@ def plan_broll_slots(
         placement.pop("mute_audio", None)
 
         selected_id = top_cand["candidate_id"] if top_cand else None
+        rich_local = rich and item["source_kind"] == "local"
+        trim_start_ms = top_cand["trim_start_ms"] if rich_local and top_cand is not None else 0
         selected_block: dict[str, Any] | None = None
         if top_cand is not None:
             selected_block = {
@@ -1484,8 +1663,8 @@ def plan_broll_slots(
                 "width": asset_w,
                 "height": asset_h,
                 "source_duration_ms": int(top_cand.get("duration_ms") or item["duration_ms"]),
-                "trim_start_ms": 0,
-                "trim_end_ms": item["duration_ms"],
+                "trim_start_ms": trim_start_ms,
+                "trim_end_ms": trim_start_ms + item["duration_ms"],
                 "archived_to_local_lib": item["source_kind"] == "local",
                 "local_lib_asset_id": top_cand.get("local_lib_asset_id"),
                 "overlay_spec_event_id": f"broll_graphic_{slot_id}" if item["source_kind"] == "graphic" else None,
@@ -1530,6 +1709,8 @@ def plan_broll_slots(
             "selected": selected_block,
             "_graphic_spec": item.get("_graphic_spec"),
         }
+        if rich_local:
+            slot_obj["trim_start_ms"] = trim_start_ms
         final_slots.append(slot_obj)
 
     assign_sfx_cues(final_slots, enabled=enable_sfx)
@@ -1571,9 +1752,10 @@ def plan_broll_slots(
         "timing_precision": timeline.timing_precision,
         "canvas": canvas,
         "constraints": {
+            "density": density,
             "min_interval_ms": effective_gap,
-            "min_duration_ms": MIN_SLOT_DURATION_MS,
-            "max_duration_ms": MAX_SLOT_DURATION_MS,
+            "min_duration_ms": min_slot_ms,
+            "max_duration_ms": max_slot_ms,
             "protect_hook_ms": protect_hook_ms,
             "protect_outro_ms": protect_outro_ms,
             "seam_buffer_ms": CUT_ENTRY_SNAP_MS,

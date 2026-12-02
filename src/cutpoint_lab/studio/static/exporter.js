@@ -17,6 +17,15 @@ const FALLBACK_BRANDS = [
   },
 ];
 
+let denoiseSelection = null;
+
+function exportDenoiseMode() {
+  if (denoiseSelection && denoiseSelection.projectId === state.projectId && denoiseSelection.cutId === state.cutName) {
+    return denoiseSelection.mode;
+  }
+  return "off";
+}
+
 const polishForm = {
   aspect: "9:16",
   brand_id: "superbrain-org",
@@ -479,6 +488,7 @@ export function renderExportPanel() {
   const speed = state.pacingSpeed || 1.0;
   const gap = state.gapCompact;
   const opts = state.exportOpts;
+  const denoiseMode = exportDenoiseMode();
   const currentJob = getExportJobForCut(state.project, state.cutName);
   const qa = state.qaSummary || currentJob?.qa || null;
   const brands = state.brands.length ? state.brands : FALLBACK_BRANDS;
@@ -675,6 +685,15 @@ export function renderExportPanel() {
         <input type="checkbox" id="expBroadcastMaster" ${opts.pcm_crossfade ? "checked" : ""}>
         <span>48kHz PCM 拼轨 + 6ms 切点微淡 + -16 LUFS / -3 dBTP</span>
       </label>
+      <div class="form-row" style="margin-top:4px">
+        <label for="expDenoiseMode">AI 人声降噪</label>
+        <select id="expDenoiseMode" class="field-select" style="width:58%;margin-top:0">
+          <option value="off" ${denoiseMode === "off" ? "selected" : ""}>关闭（默认）</option>
+          <option value="auto" ${denoiseMode === "auto" ? "selected" : ""}>自动检测嘈杂环境</option>
+          <option value="deepfilter" ${denoiseMode === "deepfilter" ? "selected" : ""}>DeepFilterNet3 强降噪</option>
+          <option value="ffmpeg" ${denoiseMode === "ffmpeg" ? "selected" : ""}>轻量 FFmpeg</option>
+        </select>
+      </div>
       <label class="trim-auto" style="margin-top:5px">
         <input type="checkbox" id="expRunQa" ${opts.run_qa ? "checked" : ""}>
         <span>导出后自动运行解码与接缝防吃字回检</span>
@@ -843,6 +862,9 @@ export function renderExportPanel() {
     if (label) label.textContent = `${gap.max_intra_gap_ms}ms`;
   });
   host.querySelector("#expBroadcastMaster")?.addEventListener("change", (ev) => { opts.pcm_crossfade = ev.target.checked; });
+  host.querySelector("#expDenoiseMode")?.addEventListener("change", (ev) => {
+    denoiseSelection = { projectId: state.projectId, cutId: state.cutName, mode: ev.target.value };
+  });
   host.querySelector("#expRunQa")?.addEventListener("change", (ev) => {
     opts.run_qa = ev.target.checked;
     if (opts.run_qa && !opts.qa_mode) opts.qa_mode = "full";
@@ -1139,6 +1161,7 @@ async function triggerExport() {
     max_inter_gap_ms: state.gapCompact.enabled ? state.gapCompact.max_inter_gap_ms : null,
     max_intra_gap_ms: state.gapCompact.enabled ? state.gapCompact.max_intra_gap_ms : null,
     normalize_lufs: state.exportOpts.pcm_crossfade ? state.exportOpts.normalize_lufs : null,
+    denoise: exportDenoiseMode(),
     run_qa: Boolean(state.exportOpts.run_qa),
     qa_mode: qaMode,
     brand_id: state.exportOpts.brand_id,
@@ -1198,6 +1221,10 @@ async function pollExport(targetProjectId, targetCutId, targetJobId = null) {
     if (job.status === "done") {
       setStatus("导出完成。");
       toast("成片与字幕导出完成", "ok");
+      const denoise = job.denoise;
+      const denoiseStatus = denoise?.status === "ok" ? `已降噪 · ${denoise.mode}` :
+        denoise?.skipped_reason === "clean_audio" ? "检测通过，保留原音轨" :
+        denoise?.error ? "降噪失败，已保留原音轨" : "";
       if (job.qa) state.qaSummary = job.qa;
       updateQaStatusLight();
       if (el.exportResult) {
@@ -1206,6 +1233,7 @@ async function pollExport(targetProjectId, targetCutId, targetJobId = null) {
         el.exportResult.dataset.cutId = targetCutId;
         el.exportResult.innerHTML = `
           <div>${icon("check-circle", 13)} 成片时长 <b class="tc">${fmtClock(job.duration_ms || 0)}</b> · ${job.range_count || 0} 个片段</div>
+          ${denoiseStatus ? `<div class="meta" style="margin-top:3px">${escapeHtml(denoiseStatus)}</div>` : ""}
           <div style="margin-top:4px">
             <a href="${cutScopedUrl(`/media/${encodeURIComponent(targetProjectId)}/exports/${encodeURIComponent(job.video_name)}`, targetCutId)}">下载视频 MP4</a> ·
             <a href="${cutScopedUrl(`/media/${encodeURIComponent(targetProjectId)}/exports/${encodeURIComponent(job.srt_name)}`, targetCutId)}">下载字幕 SRT</a>

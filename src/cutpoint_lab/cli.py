@@ -21,7 +21,16 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
+from cutpoint_lab.audio_enhance import (
+    ENHANCE_MODES,
+    EXPORT_DENOISE_MODES,
+    assess_ambient_noise,
+    enhance_export_audio,
+    enhance_media_audio,
+    validate_denoise_mix,
+)
 from cutpoint_lab.engine import (
     DEFAULT_API_VAULT_PATH,
     DEFAULT_BRANDS_DIR,
@@ -1006,6 +1015,8 @@ def run_export(
     qa_mode: str = "none",
     brand_id: str | None = None,
     qa_asr_runner: AsrRunner | None = None,
+    denoise: str = "off",
+    denoise_mix: float = 0.90,
 ) -> dict[str, Any]:
     source = project.source_path
     if source is None or not source.is_file():
@@ -1021,6 +1032,9 @@ def run_export(
 
     if qa_mode not in QA_MODES:
         raise ValueError(f"未知导出回检模式：{qa_mode!r}（允许 fast | full | none）")
+    if denoise not in EXPORT_DENOISE_MODES:
+        raise ValueError(f"未知降噪模式：{denoise!r}")
+    denoise_mix = validate_denoise_mix(denoise_mix)
 
     base = load_transcript(project.transcript_path)
     transcript = Transcript(
@@ -1070,6 +1084,9 @@ def run_export(
     write_json(clip_plan_path, plan)
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    if denoise != "off":
+        # 同一秒内重跑降噪，仍保留各次交付文件和对应的哈希。
+        stamp = f"{stamp}-{uuid4().hex[:8]}"
     exports_dir = project.cut_exports_dir(cut)
     output_video = exports_dir / f"edited-{stamp}.mp4"
     output_srt = exports_dir / f"edited-{stamp}.srt"
@@ -1080,6 +1097,7 @@ def run_export(
     use_speed = abs(spd - 1.0) > 1e-6
     use_pcm_master = bool(normalize or pcm_crossfade is not None)
     audio_master_result: AudioMasterResult | None = None
+    denoise_result: dict[str, Any] | None = None
 
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -1128,6 +1146,8 @@ def run_export(
                     speed=spd,
                     work_dir=work_dir / "pcm_work",
                 )
+                if denoise != "off":
+                    denoise_result = enhance_export_audio(assembled_wav, mode=denoise, mix=denoise_mix)
                 target_dur_s = max(0.05, ffprobe_duration_ms(current_video) / 1000.0)
                 master_m4a = work_dir / "master.m4a"
                 if normalize:
@@ -1159,6 +1179,11 @@ def run_export(
                 warnings.append("源媒体不含音轨，已跳过 48kHz PCM 音频母带")
                 if current_video != output_video:
                     shutil.copy2(current_video, output_video)
+
+        if denoise != "off" and denoise_result is None:
+            denoise_result = enhance_export_audio(output_video, mode=denoise, mix=denoise_mix)
+        if denoise_result and denoise_result.get("error"):
+            warnings.append(f"已保留原音轨，降噪失败：{denoise_result['error']}")
 
         if use_speed:
             write_retimed_srt(edited, plan, output_srt, speed=spd)
@@ -1227,6 +1252,8 @@ def run_export(
     }
     if audio_master_result is not None:
         export_state["audio"] = audio_master_result.to_dict()
+    if denoise_result is not None:
+        export_state["denoise"] = denoise_result
     if qa_report is not None:
         export_state["qa"] = {
             "status": qa_report["status"],
@@ -1254,6 +1281,8 @@ def run_export(
         outputs["gap_compact"] = gap_stats
     if audio_master_result is not None:
         outputs["audio_master"] = audio_master_result.to_dict()
+    if denoise_result is not None:
+        outputs["denoise"] = denoise_result
     if qa_report is not None and qa_report_path is not None:
         outputs["qa_report"] = str(qa_report_path)
         outputs["qa_status"] = qa_report["status"]
@@ -1488,8 +1517,19 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--mode", choices=EXPORT_MODES, default=None, help="导出模式")
     export.add_argument("--out", default=None, metavar="DIR", help="额外复制导出文件到此目录")
     export.add_argument("--cut", default="default", help="目标 Cut（默认：default）")
+    export.add_argument("--denoise", choices=EXPORT_DENOISE_MODES, default="off", help="导出人声降噪（默认关闭）")
+    export.add_argument("--denoise-mix", type=_denoise_mix_arg, default=0.90, help="降噪混合比例（0–1，默认 0.90）")
     _add_export_v2_arguments(export, default_qa="fast")
     _add_shared_arguments(export)
+
+    enhance = subparsers.add_parser("enhance-audio", help="独立评估底噪或增强人声音轨")
+    enhance.add_argument("input", metavar="INPUT")
+    enhance.add_argument("--out", metavar="OUTPUT", help="输出 .wav 或 .mp4")
+    enhance.add_argument("--mode", choices=ENHANCE_MODES, default="auto", help="降噪模式（默认自动）")
+    enhance.add_argument("--mix", type=_denoise_mix_arg, default=0.90, help="降噪混合比例（0–1）")
+    enhance.add_argument("--polish-eq", action=argparse.BooleanOptionalAction, default=True, help="人声均衡与动态润色")
+    enhance.add_argument("--probe-only", action="store_true", help="仅评估底噪，无需 --out")
+    enhance.add_argument("--json", action="store_true", dest="json_output", help="输出 JSON manifest")
 
     run_parser = subparsers.add_parser("run", help="批量执行转写、选段和导出")
     run_parser.add_argument("videos", nargs="+", metavar="VIDEO")
@@ -1898,9 +1938,9 @@ def _build_parser() -> argparse.ArgumentParser:
     broll_plan.add_argument("--library-dir", default=None)
     broll_plan.add_argument("--brand", default=None)
     broll_plan.add_argument("--brands-dir", default=None)
-    broll_plan.add_argument("--density", choices=("sparse", "balanced", "dense"), default="balanced")
+    broll_plan.add_argument("--density", choices=("sparse", "balanced", "dense", "rich", "auto"), default="balanced")
     broll_plan.add_argument("--style", default="talking_head")
-    broll_plan.add_argument("--sources", default=None, help="逗号分隔来源白名单（local_lib,stock,proof,graphic）")
+    broll_plan.add_argument("--sources", default=None, help="逗号分隔来源白名单（local,stock,proof,graphic；local_lib 是 local 的别名）")
     broll_plan.add_argument("--offline", action="store_true")
     broll_plan.add_argument("--out", default=None, metavar="PATH")
     broll_plan.add_argument("--no-sfx", action="store_true")
@@ -2458,6 +2498,8 @@ def _handle_export(args: argparse.Namespace, workspace: Workspace) -> list[dict[
                 qa_mode=qa_mode,
                 brand_id=getattr(args, "brand", None),
                 qa_asr_runner=qa_asr_runner,
+                denoise=getattr(args, "denoise", "off"),
+                denoise_mix=getattr(args, "denoise_mix", 0.90),
             )
             result["outputs"] = payload["outputs"]
             result["warnings"] = payload["warnings"]
@@ -2467,6 +2509,33 @@ def _handle_export(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             _progress(f"[{project_id}] 失败：{exc}")
         results.append(result)
     return results
+
+
+def _denoise_mix_arg(raw: str) -> float:
+    try:
+        return validate_denoise_mix(float(raw))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _handle_enhance_audio(args: argparse.Namespace) -> list[dict[str, Any]]:
+    source = Path(args.input).expanduser()
+    result = _new_result(project_id=None, source=str(source))
+    if args.probe_only:
+        outputs = assess_ambient_noise(source)
+        if not args.json_output:
+            _progress(f"{outputs['reason']} 底噪 {outputs['p10_db']:.2f} dBFS，电平差 {outputs['snr_proxy_db']:.2f} dB。")
+    else:
+        if args.out is None:
+            raise ValueError("音频增强须使用 --out 指定输出文件")
+        outputs = enhance_media_audio(source, args.out, mode=args.mode, mix=args.mix, polish_eq=args.polish_eq)
+        if not args.json_output:
+            if outputs["status"] == "ok":
+                _progress(f"已使用 {outputs['mode']} 增强音轨，输出到 {outputs['output_path']}")
+            else:
+                _progress(outputs["assessment"]["reason"])
+    result["outputs"] = outputs
+    return [result]
 
 
 def _new_cut_edl(project: Project, source: str) -> dict[str, Any]:
@@ -6490,10 +6559,13 @@ def main(argv: list[str] | None = None) -> int:
     if json_mode:
         root_logger.setLevel(logging.WARNING)
 
-    workspace = Workspace(args.workspace)
     exit_code_override: int | None = None
     try:
-        if args.command == "transcribe":
+        if args.command != "enhance-audio":
+            workspace = Workspace(args.workspace)
+        if args.command == "enhance-audio":
+            results = _handle_enhance_audio(args)
+        elif args.command == "transcribe":
             results = _handle_transcribe(args, workspace)
         elif args.command == "select":
             results = _handle_select(args, workspace)

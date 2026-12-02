@@ -4,7 +4,7 @@
   "name": "访谈旗舰 · 朝白章节 × 中欧导播 × 毛玻璃盖章",
   "display_name": "访谈旗舰 · 朝白章节 × 中欧导播 × 毛玻璃盖章",
   "version": "1.0.0",
-  "description": "主推旗舰访谈模板：冷开场金句前置 + 正片朝白金色章节进度条 + 中欧刘擎×Joan 锁画幅三镜循环导播与人物抬头 + 模板1&3大号清晰字幕（硬禁止逐词弹跳） + 毛玻璃开场卡/盖章冲击动效与分幕宏推干声窗配乐。",
+  "description": "主推旗舰访谈模板：冷开场金句前置 + 正片朝白金色章节进度条 + 中欧刘擎×Joan 锁画幅三镜循环导播与人物抬头 + 全片底部等大字幕 + 正文盖章动效与分幕宏推干声窗配乐。",
   "compatible_scenes": [
     "multi-person-interview",
     "solo-talking-head",
@@ -13,14 +13,14 @@
   ],
   "preview_meta": {
     "badge": "主推旗舰",
-    "tagline": "朝白金色章节条 + 刘擎×Joan 导播与人物抬头 + 模板1&3大字字幕 + 毛玻璃开场卡与盖章冲击",
+    "tagline": "朝白金色章节条 + 刘擎×Joan 导播与人物抬头 + 底部等大字幕与正文盖章",
     "accent_hex": "#24CDFB",
     "chapter_hex": "#F5C451",
     "summary_chips": [
       "朝白金色章节条",
       "刘擎×Joan 锁画幅导播",
-      "毛玻璃开场卡 & 人物抬头",
-      "大字描边字幕 · 禁弹跳",
+      "毛玻璃人物抬头",
+      "底部等大字幕",
       "分幕宏推 & 盖章拟音"
     ]
   },
@@ -52,7 +52,9 @@
       "subhead_size_16_9": 30,
       "subhead_size_9_16": 36,
       "subtitle_size_16_9": 70,
-      "subtitle_size_9_16": 88,
+      "subtitle_size_9_16": 62,
+      "subtitle_y_9_16": 1620,
+      "uniform_subtitle_lock": true,
       "subtitle_color": "#FFFFFF",
       "keyword_highlight_enabled": true,
       "keyword_highlight_color": "#F5C451",
@@ -89,6 +91,7 @@
     "overlay": {
       "backend": "hyperframes",
       "auto_overlay_enabled": true,
+      "opening_captions_enabled": false,
       "forbidden_overlay_types": ["wordKaraoke"],
       "opening_hook_presets": ["liuqin-hook-burst", "gold-seal-slam"],
       "emphasis_presets": {
@@ -162,7 +165,6 @@
         "lower_third": {
           "enabled": true,
           "frosted_backdrop": true,
-          "y_ratio": 0.57,
           "duration_s": 5.5,
           "min_first_shot_s": 2.6,
           "entry_settle_ms": 250,

@@ -139,6 +139,9 @@ _ALWAYS_STUTTER_CHARS: frozenset[str] = frozenset(
     "从我你他她它没这那就去春返预炸很"
 )
 
+# 可判定重复「一」的数量短语。
+_ONE_COUNT_PHRASES: tuple[str, ...] = ("部分", "个", "些", "件", "次", "种")
+
 # 合法中文 AA 叠词白名单（绝不误删）
 _VALID_AA_ALLOWLIST: frozenset[str] = frozenset(
     "常慢看想试天年人个家好刚渐仅往轻悄满等哈嘿谢爸妈哥姐弟妹爷奶宝星泡点微恰偏统通单独"
@@ -569,6 +572,12 @@ def _clean_stutters(text: str) -> tuple[str, int]:
             elif ch == "美":
                 # `美美的` / `美美地` / `美美哒` 保留；`美美国` / 独立口吃 `美美` 折叠为 `美`
                 should_collapse = next_ch not in ("的", "地", "哒")
+            elif ch == "一":
+                # 数量短语（一部分、一个）内的重复可确认，保留「一一列出」等用法。
+                should_collapse = cur.startswith(_ONE_COUNT_PHRASES, i + 2)
+            elif ch not in _VALID_AA_ALLOWLIST:
+                # 句首重起不会跨词。句中实词保守保留，例如「各国国民」「工作作风」。
+                should_collapse = i == 0 or cur[i - 1] in "，。！？；：、,.!?;:"
 
             if should_collapse:
                 out_chars.append(ch)

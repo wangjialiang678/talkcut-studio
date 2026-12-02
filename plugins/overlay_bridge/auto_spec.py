@@ -3,8 +3,8 @@
 根据 handoff.json + effective_plan（overlay.auto_overlay_rules / forbidden_overlay_types）
 + aspect（16:9 / 9:16）+ copy_sheet / brand_profile / broll_plan，自动编排 4 类核心动效：
 1. 开场/正文毛玻璃半透明标题卡（body_start_ms + 400ms，停留 4.8s，同步输出 frosted_regions）；
-2. 左下毛玻璃人物抬头名牌（lowerThird，9:16 锁在 x∈[0.05,0.85]、y≈0.56，每主要人物首次出场 1 次，停留 5.5s，输出 frosted_regions）；
-3. 冷开场电光青蓝 #24CDFB 大金句弹入（popIn，0..body_start_ms 挑 1–2 个 ≤14 字高能短句，避开脸部安全区）；
+2. 左下毛玻璃人物抬头名牌（lowerThird，9:16 默认置于字幕上方，每主要人物首次出场 1 次，停留 5.5s，输出 frosted_regions）；
+3. 显式开启时生成冷开场金句弹入（popIn，0..body_start_ms 挑 1–2 个 ≤14 字短句）；
 4. 正文核心金句「咚一下」重击盖章（slam，正文挑 2–3 处，间距 ≥45s，避开空镜、标题卡与 lowerThird）。
 
 硬守卫：
@@ -137,7 +137,6 @@ DEFAULT_AUTO_OVERLAY_RULES: dict[str, dict[str, Any]] = {
     "lower_third": {
         "enabled": True,
         "frosted_backdrop": True,
-        "y_ratio": 0.60,
         "duration_s": 5.5,
         "min_first_shot_s": 2.6,
         "entry_settle_ms": 250,
@@ -309,6 +308,7 @@ def _extract_overlay_config(effective_plan: Mapping[str, Any] | None) -> dict[st
 
     return {
         "auto_overlay_enabled": bool(auto_enabled),
+        "opening_captions_enabled": overlay_block.get("opening_captions_enabled") is True,
         "backend": str(overlay_block.get("backend") or "").strip().lower(),
         "forbidden_raw": sorted(set(forbidden_raw)),
         "forbidden_norm": forbidden_norm,
@@ -1865,6 +1865,7 @@ def compute_auto_plan_fingerprint(
         "overlay_rules": ov_cfg.get("rules"),
         "emphasis_presets": ov_cfg.get("emphasis_presets"),
         "opening_hook_presets": ov_cfg.get("opening_hook_presets"),
+        "opening_captions_enabled": ov_cfg.get("opening_captions_enabled"),
         "forbidden_overlay_types": ov_cfg.get("forbidden_raw"),
         "auto_overlay_enabled": bool(ov_cfg.get("auto_overlay_enabled", True)),
         "typography": ov_cfg.get("typography"),
@@ -2095,6 +2096,7 @@ def auto_plan_overlay_spec(
             "copy_hash": str(copy_hash) if copy_hash is not None else None,
             "forbidden_overlay_types": ov_cfg["forbidden_raw"],
             "auto_overlay_enabled": ov_cfg["auto_overlay_enabled"],
+            "uniform_subtitle_lock": bool(typography.get("uniform_subtitle_lock", True)),
         },
         "events": [],
         "frosted_regions": [],
@@ -2452,7 +2454,18 @@ def auto_plan_overlay_spec(
             )
 
     opening_windows: list[tuple[int, int]] = []
-    if pop_rule.get("enabled", True) and not _is_kind_forbidden(pop_kind, forbidden_norm, aliases=("opening_hook_pop",)):
+    pop_enabled = pop_rule.get("enabled", True) and not _is_kind_forbidden(
+        pop_kind, forbidden_norm, aliases=("opening_hook_pop",)
+    )
+    default_hook_preset_id = str(pop_rule.get("preset") or "liuqin-hook-burst").strip()
+    if pop_enabled:
+        _resolve_validated_emphasis_preset(
+            default_hook_preset_id,
+            emphasis_presets,
+            field_path="overlay.auto_overlay_rules.opening_hook_pop.preset",
+            expected_event_kind=pop_kind,
+        )
+    if pop_enabled and ov_cfg["opening_captions_enabled"]:
         raw_pop_accent = str(pop_rule.get("accent_color") or "").strip()
         hook_accent = "#2EC9F3" if raw_pop_accent.upper() in {"", "#24CDFB"} else raw_pop_accent
         pop_max = max(0, int(pop_rule.get("max_count", 2)))
@@ -2462,13 +2475,6 @@ def auto_plan_overlay_spec(
             body_start_ms=resolved_body_start,
             max_count=pop_max,
             max_chars=14,
-        )
-        default_hook_preset_id = str(pop_rule.get("preset") or "liuqin-hook-burst").strip()
-        _resolve_validated_emphasis_preset(
-            default_hook_preset_id,
-            emphasis_presets,
-            field_path="overlay.auto_overlay_rules.opening_hook_pop.preset",
-            expected_event_kind=pop_kind,
         )
         opening_ceiling = max(0, resolved_body_start - 150) if resolved_body_start > 0 else dur_ms
 
@@ -2559,9 +2565,6 @@ def auto_plan_overlay_spec(
         max_per_speaker = max(1, int(lt_rule.get("max_per_speaker", 1)))
         hold_ms = max(2000, int(round(float(lt_rule.get("duration_s", 5.5)) * 1000)))
         use_frosted = bool(lt_rule.get("frosted_backdrop", True))
-        raw_y_ratio = float(lt_rule.get("y_ratio", 0.60))
-        # 严格落在人脸下方胸口衣领安全区（9:16 y≈0.544..0.654 -> 1080p 下 y=1044..1256，与 88px 双行字幕顶边 y=1290 留 ≥34px 净空）
-        y_ratio = max(0.54, min(0.58, raw_y_ratio))
         blur_sigma = float(lt_rule.get("blur_sigma", 14.0))
         tint_hex, tint_alpha = parse_tint_color(
             lt_rule.get("tint_rgba"),
@@ -2574,15 +2577,16 @@ def auto_plan_overlay_spec(
         fade_out_ms = int(lt_rule.get("fade_out_ms", 420))
 
         if is_portrait:
-            # 9:16 按画布宽高自适应缩放（1080×1920 保持 x=64, w=852, y=1044, h=212；720×1280 等比缩放并严守 x_max<=0.85）
+            # 9:16 名牌按画布等比缩放，右边缘留在平台互动栏内侧。
             lx = _even(64 * scale_x)
             max_lt_x2 = min(_even(cw * 0.85), cw - safe_zone["right_px"])
             lw = min(_even(852 * scale_x), max(120, max_lt_x2 - lx))
-            lh = _even(212 * scale_y)
-            ly = _even(1044 * scale_y)
+            uniform_subtitles = typography.get("uniform_subtitle_lock", True)
+            lh = _even((158 if uniform_subtitles else 212) * scale_y)
+            ly = _even((1280 if uniform_subtitles else 1044) * scale_y)
             l_radius = max(8, int(round(14 * scale_min)))
             glass_offset_x = max(8, _even(18 * scale_x))
-            lt_font_size = max(28, int(round(66 * scale_min)))
+            lt_font_size = max(28, int(round((48 if uniform_subtitles else 66) * scale_min)))
         else:
             # 16:9 左下胸口安全区（1920×1080 保持 x=96, y=700, w=760, h=180；非 1080p 等比缩放）
             lx = _even(96 * scale_x)

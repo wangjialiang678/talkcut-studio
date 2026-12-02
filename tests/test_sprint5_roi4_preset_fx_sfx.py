@@ -131,6 +131,7 @@ class TestSprint5Roi4PresetFxSfx(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+            plan["overlay"]["opening_captions_enabled"] = True
             plan["overlay"]["emphasis_presets"]["gold-seal-slam"]["duration_s"] = None
             with self.assertRaises(ValueError) as run_ctx:
                 AUTO_SPEC.auto_plan_overlay_spec(_base_interview_handoff(), effective_plan=plan, aspect="9:16")
@@ -176,6 +177,7 @@ class TestSprint5Roi4PresetFxSfx(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+            plan_bad_ref["overlay"]["opening_captions_enabled"] = True
             plan_bad_ref["overlay"]["opening_hook_presets"] = ["liuqin-hook-burst", "gold-seal-typo"]
             with self.assertRaises(ValueError) as ctx_ref:
                 AUTO_SPEC.auto_plan_overlay_spec(_base_interview_handoff(), effective_plan=plan_bad_ref, aspect="9:16")
@@ -186,6 +188,7 @@ class TestSprint5Roi4PresetFxSfx(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+            plan_bad_kind["overlay"]["opening_captions_enabled"] = True
             plan_bad_kind["overlay"]["emphasis_presets"]["gold-seal-slam"]["event_kind"] = "stamp"
             with self.assertRaises(ValueError) as ctx_kind:
                 AUTO_SPEC.auto_plan_overlay_spec(_base_interview_handoff(), effective_plan=plan_bad_kind, aspect="9:16")
@@ -253,6 +256,7 @@ class TestSprint5Roi4PresetFxSfx(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+            plan_body["overlay"]["opening_captions_enabled"] = True
             plan_body["overlay"]["auto_overlay_rules"]["body_keypoint_slam"]["preset"] = "liuqin-hook-burst"
             with self.assertRaises(ValueError) as ctx_body:
                 AUTO_SPEC.auto_plan_overlay_spec(_base_interview_handoff(), effective_plan=plan_body, aspect="9:16")
@@ -264,6 +268,7 @@ class TestSprint5Roi4PresetFxSfx(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+            plan_open["overlay"]["opening_captions_enabled"] = True
             plan_open["overlay"]["auto_overlay_rules"]["opening_hook_pop"]["preset"] = "gold-seal-slam"
             with self.assertRaises(ValueError) as ctx_open:
                 AUTO_SPEC.auto_plan_overlay_spec(_base_interview_handoff(), effective_plan=plan_open, aspect="9:16")
@@ -343,6 +348,7 @@ class TestSprint5Roi4PresetFxSfx(unittest.TestCase):
                 pack_id="signature-interview-v1",
                 user_packs_dir=Path(tmp),
             )
+        plan["overlay"]["opening_captions_enabled"] = True
         handoff = _base_interview_handoff(body_start_ms=7000)
         mc = {
             "schema_version": "talkcut.multicam_plan/v1",

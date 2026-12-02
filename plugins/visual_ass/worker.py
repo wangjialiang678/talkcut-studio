@@ -161,6 +161,8 @@ def _extract_visual_options(params: dict[str, Any]) -> dict[str, Any]:
         spec.get("typography"),
         params.get("typography"),
     )
+    if isinstance(params.get("uniform_subtitle_lock"), bool):
+        typography["uniform_subtitle_lock"] = params["uniform_subtitle_lock"]
     font_sizes = _merge_dicts(
         effective_plan.get("font_sizes"),
         plan_visual.get("font_sizes"),

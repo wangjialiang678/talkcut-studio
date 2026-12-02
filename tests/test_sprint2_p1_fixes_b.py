@@ -748,6 +748,14 @@ class Sprint2P1FixesBTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cut_dir = Path(tmp) / "cuts" / "default"
             handoff_path, _ = _write_test_handoff(cut_dir, duration_ms=8000)
+            handoff_for_sfx = read_json(handoff_path)
+            handoff_for_sfx["chapters"][0]["end_ms"] = 3000
+            handoff_for_sfx["chapters"][1]["start_ms"] = 3000
+            handoff_for_sfx.setdefault("quotes", []).insert(
+                0,
+                {"text": "组织认知升级", "start_ms": 350, "end_ms": 1650},
+            )
+            atomic_write_json(handoff_path, handoff_for_sfx)
             orch = PolishOrchestrator(repo_root=REPO_ROOT)
 
             # 先开启 Track B 跑一次，确认 sfx_plan.json 存在 overlay_event 联动音效
@@ -760,6 +768,7 @@ class Sprint2P1FixesBTests(unittest.TestCase):
                 allow_unconfirmed_copy=True,
                 allow_unconfirmed_bgm=True,
                 dry_run=True,
+                tweaks={"overlay": {"opening_captions_enabled": True}},
             )
             sfx_on = read_json(cut_dir / "polish" / "sfx_plan.json")
             self.assertTrue(
