@@ -54,6 +54,17 @@ ASPECT_SPECS: dict[str, dict[str, Any]] = {
         "series_strip_h": 68,
         "badge_rect": (1640, 940, 1920, 1080),  # YouTube / B站右下时长角标禁区
     },
+    "916": {
+        "width": 1080,
+        "height": 1920,
+        "thumb_size": (270, 480),
+        "safe_top": 276,      # 严格落入居中 3:4 (240..1680) 视窗内，视频号首帧自动裁切零截断
+        "safe_bottom": 1620,
+        "safe_left": 46,
+        "safe_right": 1034,
+        "series_strip_h": 72,
+        "badge_rect": None,
+    },
 }
 
 _FONT_CANDIDATES: tuple[str, ...] = (
@@ -371,8 +382,8 @@ def _compose_editorial_frame(
     aspect = layout["aspect"]
     sw, sh = src_img.size
 
-    if aspect == "34":
-        # 16:9 实拍图 → 3:4：以人脸中心裁切（不拉伸变形），配合模糊深底衔接
+    if aspect in ("34", "916"):
+        # 16:9 实拍图 → 3:4 / 9:16：以人脸中心裁切（不拉伸变形），配合模糊深底衔接
         scale = h / max(1, sh)
         if scale <= MAX_UPSCALE and sw * scale >= w:
             nw, nh = int(round(sw * scale)), h
@@ -655,9 +666,66 @@ def render_single_aspect(
     bg_dark = _hex_to_rgba(str(palette.get("bg_dark") or "#0B0F1A"))
     accent_rgba = _hex_to_rgba(str(palette.get("accent") or "#F5C542"))
 
-    layout = solve_cover_layout(aspect, face_bbox_norm)
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    spec_aspect = ASPECT_SPECS[aspect]
+    canvas_size = (spec_aspect["width"], spec_aspect["height"])
+
+    # 可扩展风格模板路由：当 cover_spec 声明 template（如 scene-dual-blue / poster-cutout-blue）时启用
+    template_id = str(cover_spec.get("template") or "").strip().lower()
+    if template_id and template_id not in ("legacy", "auto"):
+        import templates as cover_templates  # type: ignore[import-not-found]
+
+        if template_id in cover_templates.SUPPORTED_TEMPLATES:
+            with Image.open(source_image_path) as src_im:
+                cut_im_loaded = None
+                if cutout_image_path is not None and Path(cutout_image_path).is_file():
+                    cut_im_loaded = Image.open(cutout_image_path).convert("RGBA")
+                try:
+                    canvas, meta = cover_templates.render_template_aspect(
+                        template_id,
+                        aspect,
+                        src_img=src_im,
+                        cutout_img=cut_im_loaded,
+                        canvas_size=canvas_size,
+                        cover_spec=cover_spec,
+                        brand_profile=brand,
+                        face_bbox_norm=face_bbox_norm,
+                    )
+                finally:
+                    if cut_im_loaded is not None:
+                        cut_im_loaded.close()
+
+            cover_path = out_root / f"cover_{aspect}.png"
+            thumb_path = out_root / f"cover_{aspect}_thumb.png"
+            rgb_final = canvas.convert("RGB")
+            rgb_final.save(cover_path, format="PNG")
+            thumb_size = spec_aspect["thumb_size"]
+            rgb_final.resize(thumb_size, Image.Resampling.LANCZOS).save(thumb_path, format="PNG")
+
+            face_safe = compute_face_safe_box(face_bbox_norm, canvas_size[0], canvas_size[1])
+            actual_iou = round(rect_iou(meta.get("rendered_text_box"), face_safe), 6)
+            return {
+                "aspect": aspect,
+                "mode": meta["mode"],
+                "template": template_id,
+                "width": canvas_size[0],
+                "height": canvas_size[1],
+                "thumb_width": thumb_size[0],
+                "thumb_height": thumb_size[1],
+                "cover_path": str(cover_path),
+                "thumb_path": str(thumb_path),
+                "upscale_ratio": meta["upscale_ratio"],
+                "text_side": meta["text_side"],
+                "mirrored": meta["mirrored"],
+                "layout_iou": actual_iou,
+                "actual_iou": actual_iou,
+                "face_collision": actual_iou > 0.0,
+                "bottom_clearance_ok": bool(meta.get("bottom_clearance_ok", True)),
+                "font_scale_factor": 1.0,
+            }
+
+    layout = solve_cover_layout(aspect, face_bbox_norm)
 
     with Image.open(source_image_path) as src_im:
         use_cutout = cutout_image_path is not None and Path(cutout_image_path).is_file()
@@ -712,7 +780,7 @@ def render_all_covers(
 ) -> dict[str, Any]:
     """并行生成 3:4 + 4:3 + 16:9 三画幅封面与 25% 缩略图。"""
     results: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, max(1, len(aspects)))) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(aspects)))) as pool:
         future_map = {
             pool.submit(
                 render_single_aspect,

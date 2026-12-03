@@ -18,8 +18,12 @@
 ## 2. 智能挑帧、macOS Vision 抠图与三画幅封面
 
 - **人像来源优先级**：① CLI `--portrait <img_path>` → ② `brand_profile.portrait_assets[]` 核准职业照 → ③ 从成片避开切点 `±400ms` 均匀采样 ≤36 帧，按清晰度（拉普拉斯方差）+ 曝光健康度 + 前后 `±120ms` 稳态防眨眼 + 人脸质量（EAR 闭眼拦截、MAR 大张嘴拦截）四维打分选 Top-5 供选。
+- **可扩展蓝白封面模板体系（`plugins/cover_engine/templates.py`）**：
+  - **`scene-dual-blue`（默认 · 实拍蓝白双行）**：保留真实抓拍氛围，左上角支持两行「**场景标题**」（`cover.scene_title`，放活动/地点/栏目背景，如 `AI 开发者峰会 2026\n主题分享 · 现场实录`），底部微斜 `-2°` 兰亭特黑粗体亮冰蓝 `#4CE0FF` + 纯白双行主标题（配色优先读取 `brand_profile.cover.palette`）；支持 `3:4`、`4:3`、`16:9` 以及无黑边 `9:16` 首帧母版（文字严格落在居中 3:4 视频号安全裁切窗内）。
+  - **`poster-cutout-blue`（备选 · 蓝白抠图海报）**：深海蓝渐变聚光底 + 可选实景案例斜切卡 + macOS Vision 原生抠像（自动检测左缘裁肩并羽化）+ 顶部单一冰蓝实心「场景标题」胶囊 + 非对称三行微斜大字，一套规范同源直出 3:4 与 16:9。
+- **Gate 1 封面确认与第 1 帧压制**：`pe review` 自动生成独立 `cuts/<cut>/cover_brief.md`（含主标题/场景标题候选与风格模板样图）并在 Gate 1 HTML 顶部同步展示可视化点选面板，确认后写入 `cover_selection.json` 透传至 Gate 2 `画面文字编订.md` 与 `pe polish render`；开启 `--cover-first-frame` 时，以 0.10s 静音首帧将 9:16 封面原子压入 `final.mp4` 第 1 帧，不偏移正文任何字幕或声画同步。
 - **自研 macOS 原生抠图（`plugins/vision_cutout/`）**：首次用 `swiftc` 编译 `portrait_cutout.swift` 缓存至 `~/.talkcut/cache/bin/`，单次抠图 ~0.35s；非 macOS 或无 `swiftc` 自动优雅降级为实拍帧 + 羽化渐变版式。
-- **三画幅并行输出（`plugins/cover_engine/`）**：一键产出 `cover_3x4.png`（小红书/视频号）、`cover_4x3.png`（B 站）、`cover_16x9.png`（YouTube/公众号）及 25% 缩略图，读取人脸包围盒确保标题零压脸。
+- **按画幅智能输出（`plugins/cover_engine/`）**：默认跟随目标成片画幅只出对应封面（竖屏 `9:16` 输出 `cover_34.png` 与无黑边首帧母版 `cover_916.png`；横屏 `16:9` 输出 `cover_169.png` 与 `cover_43.png`），可通过 `--cover-aspects`（`auto` / `all` 或逗号列表如 `34,916` / `169,43`）覆写，同步生成 25% 缩略图。
 
 ## 3. 可编辑 NLE 工程导出（`plugins/nle_export/`，`uv` 隔离）
 

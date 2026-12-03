@@ -31,6 +31,7 @@ import time
 from typing import Any, Literal
 
 from ..brand_profile import brand_slice_hash, deep_merge, load_brand_profile
+from ..cover_brief import DEFAULT_COVER_TEMPLATE, load_cover_selection, normalize_multiline_text
 from ..contracts import (
     SCHEMA_BROLL_PLAN,
     SCHEMA_CAMERA_PLAN,
@@ -1570,7 +1571,7 @@ def _resolve_editorial_top_subtitle(
     ctx: PolishInputContext,
     brand_profile: Mapping[str, Any],
 ) -> str:
-    """顶标副标洁净门禁：绝不把嘉宾个人履历塞进顶标副标，仅保留简洁栏目/节目联名（如「大树深度访谈 × 王佳梁」）。"""
+    """顶标副标洁净门禁：绝不把嘉宾个人履历塞进顶标副标，仅保留简洁栏目/节目联名（如「深度访谈 × 特邀嘉宾」）。"""
 
     cleaned = str(raw_subtitle or "").strip()
     if cleaned and not _looks_like_personal_bio(cleaned):
@@ -2427,6 +2428,24 @@ def _detect_opening_reorder_ms(
     return 0
 
 
+def _is_explicit_opening_chapter(chapter: Mapping[str, Any]) -> bool:
+    """判定章节是否明确标注为冷开场/金句/钩子/序/引言（严防普通顺叙或「程序/排序/顺序」误判）。"""
+    kind = str(chapter.get("kind") or "").strip().lower()
+    if kind in {"opening", "hook", "intro"}:
+        return True
+    title = str(chapter.get("title") or chapter.get("label") or chapter.get("short_title") or "").strip().lower()
+    if not title:
+        return False
+    if title in {"序", "序章", "序幕", "序言", "前言", "引言", "引子"}:
+        return True
+    if title.startswith(("序 ", "序：", "序:", "序·", "序-")):
+        return True
+    return any(
+        word in title
+        for word in ("开场", "金句", "钩子", "导语", "片头", "引子", "引言", "序幕", "序言", "序章", "前言", "opening", "hook", "intro")
+    )
+
+
 def _resolve_body_start_ms(
     duration_ms: int,
     chapters: Sequence[Mapping[str, Any]],
@@ -2437,7 +2456,20 @@ def _resolve_body_start_ms(
     effective_plan: Mapping[str, Any] | None = None,
     style_state: Mapping[str, Any] | None = None,
 ) -> int:
-    """推导开场段结束 / 正文起始时间戳（毫秒），供 `title_appear_section == 'body'` 与 `opening_only` 音效使用。"""
+    """推导开场段结束 / 正文起始时间戳（毫秒），供 `title_appear_section == 'body'` 与 `opening_only` 音效使用。
+
+    优先级：
+    1. 显式 `body_start_ms` / `opening_end_ms`（含 `0`）最高优先；
+    2. 重排开场证据（`handoff.cuts` `kind=="reorder"` 或 `source_start_ms` 倒退）；
+    3. 明确带有开场/钩子/序/引言标签的首章（普通顺叙分章绝不误判为冷开场，直接返回 `0`）。
+    """
+
+    for src in (style_state, effective_plan):
+        if isinstance(src, Mapping):
+            for key in ("body_start_ms", "opening_end_ms"):
+                val = src.get(key)
+                if type(val) is int and 0 <= val < duration_ms:
+                    return val
 
     handoff = handoff or {}
     reorder_ms = _detect_opening_reorder_ms(
@@ -2448,13 +2480,6 @@ def _resolve_body_start_ms(
     if reorder_ms:
         return reorder_ms
 
-    for src in (style_state, effective_plan):
-        if isinstance(src, Mapping):
-            for key in ("body_start_ms", "opening_end_ms"):
-                val = src.get(key)
-                if type(val) is int and 0 <= val < duration_ms:
-                    return val
-
     valid_chapters = [ch for ch in chapters if isinstance(ch, Mapping)]
     if not valid_chapters:
         return 0
@@ -2464,18 +2489,15 @@ def _resolve_body_start_ms(
         return start if type(start) is int and 0 < start < duration_ms * 0.4 else 0
     if start != 0:
         return 0
-    title = str(first.get("title") or first.get("label") or first.get("short_title") or "").lower()
-    labeled_opening = any(
-        word in title for word in ("开场", "金句", "钩子", "导语", "片头", "引子", "序幕", "opening", "hook", "intro")
-    )
+    if not _is_explicit_opening_chapter(first):
+        return 0
     if len(valid_chapters) == 1:
         end = first.get("end_ms")
-        if labeled_opening and type(end) is int and 0 < end <= min(30_000, duration_ms * 35 // 100):
+        if type(end) is int and 0 < end <= min(30_000, duration_ms * 35 // 100):
             return end
     else:
         next_start = valid_chapters[1].get("start_ms")
-        # 明确命名的短开场可以占短片较大比例，未命名章节须满足更紧的推断窗口。
-        chapter_limit = min(35_000, duration_ms // 2 if labeled_opening else duration_ms * 35 // 100)
+        chapter_limit = min(35_000, duration_ms // 2)
         if type(next_start) is int and 0 < next_start <= chapter_limit:
             return next_start
     return 0
@@ -3220,6 +3242,107 @@ def _load_locked_subtitle_segments(
     return parsed, stats
 
 
+_COVER_ASPECT_ALIAS_MAP: dict[str, str] = {
+    "34": "34",
+    "3:4": "34",
+    "3x4": "34",
+    "916": "916",
+    "9:16": "916",
+    "9x16": "916",
+    "43": "43",
+    "4:3": "43",
+    "4x3": "43",
+    "169": "169",
+    "16:9": "169",
+    "16x9": "169",
+}
+_ALL_COVER_ASPECTS: tuple[str, ...] = ("34", "916", "43", "169")
+
+
+def resolve_cover_aspects(
+    target_aspect: str,
+    *,
+    embed_first_frame: bool,
+    explicit_aspects: str | Sequence[str] | None = None,
+) -> list[str]:
+    """按目标画幅智能分流封面出图列表，避免竖屏默认出横版封面、横屏默认出竖版封面。
+
+    - 显式传入 `"all"` → `["34", "916", "43", "169"]`；
+    - 显式传入逗号列表或序列（如 `"34,43,169"` / `["34", "916"]`）→ 按显式列表保序去重渲染；
+    - 未传或传入 `"auto"`：
+      - 目标画幅为竖屏（`9:16` / `9x16`）→ `["34", "916"]`（开首帧）或 `["34"]`（关首帧）；
+      - 目标画幅为横屏（`16:9` / `16x9`）→ `["169", "43"]`。
+    """
+    tokens: list[str] = []
+    if isinstance(explicit_aspects, str):
+        tokens = [
+            tok.strip().lower().replace("：", ":").replace("×", "x")
+            for tok in re.split(r"[,，\s]+", explicit_aspects)
+            if tok.strip()
+        ]
+    elif isinstance(explicit_aspects, Sequence) and not isinstance(explicit_aspects, (bytes, bytearray)):
+        for item in explicit_aspects:
+            for tok in re.split(r"[,，\s]+", str(item or "")):
+                cleaned = tok.strip().lower().replace("：", ":").replace("×", "x")
+                if cleaned:
+                    tokens.append(cleaned)
+
+    if tokens and not all(tok == "auto" for tok in tokens):
+        if "all" in tokens:
+            return list(_ALL_COVER_ASPECTS)
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for tok in tokens:
+            if tok == "auto":
+                continue
+            mapped = _COVER_ASPECT_ALIAS_MAP.get(tok)
+            if mapped is None:
+                raise PolishError(
+                    f"不支持的封面画幅参数 {tok!r}（可选: auto / all / 34 / 916 / 43 / 169）"
+                )
+            if mapped not in seen:
+                seen.add(mapped)
+                resolved.append(mapped)
+        if resolved:
+            return resolved
+
+    norm_raw = str(target_aspect or "9:16").strip().lower().replace("：", ":").replace("×", "x")
+    is_portrait = norm_raw in {"9:16", "9x16", "916", "portrait", "vertical", "3:4", "3x4", "34"}
+    if not is_portrait and norm_raw not in {"16:9", "16x9", "169", "landscape", "horizontal", "4:3", "4x3", "43"}:
+        is_portrait = normalize_aspect_label(target_aspect) == "9:16"
+    if is_portrait:
+        return ["34", "916"] if embed_first_frame else ["34"]
+    return ["169", "43"]
+
+
+def _resolve_subtitle_size(
+    typo: Mapping[str, Any] | None,
+    brand_typo: Mapping[str, Any] | None,
+    *,
+    is_portrait: bool,
+) -> int:
+    """兼容读取 subtitle_size_9_16 / subtitle_size_9x16（及 16_9 / 16x9），消除风格包与 brand_profile 键名差异。"""
+    keys = ("subtitle_size_9_16", "subtitle_size_9x16") if is_portrait else ("subtitle_size_16_9", "subtitle_size_16x9")
+    default_val = 62 if is_portrait else 46
+    for src in (typo, brand_typo):
+        if not isinstance(src, Mapping):
+            continue
+        for key in keys:
+            val = src.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
+                return int(val)
+    return default_val
+
+
+def _clean_optional_cover_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    cleaned = str(raw).strip()
+    if cleaned in ("", "[留空]", "留空"):
+        return ""
+    return cleaned
+
+
 def _build_cover_spec_from_copy(
     cover_copy: Mapping[str, Any] | None,
     *,
@@ -3227,24 +3350,66 @@ def _build_cover_spec_from_copy(
     theme: Mapping[str, Any],
     brand_profile: Mapping[str, Any],
     project_id: str,
+    cover_selection: Mapping[str, Any] | None = None,
+    template_override: str | None = None,
 ) -> dict[str, Any]:
-    """将 Gate 2 锁版封面文案桥接为 `plugins/cover_engine` 标准 `cover_spec` 结构（过滤默认占位品牌名）。"""
+    """将 Gate 1/2 锁版封面文案桥接为 `plugins/cover_engine` 标准 `cover_spec` 结构（含场景标题与风格模板）。
+
+    严格区分「key 缺失」与「Gate 2 显式留空 `""` / `[留空]`」，杜绝 Gate 2 显式清空后被 Gate 1 旧值回填覆盖。
+    """
 
     src = dict(cover_copy) if isinstance(cover_copy, Mapping) else {}
+    sel = dict(cover_selection) if isinstance(cover_selection, Mapping) else {}
+    brand_cover = (
+        brand_profile.get("cover")
+        if isinstance(brand_profile, Mapping) and isinstance(brand_profile.get("cover"), Mapping)
+        else {}
+    )
+    brand_default_tpl = str(brand_cover.get("default_template") or DEFAULT_COVER_TEMPLATE).strip().lower()
+    raw_tpl = str(
+        template_override
+        or src.get("template")
+        or sel.get("template")
+        or brand_default_tpl
+    ).strip().lower()
+    if raw_tpl == "auto":
+        raw_tpl = str(sel.get("template") or src.get("template") or brand_default_tpl).strip().lower()
+
     headline = str(
         src.get("headline")
+        or sel.get("headline")
         or src.get("title")
         or compiled_spec.get("title")
         or theme.get("title")
         or project_id
     ).strip()
-    subhead = str(
-        src.get("subhead")
-        or compiled_spec.get("subtitle")
-        or theme.get("subtitle")
-        or ""
-    ).strip()
-    badge = _clean_brand_text(src.get("tag_pill") or src.get("badge"))
+
+    if "subhead" in src:
+        subhead = _clean_optional_cover_text(src.get("subhead"))
+    elif "subhead" in sel:
+        subhead = _clean_optional_cover_text(sel.get("subhead"))
+    else:
+        subhead = _clean_optional_cover_text(compiled_spec.get("subtitle") or theme.get("subtitle") or "")
+
+    if "scene_title" in src:
+        scene_title = normalize_multiline_text(src.get("scene_title"))
+    elif "scene_title" in sel:
+        scene_title = normalize_multiline_text(sel.get("scene_title"))
+    else:
+        scene_title = normalize_multiline_text(
+            brand_cover.get("default_scene_prefix")
+            or src.get("badge")
+            or src.get("tag_pill")
+            or ""
+        )
+    if scene_title and not _clean_brand_text(scene_title.replace("\n", " ")):
+        scene_title = ""
+
+    badge = _clean_brand_text(
+        scene_title.replace("\n", " · ")
+        if scene_title
+        else (src.get("tag_pill") or src.get("badge"))
+    )
     identity = brand_profile.get("identity") if isinstance(brand_profile.get("identity"), Mapping) else {}
     series_name = (
         _clean_brand_text(src.get("series_name"))
@@ -3264,15 +3429,194 @@ def _build_cover_spec_from_copy(
         if isinstance(raw_accent, Sequence) and not isinstance(raw_accent, (str, bytes))
         else ([headline] if headline else [])
     )
-    return {
+    if "embed_first_frame" in src:
+        embed_first = bool(src.get("embed_first_frame"))
+    elif "embed_first_frame" in sel:
+        embed_first = bool(sel.get("embed_first_frame"))
+    else:
+        embed_first = bool(brand_cover.get("embed_first_frame", True))
+
+    out: dict[str, Any] = {
+        "template": raw_tpl or DEFAULT_COVER_TEMPLATE,
         "title": headline,
         "headline": headline,
         "subhead": subhead,
+        "scene_title": scene_title,
         "badge": badge,
         "tag_pill": badge,
         "small_lines": small_lines,
         "accent_lines": accent_lines,
         "series_name": series_name,
+        "embed_first_frame": embed_first,
+    }
+    if isinstance(src.get("palette"), Mapping) and src["palette"]:
+        out["palette"] = dict(src["palette"])
+    ev_path = src.get("evidence_image_path") or sel.get("evidence_image_path")
+    if ev_path:
+        out["evidence_image_path"] = str(ev_path)
+    return out
+
+
+def prepend_cover_first_frame(
+    video_path: str | Path,
+    cover_image_path: str | Path,
+    *,
+    duration_s: float = 0.10,
+    encoder: str = "auto",
+    ffmpeg_bin: str = "ffmpeg",
+) -> dict[str, Any]:
+    """将定版封面作为极短首帧（默认 0.10s / 约 3 帧）原子压入成片第 1 帧，不偏移正文口播与字幕时间轴。"""
+    import shutil
+
+    src_video = Path(video_path).resolve()
+    cover_img = Path(cover_image_path).resolve()
+    if not src_video.is_file():
+        raise PolishError(f"待压入首帧的成片不存在: {src_video}")
+    if not cover_img.is_file():
+        raise PolishError(f"待压入首帧的封面图片不存在: {cover_img}")
+
+    ffmpeg = shutil.which(ffmpeg_bin) or ffmpeg_bin
+    ffprobe_cand = Path(ffmpeg).with_name("ffprobe")
+    ffprobe = str(ffprobe_cand) if ffprobe_cand.is_file() else (shutil.which("ffprobe") or "ffprobe")
+    probe = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_streams",
+            "-of",
+            "json",
+            str(src_video),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    streams = (json.loads(probe.stdout or "{}").get("streams") or [])
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if v_stream is None:
+        raise PolishError(f"成片缺少视频流，无法压入封面首帧: {src_video}")
+
+    w = int(v_stream.get("width") or 1080)
+    h = int(v_stream.get("height") or 1920)
+    fps_raw = str(v_stream.get("avg_frame_rate") or v_stream.get("r_frame_rate") or "30/1")
+    try:
+        if "/" in fps_raw:
+            num, den = fps_raw.split("/", 1)
+            fps_val = max(15.0, min(60.0, float(num) / max(1.0, float(den))))
+        else:
+            fps_val = max(15.0, min(60.0, float(fps_raw)))
+    except ValueError:
+        fps_val = 30.0
+    fps_str = f"{fps_val:.3f}".rstrip("0").rstrip(".")
+
+    lead_s = max(0.04, min(0.5, float(duration_s)))
+    enc = pick_video_encoder(ffmpeg) if encoder == "auto" else encoder
+    tmp_out = src_video.with_name(f".{src_video.stem}.firstframe{src_video.suffix}")
+
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-loop",
+        "1",
+        "-t",
+        f"{lead_s:.3f}",
+        "-i",
+        str(cover_img),
+    ]
+    if a_stream is not None:
+        sr = int(a_stream.get("sample_rate") or 48000)
+        ch = int(a_stream.get("channels") or 2)
+        cl = "mono" if ch == 1 else "stereo"
+        cmd.extend(
+            [
+                "-f",
+                "lavfi",
+                "-t",
+                f"{lead_s:.3f}",
+                "-i",
+                f"anullsrc=r={sr}:cl={cl}",
+                "-i",
+                str(src_video),
+                "-filter_complex",
+                (
+                    f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#070F1D,"
+                    f"fps={fps_str},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[cv];"
+                    f"[2:v]fps={fps_str},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[mv];"
+                    f"[1:a]aresample={sr},aformat=sample_rates={sr}:channel_layouts={cl},asetpts=PTS-STARTPTS[ca];"
+                    f"[2:a]aresample={sr},aformat=sample_rates={sr}:channel_layouts={cl},asetpts=PTS-STARTPTS[ma];"
+                    f"[cv][ca][mv][ma]concat=n=2:v=1:a=1[outv][outa]"
+                ),
+                "-map",
+                "[outv]",
+                "-map",
+                "[outa]",
+            ]
+        )
+    else:
+        cmd.extend(
+            [
+                "-i",
+                str(src_video),
+                "-filter_complex",
+                (
+                    f"[0:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#070F1D,"
+                    f"fps={fps_str},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[cv];"
+                    f"[1:v]fps={fps_str},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[mv];"
+                    f"[cv][mv]concat=n=2:v=1:a=0[outv]"
+                ),
+                "-map",
+                "[outv]",
+            ]
+        )
+
+    cmd.extend(["-c:v", enc])
+    if enc == "libx264":
+        cmd.extend(["-preset", "fast", "-crf", "18"])
+    elif enc == "h264_videotoolbox":
+        cmd.extend(["-b:v", "10M"])
+    cmd.extend(
+        [
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+        ]
+    )
+    if a_stream is not None:
+        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+    cmd.extend(["-movflags", "+faststart", str(tmp_out)])
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not tmp_out.is_file():
+            raise PolishError(f"封面压入视频第 1 帧失败: {(proc.stderr or '')[-400:]}")
+        os.replace(tmp_out, src_video)
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+
+    return {
+        "embedded": True,
+        "duration_s": lead_s,
+        "cover_image": str(cover_img),
+        "video_path": str(src_video),
+        "sha256": file_sha256(src_video),
+        "file_size_bytes": src_video.stat().st_size,
     }
 
 
@@ -3818,6 +4162,36 @@ class PolishOrchestrator:
                     ctx=ctx,
                     brand_profile=brand_profile,
                 )
+            brand_cover = (
+                brand_profile.get("cover")
+                if isinstance(brand_profile.get("cover"), Mapping)
+                else {}
+            )
+            init_cover_sel = load_cover_selection(ctx.project_dir) or {}
+            init_cover_tpl = str(
+                init_cover_sel.get("template")
+                or brand_cover.get("default_template")
+                or DEFAULT_COVER_TEMPLATE
+            ).strip().lower()
+            init_cover_embed = (
+                bool(init_cover_sel.get("embed_first_frame"))
+                if "embed_first_frame" in init_cover_sel
+                else bool(brand_cover.get("embed_first_frame", True))
+            )
+            init_cover_scene = str(
+                init_cover_sel.get("scene_title")
+                if "scene_title" in init_cover_sel
+                else (
+                    _clean_brand_text(brand_cover.get("default_scene_prefix"))
+                    or _clean_brand_text((brand_profile.get("identity") or {}).get("channel_name"))
+                    or ""
+                )
+            )
+            init_cover_subhead = str(
+                init_cover_sel.get("subhead")
+                if "subhead" in init_cover_sel
+                else (ctx.theme.get("subtitle") or "")
+            )
             polish_spec: dict[str, Any] = {
                 "clip_id": ctx.cut_name,
                 "project_id": ctx.project_id,
@@ -3836,9 +4210,12 @@ class PolishOrchestrator:
                 "chapters": chapters,
                 "quotes": ctx.quotes,
                 "cover": {
-                    "headline": title,
-                    "subhead": str(ctx.theme.get("subtitle") or ""),
+                    "template": init_cover_tpl or DEFAULT_COVER_TEMPLATE,
+                    "headline": str(init_cover_sel.get("headline") or title),
+                    "subhead": init_cover_subhead,
+                    "scene_title": init_cover_scene,
                     "badge": _clean_brand_text((brand_profile.get("identity") or {}).get("channel_name")),
+                    "embed_first_frame": init_cover_embed,
                 },
                 "palette": {
                     "accent_color": str(palette.get("accent") or "#E5A84B"),
@@ -3847,10 +4224,10 @@ class PolishOrchestrator:
                 "font_sizes": {
                     "title": 62,
                     "subtitle": 54,
-                    "caption": int(
-                        typo.get("subtitle_size_9_16", 62)
-                        if norm_aspect == "9:16"
-                        else typo.get("subtitle_size_16_9", 46)
+                    "caption": _resolve_subtitle_size(
+                        typo,
+                        brand_profile.get("typography") if isinstance(brand_profile.get("typography"), Mapping) else None,
+                        is_portrait=(norm_aspect == "9:16"),
                     ),
                 },
             }
@@ -4102,6 +4479,9 @@ class PolishOrchestrator:
         encoder: str = "auto",
         overlay_backend: str = "auto",
         skip_cover: bool = False,
+        cover_template: str | None = None,
+        cover_first_frame: bool | None = None,
+        cover_aspects: str | Sequence[str] | None = None,
         skip_review_board: bool = False,
         export_nle_formats: Sequence[str] = (),
         allow_unconfirmed_copy: bool = False,
@@ -4145,8 +4525,9 @@ class PolishOrchestrator:
 
         brand_profile = sidecars["brand_profile"]
         norm_aspect = normalize_aspect_label(aspect)
-        aspect_key = "9x16" if norm_aspect == "9:16" else "16x9"
         target_w, target_h = resolve_target_size(norm_aspect, (ctx.width, ctx.height))
+        effective_is_portrait = (norm_aspect == "9:16") or (norm_aspect == "source" and target_h > target_w)
+        aspect_key = "9x16" if effective_is_portrait else "16x9"
 
         # Gate 2 文案锁版门禁检查（沉默不是同意）
         sheet_path = ctx.polish_dir / "画面文字编订.md"
@@ -5673,12 +6054,14 @@ class PolishOrchestrator:
             else None
         )
 
-        # 检测本机 ffmpeg 是否具备 libass（ass 滤镜）；无 libass 时保留生成的 styled.ass 并安全告警降级
+        # 检测本机 ffmpeg 是否具备 libass（ass 滤镜）；需烧录字幕却缺失 libass 时标记失败防止漏字幕假绿
         burn_ass_path: Path | None = ass_path
+        subtitles_burn_failed = False
         if ass_path is not None and not dry_run and not _ffmpeg_supports_filter(self.ffmpeg_bin, "ass"):
             burn_ass_path = None
+            subtitles_burn_failed = True
             warnings.append(
-                "当前 ffmpeg 未编入 libass (ass 滤镜)，已保留生成的 styled.ass 字幕产物并完成底图/空镜/音频合成；如需硬烧录 ASS 请安装 ffmpeg-full"
+                "当前 ffmpeg 未编入 libass (ass 滤镜)，未能硬烧录 ASS 字幕（已保留 styled.ass，但交付质检判定失败）；请安装 ffmpeg-full"
             )
 
         resolved_title_enable_ms = visual_receipt.get("title_enable_from_ms")
@@ -5765,11 +6148,14 @@ class PolishOrchestrator:
             )
         if auto_overlay_enabled and not disable_track_b and not overlay_events:
             completeness_warnings.append("当前风格已启用自动动效，但 Track B 没有可用动效事件")
+        if subtitles_burn_failed:
+            completeness_warnings.append("本次渲染需要硬烧录字幕，但当前 ffmpeg 缺少 libass (ass 滤镜)，字幕未烧录")
         warnings.extend(completeness_warnings)
         delivery_checklist = {
             "body_start_ms": resolved_body_start_ms,
             "opening_hook_detected": opening_hook_detected,
             "title_visible": title_visible,
+            "subtitles_burned": (burn_ass_path is not None) if ass_path is not None else None,
             "chapter_count": len(eff_chapters),
             "overlay_event_count": len(overlay_events),
             "sfx_cue_count": active_sfx_count,
@@ -6035,7 +6421,7 @@ class PolishOrchestrator:
             vinfo = mqc_raw["video_info"]
             final_video_sha = file_sha256(final_video_path)
             machine_qc = {
-                "status": "fail" if late_title else mqc_raw["status"],
+                "status": "fail" if (late_title or subtitles_burn_failed) else mqc_raw["status"],
                 "checked_at": mqc_raw["checked_at"],
                 "decode_ok": mqc_raw["decode_ok"],
                 "audio_lufs_ok": mqc_raw["audio_lufs_ok"],
@@ -6104,12 +6490,25 @@ class PolishOrchestrator:
             cov_out = active_work_dir / "cover_engine_result.json"
             cover_work_dir = active_work_dir / "cover_frames"
             cover_out_dir = ctx.polish_dir / "covers"
+            cover_selection = load_cover_selection(ctx.project_dir)
             cover_spec = _build_cover_spec_from_copy(
                 compiled_spec.get("cover") if isinstance(compiled_spec.get("cover"), Mapping) else None,
                 compiled_spec=compiled_spec if isinstance(compiled_spec, Mapping) else {},
                 theme=eff_ctx.theme,
                 brand_profile=brand_profile,
                 project_id=eff_ctx.project_id,
+                cover_selection=cover_selection,
+                template_override=cover_template,
+            )
+            want_first_frame = (
+                bool(cover_first_frame)
+                if cover_first_frame is not None
+                else bool(cover_spec.get("embed_first_frame", False))
+            )
+            render_aspects = resolve_cover_aspects(
+                aspect_key,
+                embed_first_frame=want_first_frame,
+                explicit_aspects=cover_aspects,
             )
             cov_res = self._try_run_plugin(
                 "cover_engine",
@@ -6123,15 +6522,25 @@ class PolishOrchestrator:
                     "out_dir": str(cover_out_dir),
                     "cover_spec": cover_spec,
                     "brand_profile": brand_profile,
-                    "aspects": ["34", "43", "169"],
+                    "aspects": render_aspects,
                 },
                 output_path=cov_out,
             )
+            preferred_code = "916" if effective_is_portrait else "169"
             if cov_res is not None and cov_res.ok and isinstance(cov_res.output_data, Mapping):
                 cdata = cov_res.output_data.get("data") if isinstance(cov_res.output_data.get("data"), Mapping) else cov_res.output_data
                 raw_covers = cdata.get("covers")
                 if isinstance(raw_covers, Mapping):
-                    aspect_label_map = {"34": "3:4", "43": "4:3", "169": "16:9", "3:4": "3:4", "4:3": "4:3", "16:9": "16:9"}
+                    aspect_label_map = {
+                        "34": "3:4",
+                        "916": "9:16",
+                        "43": "4:3",
+                        "169": "16:9",
+                        "3:4": "3:4",
+                        "9:16": "9:16",
+                        "4:3": "4:3",
+                        "16:9": "16:9",
+                    }
                     for aspect_code, item in raw_covers.items():
                         if isinstance(item, Mapping):
                             entry = dict(item)
@@ -6150,13 +6559,110 @@ class PolishOrchestrator:
                         if isinstance(item, Mapping):
                             covers_out.append(dict(item))
                 cache_misses.append("covers")
+
+                # 可选将定版封面压入成片第 1 帧：严守同方向匹配母版（9:16 仅认 cover_916.png，16:9 仅认 cover_169.png），绝不混图
+                if want_first_frame:
+                    lead_cover = next(
+                        (
+                            Path(str(c["cover_path"]))
+                            for c in covers_out
+                            if str(c.get("aspect_code")) == preferred_code and c.get("cover_path")
+                        ),
+                        None,
+                    )
+                    if lead_cover is None or not lead_cover.is_file() or not final_video_path.is_file():
+                        delivery_checklist["cover_first_frame_ok"] = False
+                        miss_msg = (
+                            f"已开启首帧封面压制，但缺少同方向匹配母版 cover_{preferred_code}.png（绝不混用异向封面），已跳过首帧压制"
+                        )
+                        warnings.append(miss_msg)
+                        completeness_warnings.append(miss_msg)
+                        machine_qc["warnings"] = [*machine_qc.get("warnings", ()), miss_msg]
+                    else:
+                        lead_cover_sha = file_sha256(lead_cover)
+                        cached_comp_meta = self._get_stage_cache_meta(state, composite_stage)
+                        if (
+                            "final_composite" in cache_hits
+                            and cached_comp_meta.get("cover_first_frame_sha256") == lead_cover_sha
+                        ):
+                            final_video_meta["cover_first_frame_embedded"] = True
+                            final_video_meta["cover_first_frame_rel_path"] = _rel_posix(lead_cover, ctx.polish_dir)
+                            delivery_checklist["cover_first_frame_ok"] = True
+                        else:
+                            try:
+                                prepend_cover_first_frame(
+                                    final_video_path,
+                                    lead_cover,
+                                    duration_s=0.10,
+                                    encoder=encoder,
+                                    ffmpeg_bin=self.ffmpeg_bin,
+                                )
+                                mqc_ff = run_machine_qc(
+                                    final_video_path,
+                                    expected_size=(target_w, target_h),
+                                    target_lufs=resolved_target_lufs,
+                                    max_true_peak_dbtp=resolved_true_peak_dbtp,
+                                    ffmpeg_bin=self.ffmpeg_bin,
+                                    ffprobe_bin=self.ffprobe_bin,
+                                )
+                                vinfo_ff = mqc_ff["video_info"]
+                                final_video_sha = file_sha256(final_video_path)
+                                machine_qc = {
+                                    "status": "fail" if (late_title or subtitles_burn_failed) else mqc_ff["status"],
+                                    "checked_at": mqc_ff["checked_at"],
+                                    "decode_ok": mqc_ff["decode_ok"],
+                                    "audio_lufs_ok": mqc_ff["audio_lufs_ok"],
+                                    "true_peak_ok": mqc_ff["true_peak_ok"],
+                                    "audio_qc_status": mqc_ff["audio_qc_status"],
+                                    "is_silence": mqc_ff["is_silence"],
+                                    "color_bt709_ok": mqc_ff["color_bt709_ok"],
+                                    "overlay_stills_checked": len(overlay_windows),
+                                    "overlay_stills_passed": len(overlay_windows),
+                                    "warnings": [*mqc_ff["warnings"], *completeness_warnings],
+                                }
+                                final_video_meta = {
+                                    "rel_path": _rel_posix(final_video_path, ctx.polish_dir),
+                                    "sha256": final_video_sha,
+                                    "duration_ms": vinfo_ff["duration_ms"],
+                                    "width": vinfo_ff["width"],
+                                    "height": vinfo_ff["height"],
+                                    "fps": vinfo_ff["fps"],
+                                    "bitrate_kbps": vinfo_ff["bitrate_kbps"],
+                                    "file_size_bytes": vinfo_ff["file_size_bytes"],
+                                    "codec": vinfo_ff["codec"],
+                                    "color_space": vinfo_ff["color_space"],
+                                    "measured_lufs": mqc_ff["measured_lufs"],
+                                    "measured_true_peak_dbtp": mqc_ff["measured_true_peak_dbtp"],
+                                    "cover_first_frame_embedded": True,
+                                    "cover_first_frame_rel_path": _rel_posix(lead_cover, ctx.polish_dir),
+                                }
+                                ff_meta = {
+                                    "cover_first_frame_sha256": lead_cover_sha,
+                                    "cover_first_frame_rel_path": _rel_posix(lead_cover, ctx.polish_dir),
+                                }
+                                # 仅刷新 composite_stage 缓存（不覆写 video_stage，防止后续仅换音频走 -c:v copy 时出现 100ms 音画错位）
+                                self._record_stage_cache(state, composite_stage, render_sig, [final_video_path], meta=ff_meta)
+                                self._save_state(ctx.polish_dir, state)
+                                delivery_checklist["cover_first_frame_ok"] = bool(mqc_ff.get("decode_ok", False))
+                            except Exception as exc:  # noqa: BLE001
+                                delivery_checklist["cover_first_frame_ok"] = False
+                                ff_err_msg = f"封面压入视频第 1 帧失败（保留原成片）: {exc}"
+                                warnings.append(ff_err_msg)
+                                completeness_warnings.append(ff_err_msg)
+                                machine_qc["warnings"] = [*machine_qc.get("warnings", ()), ff_err_msg]
             else:
                 cov_err = (
                     (cov_res.error or {}).get("message")
                     if cov_res is not None and isinstance(cov_res.error, Mapping)
                     else "封面引擎执行失败"
                 )
-                warnings.append(f"cover_engine 未能生成三画幅封面 ({cov_err})")
+                warnings.append(f"cover_engine 未能生成封面 ({cov_err})")
+                if want_first_frame:
+                    delivery_checklist["cover_first_frame_ok"] = False
+                    miss_msg = f"已开启首帧封面压制，但封面引擎未产出匹配母版 cover_{preferred_code}.png ({cov_err})"
+                    warnings.append(miss_msg)
+                    completeness_warnings.append(miss_msg)
+                    machine_qc["warnings"] = [*machine_qc.get("warnings", ()), miss_msg]
         stage_timings["covers"] = int((time.monotonic() - t0) * 1000)
 
         # 阶段 7：NLE 工程导出（P1-12 预演强制使用 eff_ctx 与独立 preview/nle 目录；P1-16 关乐时绝不传品牌回退 BGM）
@@ -6211,7 +6717,16 @@ class PolishOrchestrator:
         review_board_meta: dict[str, Any] | None = None
         if not skip_review_board and not dry_run:
             dashboard_cover_paths: dict[str, str] = {}
-            dash_aspect_map = {"3:4": "3x4", "34": "3x4", "4:3": "4x3", "43": "4x3", "16:9": "16x9", "169": "16x9"}
+            dash_aspect_map = {
+                "3:4": "3x4",
+                "34": "3x4",
+                "4:3": "4x3",
+                "43": "4x3",
+                "16:9": "16x9",
+                "169": "16x9",
+                "9:16": "9x16",
+                "916": "9x16",
+            }
             for cov in covers_out:
                 if not isinstance(cov, Mapping):
                     continue
@@ -6509,7 +7024,9 @@ __all__ = [
     "discover_sidecars",
     "load_polish_input_context",
     "parse_and_validate_srt",
+    "prepend_cover_first_frame",
     "probe_media_info",
+    "resolve_cover_aspects",
     "run_machine_qc",
     "snap_camera_plan_cuts_to_frames",
     "stabilize_camera_plan_tripod_lock",

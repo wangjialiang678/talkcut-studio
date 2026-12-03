@@ -90,7 +90,11 @@ def main(argv: list[str] | None = None) -> int:
         if not source_image:
             raise ValueError("缺少有效 source_image_path（或 video_path 挑帧失败）")
 
-        if task.get("enable_cutout", False) and not cutout_path:
+        cover_spec_in = task.get("cover_spec") or {}
+        template_id = str(cover_spec_in.get("template") or "").strip().lower()
+        want_cutout = bool(task.get("enable_cutout", False)) or template_id == "poster-cutout-blue"
+
+        if want_cutout and not cutout_path:
             _emit_progress(45, "cutout", "尝试调用 macOS Vision 人像抠图")
             cut_out_file = Path(task["out_dir"]) / "portrait_cutout.png"
             cutout_res = _try_run_cutout(Path(source_image), cut_out_file)
@@ -101,11 +105,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 warnings.append(f"vision_cutout_fallback:{cutout_res.get('reason', 'unavailable')}")
 
-        _emit_progress(70, "render", "正在并行渲染 3:4 / 4:3 / 16:9 三画幅封面与缩略图")
+        _emit_progress(70, "render", "正在并行渲染多画幅封面与缩略图")
         render_res = cover_renderer.render_all_covers(
             source_image_path=source_image,
             out_dir=task["out_dir"],
-            cover_spec=task.get("cover_spec") or {},
+            cover_spec=cover_spec_in,
             brand_profile=task.get("brand_profile") or {},
             cutout_image_path=cutout_path,
             face_bbox_norm=face_bbox_norm,

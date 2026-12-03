@@ -29,33 +29,39 @@ metadata:
 
 ## 0. 运行入口、环境前置与零密钥自检
 
-设 `PE="bash <本skill目录>/scripts/pe.sh"`（默认工作区 `~/talkcut-workspace`，可通过 `TALKCUT_WORKSPACE` 或 `--workspace` 覆写）。首次使用或排障先跑：
+设 `PE="bash <本skill目录>/scripts/pe.sh"`（若路径含空格请直接调用 `bash "<本skill目录>/scripts/pe.sh" <子命令>`；默认工作区 `~/talkcut-workspace`，可用 `TALKCUT_WORKSPACE` 或 `--workspace` 覆写）。同事首次使用须先 clone 仓库并运行一次 `python3 scripts/sync_skills.py --mode link --clients agents,codex,workbuddy`（写入 `~/.talkcut/runtime.json`），或设置 `TALKCUT_HOME` 指向仓库路径，随后自检：
 
 ```bash
 $PE doctor --json
 ```
 
-- **macOS `ffmpeg-full` 前置提示**：Homebrew 默认 `ffmpeg` 不含 `libass`；建议安装 `brew install ffmpeg-full` 并将 `/opt/homebrew/opt/ffmpeg-full/bin` 前置至 `PATH`，确保全链路滤镜与下游字幕烧录就绪。
-- **零 API Key 离线可用**：有百炼 Key 时默认走云端词级 ASR；无 Key 或隐私敏感素材加 `--asr-mode local`（或 `auto`）自动切本机零 PyTorch 引擎（Apple Silicon 走 `mlx-qwen3-asr`，Intel/CPU 走 `sherpa-onnx` Paraformer）。
+- **macOS `ffmpeg-full` 前置提示**：Homebrew 默认 `ffmpeg` 不含 `libass`；建议安装 `brew install ffmpeg-full`（`pe.sh` 会自动前置 `/opt/homebrew/opt/ffmpeg-full/bin` 到 `PATH`），确保全链路滤镜与下游字幕烧录就绪。
+- **无 Key 诚实离线闭环**：有百炼 Key 时默认云端词级 ASR + 云端 LLM 筛选；**无 `DASHSCOPE_API_KEY` 或隐私敏感素材时**，用 `--asr-mode local`（Apple Silicon 走 `mlx-qwen3`，Intel/CPU 走 `sherpa-paraformer`）转写后**跳过需要云端 LLM 的 `plan` / `semantic-review`**，直接走 `$PE review <id> --serve --open` 人工勾选 → `$PE export <id> --json`。
 - **Studio 免 `state.json` 打开多机位项目**：`$PE studio <id> --open` 已原生兼容无 `state.json` 的物理多机位项目，可直接加载 `handoff.json` 审看并衔接 Gate 2 包装。
 
-## 1. 动手前先对齐 3 件事
+## 1. 同事 / 新会话极简启动协议（只丢 1 条视频时先对齐 3 件事）
 
-1. **输入素材**：单机口播 / 2–4 机位物理多机位访谈？是否附带提词稿（重读择优）或外录麦（互相关对齐）？
-2. **剪辑目标与节奏**：标准精剪 / 多机位切镜 / 多遍重读 / 1h+ 实录切多主题？是否开启默认声道级口癖微切（`--trim-fillers`）？
-3. **ASR 与确认页偏好**：云端默认还是本地离线？Gate 1 默认紧凑纯文字确认页（不批量抽 45 张大图拖慢审片）。
+1. **输入与空镜判断**：确认是单机口播还是 2–4 机位多机位访谈，是否附带提词稿 / 外录麦 / 额外空镜素材。若**无额外空镜且用户未要求搜空镜**，精剪定稿后直接跳过 `video-broll` 进入 `video-polish`。
+2. **画幅决策规则（严禁同时出横竖双版拖慢效率）**：
+   - **原片为竖屏**：默认走竖屏 `9:16`，下游封面**只出竖版（`3:4` / `9:16`）**，不出横版；
+   - **原片为横屏**：在 Gate 1 审稿时顺带向用户问一次「**保持横屏 `16:9` 还是改竖屏 `9:16`**」，按选定画幅统一驱动下游成片与封面。
+3. **剪辑节奏、去噪与 ASR 选档（按素材实况选用）**：
+   - **压缩强度（`pe plan`）**：`--tightness standard`（默认，保留约 60–70%）或 `--tightness tight`（紧凑干货，保留约 45–60%）；冷开场默认不复播，需正文复播才加 `--repeat-hook`。
+   - **人声降噪与母带（`pe export`）**：默认关闭去噪（`--denoise off`）；仅底噪明显（空调/街噪/混响）时开启 `--denoise auto`（可选 `deepfilter` / `clearervoice` / `ffmpeg`，配合 `--denoise-mix 0.90`）。按需加 `--max-gap 280`、`--max-intra-gap 180`、`--speed 1.1`、`--normalize`（`-16 LUFS / -3 dBTP`）与 `--brand <name>`。
+   - **ASR 与多机位口癖**：无 Key 自动切本地离线（`--asr-mode auto`）；多机位默认开启声道级口癖微切（`--trim-fillers`）；Gate 1 默认紧凑纯文字确认页。
 
 ## 2. 按场景选择工作流
 
 ### 路径 A：标准单机口播 / 专访精剪（默认 3–5 分钟 + 金句置顶）
 ```bash
 $PE transcribe 视频.mp4 --asr-mode auto --json
-# 默认启用全套 3–5 分钟短视频筛选与金句置顶（hook_first + 6 条默认意图；纯保守顺叙删句才改用 select）
-$PE plan <id> --no-split --duration 3-5 --json
+# 默认启用 3–5 分钟短视频筛选与金句置顶；紧凑干货改 --tightness tight；纯保守顺叙删句才改用 select
+$PE plan <id> --no-split --duration 3-5 --tightness standard --json
 $PE semantic-review <id> --cut ai-plan --auto-apply --json
-# Gate 1 硬规矩：必须拉起交互网页并自动打开浏览器让用户逐条勾选，严禁只发静态 HTML 路径
-$PE studio <id> --open                   # 或 $PE review <id> --cut ai-plan --serve --open
-$PE export <id> --cut ai-plan --max-gap 280 --speed 1.1 --json
+# Gate 1 硬规矩：默认拉起 review 确认页（内置封面主标题/场景标题/模板点选与 cover_brief.md；若原片横屏顺带确认 16:9 还是 9:16）
+$PE review <id> --cut ai-plan --serve --open    # 需要波形精修再进 $PE studio <id> --open
+# 底噪明显时加 --denoise auto --denoise-mix 0.90；句内长停顿可加 --max-intra-gap 180
+$PE export <id> --cut ai-plan --max-gap 280 --speed 1.1 --normalize --denoise off --json
 $PE qa <id> --cut ai-plan --asr-mode auto --json
 ```
 

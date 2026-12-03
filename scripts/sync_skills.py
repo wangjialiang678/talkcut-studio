@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -27,6 +28,15 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SKILLS_ROOT = REPO_ROOT / "skills"
 DEFAULT_TARGET_DIR = Path.home() / ".agents" / "skills"
+DEFAULT_RUNTIME_JSON = Path.home() / ".talkcut" / "runtime.json"
+
+CLIENT_SKILL_DIRS: dict[str, Path] = {
+    "agents": Path.home() / ".agents" / "skills",
+    "codex": Path.home() / ".codex" / "skills",
+    "workbuddy": Path.home() / ".workbuddy" / "skills",
+    "claude": Path.home() / ".claude" / "skills",
+    "gemini": Path.home() / ".gemini" / "config" / "skills",
+}
 
 SKILL_NAMES: tuple[str, ...] = ("talkcut", "video-polish", "video-broll")
 MAX_SKILL_MD_LINES = 180
@@ -612,11 +622,58 @@ def _copy_clean_tree(src: Path, dst: Path) -> list[str]:
     return copied
 
 
+def write_runtime_metadata(
+    *,
+    repo_root: Path = REPO_ROOT,
+    runtime_json_path: Path | None = None,
+) -> Path:
+    """将当前仓库根目录写入 ~/.talkcut/runtime.json，供跨客户端 pe.sh 解析运行时。"""
+    target = (runtime_json_path or DEFAULT_RUNTIME_JSON).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+    resolved_repo = repo_root.resolve()
+    existing["repo_root"] = str(resolved_repo)
+    existing["skills_root"] = str((resolved_repo / "skills").resolve())
+    existing["updated_at"] = datetime.now(timezone.utc).isoformat()
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(target)
+    return target
+
+
+def resolve_client_targets(clients_spec: str) -> list[tuple[str, Path]]:
+    """解析 --clients 参数（逗号分隔或 all）为 [(client_name, target_dir), ...]。"""
+    raw_items = [item.strip().lower() for item in clients_spec.split(",") if item.strip()]
+    if not raw_items:
+        raise ValueError("--clients 不能为空（可选：agents,codex,workbuddy,claude,gemini 或 all）")
+    if "all" in raw_items:
+        return list(CLIENT_SKILL_DIRS.items())
+    resolved: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for name in raw_items:
+        if name not in CLIENT_SKILL_DIRS:
+            valid = ", ".join(CLIENT_SKILL_DIRS.keys())
+            raise ValueError(f"不支持的客户端标识: {name!r}（可选: {valid}, all）")
+        if name not in seen:
+            seen.add(name)
+            resolved.append((name, CLIENT_SKILL_DIRS[name]))
+    return resolved
+
+
 def sync_skills(
     *,
     skills_root: Path = DEFAULT_SKILLS_ROOT,
     target_dir: Path = DEFAULT_TARGET_DIR,
     mode: str = "link",
+    write_runtime: bool = True,
+    runtime_json_path: Path | None = None,
 ) -> dict[str, Any]:
     if mode not in ("link", "copy"):
         raise ValueError(f"不支持的同步模式: {mode!r}（仅支持 link 或 copy）")
@@ -645,7 +702,17 @@ def sync_skills(
                     "files_count": len(files),
                 }
             )
-    return {"ok": True, "mode": mode, "target_dir": str(target_dir), "skills": synced}
+
+    runtime_written: str | None = None
+    if write_runtime:
+        repo_candidate = skills_root.resolve().parent
+        repo_root = repo_candidate if (repo_candidate / "src" / "cutpoint_lab").is_dir() else REPO_ROOT
+        runtime_written = str(write_runtime_metadata(repo_root=repo_root, runtime_json_path=runtime_json_path))
+
+    result: dict[str, Any] = {"ok": True, "mode": mode, "target_dir": str(target_dir), "skills": synced}
+    if runtime_written is not None:
+        result["runtime_json"] = runtime_written
+    return result
 
 
 def _sha256_file(path: Path) -> str:
@@ -726,7 +793,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--target",
         type=Path,
         default=DEFAULT_TARGET_DIR,
-        help="同步目标目录（默认 ~/.agents/skills）",
+        help="同步目标目录（默认 ~/.agents/skills；与 --clients 同时指定时优先使用 --clients）",
+    )
+    parser.add_argument(
+        "--clients",
+        type=str,
+        default=None,
+        help="一键同步到多个客户端（逗号分隔：agents,codex,workbuddy,claude,gemini 或 all）",
     )
     parser.add_argument(
         "--package-skillhub",
@@ -747,13 +820,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not args.validate and args.mode is None and args.package_skillhub is None:
+    if not args.validate and args.mode is None and args.clients is None and args.package_skillhub is None:
         parser.print_help()
         return 2
 
+    effective_mode = args.mode
+    if args.clients is not None and effective_mode is None:
+        effective_mode = "link"
+
     payload: dict[str, Any] = {"ok": True}
 
-    if args.validate or args.mode is not None:
+    if args.validate or effective_mode is not None:
         report = validate_skills(args.skills_root)
         payload["validation"] = report.to_dict()
         if not report.ok:
@@ -769,12 +846,42 @@ def main(argv: list[str] | None = None) -> int:
                             print(f"[ERROR] {r.name}: {err}", file=sys.stderr)
             return 1
 
-    if args.mode is not None:
-        payload["sync"] = sync_skills(
-            skills_root=args.skills_root,
-            target_dir=args.target,
-            mode=args.mode,
-        )
+    if effective_mode is not None:
+        if args.clients is not None:
+            try:
+                client_targets = resolve_client_targets(args.clients)
+            except ValueError as exc:
+                payload["ok"] = False
+                payload["error"] = str(exc)
+                if args.json:
+                    print(json.dumps(payload, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[ERROR] {exc}", file=sys.stderr)
+                return 1
+            client_results: list[dict[str, Any]] = []
+            runtime_json_path: str | None = None
+            for idx, (client_name, client_dir) in enumerate(client_targets):
+                res = sync_skills(
+                    skills_root=args.skills_root,
+                    target_dir=client_dir,
+                    mode=effective_mode,
+                    write_runtime=(idx == 0),
+                )
+                if "runtime_json" in res:
+                    runtime_json_path = res["runtime_json"]
+                client_results.append({"client": client_name, **res})
+            payload["sync"] = {
+                "ok": True,
+                "mode": effective_mode,
+                "clients": client_results,
+                "runtime_json": runtime_json_path,
+            }
+        else:
+            payload["sync"] = sync_skills(
+                skills_root=args.skills_root,
+                target_dir=args.target,
+                mode=effective_mode,
+            )
 
     if args.package_skillhub is not None:
         try:
@@ -801,7 +908,16 @@ def main(argv: list[str] | None = None) -> int:
                     f"version={s['version']}, references={s['references_count']}"
                 )
         if "sync" in payload:
-            print(f"[OK] 已按 {payload['sync']['mode']} 模式同步 3 个 Skill 至 {payload['sync']['target_dir']}")
+            sync_info = payload["sync"]
+            if "clients" in sync_info:
+                for item in sync_info["clients"]:
+                    print(
+                        f"[OK] [{item['client']}] 已按 {item['mode']} 模式同步 3 个 Skill 至 {item['target_dir']}"
+                    )
+            else:
+                print(f"[OK] 已按 {sync_info['mode']} 模式同步 3 个 Skill 至 {sync_info['target_dir']}")
+            if sync_info.get("runtime_json"):
+                print(f"[OK] 已写入运行时元数据 {sync_info['runtime_json']}")
         if "package" in payload:
             print(f"[OK] 已生成 SkillHub 分发包至 {payload['package']['out_dir']}")
 

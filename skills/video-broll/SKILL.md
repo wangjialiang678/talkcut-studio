@@ -24,10 +24,11 @@ metadata:
 
 > 素材编导态五条铁律：**本地私房库优先 → 抽象概念出图解绝不硬凑违和空镜 → `start_ms >= trigger_word.start_ms` 绝不抢拍（`trim-fillers` 收缩时间轴后必重对齐）→ 先过 Contact Sheet 人工锁片再下高清原片 → 空镜强制静音且严守 CAPTCHA/登录墙合规底线**。
 
-工具入口：`PE="bash <本skill目录>/scripts/pe.sh"`（或全局 `pe`；底层通过 `plugins/broll_engine/` 独立 `uv` 沙箱执行，零污染 Layer 1 内核）。
+工具入口：`PE="bash <本skill目录>/scripts/pe.sh"`（路径含空格请直接用 `bash "<本skill目录>/scripts/pe.sh" <子命令>`，或全局 `pe`；底层通过 `plugins/broll_engine/` 独立 `uv` 沙箱执行，零污染 Layer 1 内核）。
 
 ## 0. 意图分流、交接指针与前置自检
 
+- **无空镜直通（新会话极简规则）**：若本次没有额外实拍空镜素材，且用户未要求搜索在线空镜或网页例证，**直接跳过本技能进入 `video-polish`**，无需空跑 `pe broll plan`。
 - **当前 Cut / Gate 状态与上下游交接**：上游承接 `talkcut` 定稿且完成 `trim-fillers` 后的 `handoff.json`（可在 `$PE studio <项目id> --open` 核对当前 Cut 与 Gate 状态）；本阶段负责 Gate B 选片锁定，完成后交接 `broll_plan.json`（`status: "locked"`, `assets_ready: true`）给 **`video-polish`**。
 - **A. 管理本地/团队私房空镜库**（建库、增量入库、挂载 NAS、检索）→ 第 1 节。
 - **B. 给视频规划并锁定空镜**（承接 `talkcut` 已完成 `trim-fillers` 后的 `<项目id>`，或任意外部 `video.mp4 + .srt`）→ 第 2–4 节。
@@ -50,8 +51,9 @@ $PE broll-lib search "程序员 敲代码" --orientation portrait --json
 ## 2. 规划空镜与四源智能分流（`pe broll plan`）
 
 ```bash
-# 入口 1：承接 talkcut（使用定稿且完成 trim-fillers 后的 handoff.json）
-$PE broll plan <项目id> --density auto --json
+# 入口 1：承接 talkcut（优先传上游 export 返回的 handoff.json 路径，或显式传 --cut <cut> 避免错接 default）
+$PE broll plan <handoff.json> --density auto --json
+$PE broll plan <项目id> --cut ai-plan --density auto --json
 # 入口 2：任意外部成片（SRT 自动线性插值 + 120ms 保守缓冲防抢拍）
 $PE broll plan edited.mp4 --srt edited.srt --out ./work/broll_plan.json --json
 ```
@@ -62,7 +64,7 @@ $PE broll plan edited.mp4 --srt edited.srt --out ./work/broll_plan.json --json
   - 节奏守卫：开场 `3.5s` 与收尾 `4.0s` 保真人出镜，跨 `cuts_ms` 自动吸附防双闪。常规档单段 `2–6s`，相邻最短间隔 `sparse: 10s / balanced: 7s / dense: 4.5s`。
 - **本地实拍素材丰富时用 `--density rich` 或 `--density auto`**。本地实拍总时长 `>= 60s` 或达到主片时长 `25%` 时优先选这两档，按主题或案例连续铺放，目标覆盖 `35%–55%`，上限 `55%`。`auto` 在在线本地库有至少 3 条同方向原生视频且合计 `>= 60s` 时选 `rich`，其余选 `balanced`。素材只够铺部分段落时，以实际匹配结果为准。
   - `rich` 相邻最短间隔 `1.8s`，本地持镜目标 `4.5–12s`，短素材或护栏裁切允许缩到 `4s`。连续空镜累计达到 `18–25s` 后留 `3s` 真人呼吸锚点，已有更长真人段落可直接作为锚点。
-  - 同一条 `>= 14s` 的本地视频可在相关段落复用。规划器按素材 SHA 分配互不重叠的时间子窗，在候选和槽位记录 `trim_start_ms`，并在 `selected` 记录完整裁切区间。NLE 导出已读取该偏移，当前 `video-polish` FFmpeg 合成从源片第 0 秒读取，多子窗成片需先把子窗裁成独立素材。
+  - 同一条 `>= 14s` 的本地视频可在相关段落复用。规划器按素材 SHA 分配互不重叠的时间子窗，在候选和槽位记录 `trim_start_ms`，并在 `selected` 记录完整裁切区间。`video-polish` 现已原生按 `trim_start_ms` 裁切并合入空镜（NLE 导出亦同步读取该偏移），**不再需要人工预裁独立素材**。
   - `--sources local` 只用本地库，也接受旧写法 `--sources local_lib`。
 - **四源分流原则**：
   1. 提及官网/GitHub/论文/工具/真实日志 → `proof`（Playwright 截屏/滚动/终端卡，**严禁伪造日志**）；

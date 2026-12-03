@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.parse
 import webbrowser
 from collections.abc import Mapping
@@ -775,6 +776,58 @@ def run_review(
     elif project.source_path is not None and project.source_path.is_file():
         serve_media = project.source_path
 
+    cut_dir = project.cut_dir(cut)
+    cut_dir.mkdir(parents=True, exist_ok=True)
+    # 自动生成/同步 Gate 1 封面确认单（独立 cover_brief.md + Gate 1 HTML 封面面板）
+    from .cover_brief import (
+        build_cover_brief_candidates,
+        load_cover_selection,
+        load_template_sample_data_uris,
+        render_cover_brief_markdown,
+        save_cover_selection,
+    )
+
+    existing_cover_sel = load_cover_selection(cut_dir)
+    custom_samples: dict[str, str] = {}
+    sample_dir = cut_dir / "cover_samples"
+    if sample_dir.is_dir():
+        for tid in ("scene-dual-blue", "poster-cutout-blue"):
+            for ext in (".png", ".jpg", ".jpeg", ".svg"):
+                cand = sample_dir / f"{tid}{ext}"
+                if cand.is_file():
+                    custom_samples[tid] = str(cand)
+                    break
+
+    review_brand_profile: dict[str, Any] | None = None
+    try:
+        review_brand_profile = load_brand_profile(project_dir=cut_dir)
+    except Exception:
+        review_brand_profile = None
+
+    cover_brief = build_cover_brief_candidates(
+        transcript.segments,
+        project_title=str(state.get("title") or project.id),
+        existing_selection=existing_cover_sel,
+        custom_samples=custom_samples,
+        brand_profile=review_brand_profile,
+        source_video=project.source_path,
+    )
+    cover_brief_md_path = cut_dir / "cover_brief.md"
+    if not cover_brief_md_path.is_file() or existing_cover_sel is not None:
+        cover_brief_md_path.write_text(
+            render_cover_brief_markdown(
+                cover_brief,
+                cut_dir=cut_dir,
+                repo_root=_REPO_ROOT,
+                confirmed=existing_cover_sel is not None,
+            ),
+            encoding="utf-8",
+        )
+    cover_brief_for_html = dict(cover_brief)
+    cover_brief_for_html["sample_data_uris"] = load_template_sample_data_uris(
+        _REPO_ROOT, custom_samples=custom_samples
+    )
+
     common_review_kwargs: dict[str, Any] = {
         "order": order,
         "semantic_items": semantic_items,
@@ -782,15 +835,19 @@ def run_review(
         "pacing_speed": pacing_speed,
         "project_id": project.id,
         "cut_name": cut,
+        "cover_brief": cover_brief_for_html,
     }
 
-    target = Path(out_path).expanduser() if out_path is not None else project.cut_dir(cut) / "review.html"
+    target = Path(out_path).expanduser() if out_path is not None else cut_dir / "review.html"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         _render_review_html_safe(transcript, rows, decisions, **common_review_kwargs),
         encoding="utf-8",
     )
-    outputs: dict[str, Any] = {"review_html": str(target)}
+    outputs: dict[str, Any] = {
+        "review_html": str(target),
+        "cover_brief_md": str(cover_brief_md_path),
+    }
     if not serve:
         if open_browser:
             webbrowser.open(target.resolve().as_uri())
@@ -808,11 +865,28 @@ def run_review(
         **common_review_kwargs,
     )
     studio_command = f"pe studio {project.id} --open"
-    server = _ReviewConfirmationServer(
-        confirmation_page,
-        lambda confirmed: project.write_edl(cut, confirmed),
-        media_path=serve_media,
-        open_studio_handler=lambda payload: {
+
+    def _on_review_confirm(confirmed: dict[str, Any]) -> None:
+        project.write_edl(cut, confirmed)
+        if isinstance(confirmed.get("cover_selection"), dict):
+            save_cover_selection(
+                cut_dir,
+                confirmed["cover_selection"],
+                brief=cover_brief,
+                repo_root=_REPO_ROOT,
+                confirmed=True,
+            )
+
+    def _on_open_studio(payload: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(payload.get("cover_selection"), dict):
+            save_cover_selection(
+                cut_dir,
+                payload["cover_selection"],
+                brief=cover_brief,
+                repo_root=_REPO_ROOT,
+                confirmed=True,
+            )
+        return {
             "ok": True,
             "handoff": "studio",
             "project_id": project.id,
@@ -820,7 +894,13 @@ def run_review(
             "saved": bool(payload and isinstance(payload.get("rows"), list) and payload["rows"]),
             "studio_command": studio_command,
             "message": f"已保存当前剪辑调整，请运行 `{studio_command}` 进入完整版 Studio 工作台。",
-        },
+        }
+
+    server = _ReviewConfirmationServer(
+        confirmation_page,
+        _on_review_confirm,
+        media_path=serve_media,
+        open_studio_handler=_on_open_studio,
     )
     server.start()
     _progress(f"[{project.id}] 确认页面：{server.url}")
@@ -1878,6 +1958,23 @@ def _build_parser() -> argparse.ArgumentParser:
     polish_render.add_argument("--bgm", default=None, metavar="PATH")
     polish_render.add_argument("--sfx", default=None, metavar="PATH", help="sfx_plan.json 路径或 off")
     polish_render.add_argument("--cover", action=argparse.BooleanOptionalAction, default=True, help="是否生成封面（--cover / --no-cover）")
+    polish_render.add_argument(
+        "--cover-template",
+        choices=("auto", "scene-dual-blue", "poster-cutout-blue", "legacy"),
+        default="auto",
+        help="封面风格模板（scene-dual-blue 默认实拍双行 / poster-cutout-blue 手工川海报 / legacy 旧版）",
+    )
+    polish_render.add_argument(
+        "--cover-first-frame",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="是否将定版封面压入成片第 1 帧（--cover-first-frame / --no-cover-first-frame，默认跟随 Gate 1 确认单）",
+    )
+    polish_render.add_argument(
+        "--cover-aspects",
+        default="auto",
+        help="封面输出画幅集合：auto（按成片画幅自动匹配）/ all（全部画幅）/ 逗号分隔如 34,916 或 169,43",
+    )
     polish_render.add_argument("--brand", default=None)
     polish_render.add_argument("--brands-dir", default=None)
     polish_render.add_argument("--style", default=None, metavar="PACK_ID", help="风格包 ID（如 dense-knowledge-v2 / ceibs-cinema-restraint）")
@@ -1945,7 +2042,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     broll_plan = broll_sub.add_parser("plan", help="生成 B-roll 插入槽位与候选清单 broll_plan.json")
     broll_plan.add_argument("target", metavar="TARGET", help="项目 ID、handoff.json、目录或外部视频路径")
-    broll_plan.add_argument("--cut", default="default")
+    broll_plan.add_argument("--cut", default=None, help="目标 Cut 名称（未传时优先 default，若缺失则自动匹配唯一已导出 Cut）")
     broll_plan.add_argument("--srt", default=None)
     broll_plan.add_argument("--library-dir", default=None)
     broll_plan.add_argument("--brand", default=None)
@@ -4205,23 +4302,77 @@ def _probe_skills_sync() -> dict[str, Any]:
     }
 
 
+def _probe_plugin_ready(plugin_dir: Path) -> bool:
+    """探测 Layer 2 插件目录是否具备有效入口脚本（plugin.toml entry / worker.py / run.py）。"""
+    if not plugin_dir.is_dir():
+        return False
+    manifest_path = plugin_dir / "plugin.toml"
+    if manifest_path.is_file():
+        try:
+            with manifest_path.open("rb") as fh:
+                data = tomllib.load(fh)
+            entry = str((data.get("plugin") or {}).get("entry", "")).strip()
+            if entry and (plugin_dir / entry).is_file():
+                return True
+        except Exception:
+            pass
+    return (plugin_dir / "worker.py").is_file() or (plugin_dir / "run.py").is_file()
+
+
+def _probe_ffmpeg_libass(ffmpeg_bin: str | None) -> bool:
+    """探测指定 ffmpeg 是否编入 libass（ass/subtitles 滤镜）。"""
+    if not ffmpeg_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return bool(
+            re.search(r"^\s*[.TDSC]{2,}\s+ass\b", output, re.MULTILINE)
+            or re.search(r"\b(?:ass|subtitles)\b.*libass", output, re.IGNORECASE)
+        )
+    except Exception:
+        return False
+
+
 def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[str, Any]]:
     del workspace
     py_ver = sys.version_info
     py_ok = (py_ver.major, py_ver.minor) >= (3, 11)
 
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin: str | None = None
+    if sys.platform == "darwin":
+        for cand in ("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "/usr/local/opt/ffmpeg-full/bin/ffmpeg"):
+            if Path(cand).is_file():
+                ffmpeg_bin = cand
+                break
+    if not ffmpeg_bin:
+        ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
             if Path(cand).is_file():
                 ffmpeg_bin = cand
                 break
-    ffprobe_bin = shutil.which("ffprobe")
+
+    ffprobe_bin: str | None = None
+    if sys.platform == "darwin":
+        for cand in ("/opt/homebrew/opt/ffmpeg-full/bin/ffprobe", "/usr/local/opt/ffmpeg-full/bin/ffprobe"):
+            if Path(cand).is_file():
+                ffprobe_bin = cand
+                break
+    if not ffprobe_bin:
+        ffprobe_bin = shutil.which("ffprobe")
     if not ffprobe_bin:
         for cand in ("/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"):
             if Path(cand).is_file():
                 ffprobe_bin = cand
                 break
+    libass_ok = _probe_ffmpeg_libass(ffmpeg_bin)
     avconvert_bin = shutil.which("avconvert") if sys.platform == "darwin" else None
     uv_bin = shutil.which("uv")
     rk_bin = shutil.which("rk")
@@ -4246,10 +4397,10 @@ def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[
         if model_cache_dir.is_dir()
         else []
     )
-    asr_plugin_ready = (_REPO_ROOT / "plugins" / "asr_local" / "run.py").is_file()
-    broll_plugin_ready = (_REPO_ROOT / "plugins" / "broll_engine" / "run.py").is_file()
-    cover_plugin_ready = (_REPO_ROOT / "plugins" / "cover_engine" / "run.py").is_file()
-    overlay_plugin_ready = (_REPO_ROOT / "plugins" / "overlay_bridge" / "run.py").is_file()
+    asr_plugin_ready = _probe_plugin_ready(_REPO_ROOT / "plugins" / "asr_local")
+    broll_plugin_ready = _probe_plugin_ready(_REPO_ROOT / "plugins" / "broll_engine")
+    cover_plugin_ready = _probe_plugin_ready(_REPO_ROOT / "plugins" / "cover_engine")
+    overlay_plugin_ready = _probe_plugin_ready(_REPO_ROOT / "plugins" / "overlay_bridge")
 
     key_info = _probe_dashscope_key_presence()
     skills_info = _probe_skills_sync()
@@ -4271,6 +4422,10 @@ def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[
         lib = BrollLibrary(resolve_library_dir(None))
         init_actions.append(f"initialized_broll_library:{lib.root}")
 
+    cloud_llm_ready = bool(key_info["present"])
+    models_cached = bool(cached_models)
+    key_info_ext = {**key_info, "cloud_llm_ready": cloud_llm_ready}
+
     checks: dict[str, Any] = {
         "python": {
             "ok": py_ok,
@@ -4282,13 +4437,24 @@ def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             "ok": bool(ffmpeg_bin and ffprobe_bin),
             "ffmpeg": ffmpeg_bin,
             "ffprobe": ffprobe_bin,
+            "libass_ok": libass_ok,
             "avconvert": avconvert_bin,
         },
         "uv": {
             "ok": bool(uv_bin),
             "path": uv_bin,
         },
-        "dashscope_api_key": key_info,
+        "dashscope_api_key": key_info_ext,
+        "cloud_llm": {
+            "ok": cloud_llm_ready,
+            "cloud_llm_ready": cloud_llm_ready,
+            "source": key_info["source"],
+            "note": (
+                "已就绪（支持云端 plan/select/semantic-review 与云端 ASR）"
+                if cloud_llm_ready
+                else "未配置 DASHSCOPE_API_KEY（离线可用 local ASR + review 人工选句 + export + polish）"
+            ),
+        },
         "local_asr": {
             "ok": asr_plugin_ready,
             "platform": plat,
@@ -4297,6 +4463,10 @@ def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             "resolved_auto_engine": auto_engine,
             "default_models": dict(LOCAL_ASR_DEFAULT_MODELS),
             "plugin_present": asr_plugin_ready,
+            "plugin_ready": asr_plugin_ready,
+            "models_cached": models_cached,
+            "model_cache_warm": models_cached,
+            "offline_ready": bool(asr_plugin_ready and models_cached),
             "model_cache_dir": str(model_cache_dir),
             "cached_models": cached_models,
             "hf_endpoint": os.environ.get("HF_ENDPOINT") or None,
@@ -4326,9 +4496,11 @@ def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[
         required_errors.append(f"Python 版本过低：{checks['python']['version']}（需要 >=3.11）")
     if not checks["ffmpeg"]["ok"]:
         required_errors.append("缺少 ffmpeg 或 ffprobe")
+    elif not libass_ok:
+        warnings.append("当前 ffmpeg 缺少 libass（ass/subtitles 滤镜），macOS 建议安装 brew install ffmpeg-full")
     if not checks["uv"]["ok"]:
         warnings.append("未检测到 uv（Layer 2 插件隔离环境将无法自动创建）")
-    if not key_info["present"] and not asr_plugin_ready:
+    if not cloud_llm_ready and not asr_plugin_ready:
         warnings.append("未检测到 DASHSCOPE_API_KEY 且本地 ASR 插件不可用")
     if not skills_info["ok"]:
         warnings.append(
@@ -4338,13 +4510,21 @@ def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[
     if not args.json_output:
         rows_table = [
             ("Python >=3.11", "OK" if checks["python"]["ok"] else "FAIL", checks["python"]["version"]),
-            ("FFmpeg/FFprobe", "OK" if checks["ffmpeg"]["ok"] else "FAIL", ffmpeg_bin or "missing"),
+            (
+                "FFmpeg/FFprobe",
+                "OK" if checks["ffmpeg"]["ok"] else "FAIL",
+                f"{ffmpeg_bin or 'missing'} (libass={'yes' if libass_ok else 'no'})",
+            ),
             ("uv", "OK" if checks["uv"]["ok"] else "WARN", uv_bin or "missing"),
-            ("DASHSCOPE_API_KEY", "OK" if key_info["present"] else "WARN", f"source={key_info['source']}"),
+            (
+                "Cloud LLM (Key)",
+                "OK" if cloud_llm_ready else "WARN",
+                f"cloud_llm_ready={'yes' if cloud_llm_ready else 'no'}, source={key_info['source']}",
+            ),
             (
                 "Local ASR",
                 "OK" if checks["local_asr"]["ok"] else "WARN",
-                f"auto={auto_engine} (mlx={'yes' if mlx_supported else 'no'}, models={len(cached_models)})",
+                f"auto={auto_engine} (plugin={'yes' if asr_plugin_ready else 'no'}, models_warm={'yes' if models_cached else 'no'}:{len(cached_models)})",
             ),
             ("Chrome/Playwright", "OK" if checks["chrome_playwright"]["ok"] else "WARN", chrome_bin or "plugin-only"),
             ("Swift/Vision", "OK" if checks["swift_vision"]["ok"] else "WARN", swift_bin or "unavailable"),
@@ -4358,6 +4538,7 @@ def _handle_doctor(args: argparse.Namespace, workspace: Workspace) -> list[dict[
         _progress("-" * 68)
 
     result = _new_result(project_id=None, source=None)
+    result["cloud_llm_ready"] = cloud_llm_ready
     result["checks"] = checks
     result["init_actions"] = init_actions
     result["warnings"] = warnings
@@ -4640,6 +4821,12 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
         nle_formats = [f.strip() for f in (args.export_nle or "").split(",") if f.strip()]
         sfx_off = bool(args.sfx and str(args.sfx).strip().lower() == "off")
         sfx_arg = None if sfx_off else args.sfx
+        extra_render_kwargs: dict[str, Any] = {}
+        render_params = inspect.signature(orch.render).parameters
+        if "cover_aspects" in render_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in render_params.values()
+        ):
+            extra_render_kwargs["cover_aspects"] = getattr(args, "cover_aspects", "auto")
         payload = orch.render(
             target_path,
             aspect=args.aspect,
@@ -4661,6 +4848,8 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             encoder=args.encoder,
             overlay_backend=args.overlay_backend,
             skip_cover=not bool(args.cover),
+            cover_template=None if getattr(args, "cover_template", "auto") == "auto" else args.cover_template,
+            cover_first_frame=getattr(args, "cover_first_frame", None),
             skip_review_board=bool(args.skip_review_board),
             export_nle_formats=nle_formats,
             allow_unconfirmed_copy=bool(args.allow_unconfirmed_copy),
@@ -4669,6 +4858,7 @@ def _handle_polish(args: argparse.Namespace, workspace: Workspace) -> list[dict[
             disable_track_b=(getattr(args, "track_b", True) is False),
             force=bool(args.force),
             dry_run=bool(args.dry_run),
+            **extra_render_kwargs,
         )
         result["project_id"] = (payload.get("manifest") or {}).get("project_id")
         result["overlay_backend_requested"] = args.overlay_backend
@@ -4826,14 +5016,26 @@ def _resolve_broll_plan_path(target: str, workspace: Workspace, cut: str) -> Pat
         raise BrollPlanError(f"目录中未找到 broll_plan.json：{raw}", exit_code=2)
     project = workspace.get(target)
     if project is not None:
+        cut_name = str(cut or "default").strip() or "default"
         for cand in (
-            project.cut_dir(cut) / "broll_plan.json",
-            project.cut_dir(cut) / "polish" / "broll_plan.json",
+            project.cut_dir(cut_name) / "broll_plan.json",
+            project.cut_dir(cut_name) / "polish" / "broll_plan.json",
             project.dir / "broll_plan.json",
         ):
             if cand.is_file():
                 return cand.resolve()
-        raise BrollPlanError(f"项目 {project.id} (cut={cut}) 尚未生成 broll_plan.json", exit_code=2)
+        if cut_name == "default":
+            cuts_root = project.dir / "cuts"
+            if cuts_root.is_dir():
+                matched_plans: list[Path] = []
+                for cdir in sorted(p for p in cuts_root.iterdir() if p.is_dir()):
+                    for sub_cand in (cdir / "broll_plan.json", cdir / "polish" / "broll_plan.json"):
+                        if sub_cand.is_file():
+                            matched_plans.append(sub_cand.resolve())
+                            break
+                if len(matched_plans) == 1:
+                    return matched_plans[0]
+        raise BrollPlanError(f"项目 {project.id} (cut={cut_name}) 尚未生成 broll_plan.json", exit_code=2)
 
     # 多机位等无 state.json 项目兜底寻址
     fallback_dir = _find_fallback_project_dir(target, workspace)
@@ -4896,29 +5098,60 @@ def _handle_broll(args: argparse.Namespace, workspace: Workspace) -> list[dict[s
                 project_dir = resolved.parent
         else:
             project = workspace.get(args.target)
+            explicit_cut = str(args.cut).strip() if args.cut is not None and str(args.cut).strip() else None
+            cut_name = explicit_cut or "default"
             if project is not None:
                 project_id = project.id
-                project_dir = project.cut_dir(args.cut)
+                project_dir = project.cut_dir(cut_name)
                 hfile = _find_handoff_in_dir_cli(project_dir)
                 if hfile is not None:
                     handoff_path = hfile
-                elif project.source_path and project.source_path.is_file():
-                    video_path = project.source_path
+                elif explicit_cut is None:
+                    cuts_root = project.dir / "cuts"
+                    cut_matches: list[tuple[str, Path, Path]] = []
+                    if cuts_root.is_dir():
+                        for cdir in sorted(p for p in cuts_root.iterdir() if p.is_dir()):
+                            cand_h = _find_handoff_in_dir_cli(cdir)
+                            if cand_h is not None:
+                                cut_matches.append((cdir.name, cdir, cand_h))
+                    if len(cut_matches) == 1:
+                        _, project_dir, handoff_path = cut_matches[0]
+                    elif len(cut_matches) > 1:
+                        available = ", ".join(name for name, _, _ in cut_matches)
+                        raise BrollPlanError(
+                            f"项目 {project.id} 存在多个已导出 Cut（{available}），请显式传入 --cut <name> 或直接传入目标 handoff.json 路径",
+                            exit_code=2,
+                        )
+                    else:
+                        raise BrollPlanError(
+                            f"项目 {project.id} 尚未产出定稿 handoff.json（禁止静默回退到未剪辑原片）；请先完成 `pe export {project.id}`，或显式传入 handoff.json / --cut",
+                            exit_code=2,
+                        )
                 else:
-                    raise BrollPlanError(f"项目 {project.id} 缺少 handoff.json 或源视频", exit_code=2)
+                    raise BrollPlanError(
+                        f"项目 {project.id} (cut={cut_name}) 缺少定稿 handoff.json；请先完成 `pe export {project.id} --cut {cut_name}` 或显式传入 handoff.json 路径",
+                        exit_code=2,
+                    )
             else:
                 # 多机位等无 state.json 项目兜底：只要 <workspace>/<project_id>/cuts/<cut>/handoff.json 存在即命中
                 fallback_dir = _find_fallback_project_dir(args.target, workspace)
                 found_hfile: Path | None = None
                 if fallback_dir is not None:
-                    cut_name = str(args.cut or "default").strip() or "default"
                     cand_dirs = [fallback_dir / "cuts" / cut_name]
-                    if cut_name == "default":
+                    if explicit_cut is None:
                         cand_dirs.extend([fallback_dir / "cuts" / "multicam", fallback_dir])
                     for cdir in cand_dirs:
                         found_hfile = _find_handoff_in_dir_cli(cdir)
                         if found_hfile is not None:
                             break
+                    if found_hfile is None and explicit_cut is None and (fallback_dir / "cuts").is_dir():
+                        fb_matches = [
+                            cand_h
+                            for cdir in sorted(p for p in (fallback_dir / "cuts").iterdir() if p.is_dir())
+                            if (cand_h := _find_handoff_in_dir_cli(cdir)) is not None
+                        ]
+                        if len(fb_matches) == 1:
+                            found_hfile = fb_matches[0]
                 if found_hfile is None:
                     raise BrollPlanError(f"未找到目标文件或项目：{args.target}", exit_code=2)
                 project_id = fallback_dir.name if fallback_dir is not None else args.target

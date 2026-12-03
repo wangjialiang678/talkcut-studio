@@ -3,8 +3,32 @@
 # 注意：绝不因缺少 DASHSCOPE_API_KEY 阻断执行；无 Key 时可直接使用 --asr-mode local / auto 或离线子命令。
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+resolve_script_dir() {
+  local src="${BASH_SOURCE[0]}"
+  while [ -L "$src" ]; do
+    local dir
+    dir="$(cd -P "$(dirname "$src")" && pwd -P)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" && pwd -P
+}
+
+SCRIPT_DIR="$(resolve_script_dir)"
+SKILL_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd -P)"
+
+# macOS 优先前置 Homebrew ffmpeg-full（自带 libass / subtitles 滤镜）
+if [ -d "/opt/homebrew/opt/ffmpeg-full/bin" ]; then
+  case "${PATH:-}" in
+    "/opt/homebrew/opt/ffmpeg-full/bin:"*|"/opt/homebrew/opt/ffmpeg-full/bin") ;;
+    *) export PATH="/opt/homebrew/opt/ffmpeg-full/bin${PATH:+:$PATH}" ;;
+  esac
+elif [ -d "/usr/local/opt/ffmpeg-full/bin" ]; then
+  case "${PATH:-}" in
+    "/usr/local/opt/ffmpeg-full/bin:"*|"/usr/local/opt/ffmpeg-full/bin") ;;
+    *) export PATH="/usr/local/opt/ffmpeg-full/bin${PATH:+:$PATH}" ;;
+  esac
+fi
 
 # 1. 解析运行时根目录（优先级：TALKCUT_HOME -> 仓库父目录 -> ~/.talkcut/runtime.json -> Skill 内嵌/兄弟 assets）
 resolve_runtime_root() {
@@ -14,7 +38,7 @@ resolve_runtime_root() {
   fi
 
   local repo_candidate
-  repo_candidate="$(cd "$SKILL_DIR/../.." 2>/dev/null && pwd || true)"
+  repo_candidate="$(cd -P "$SKILL_DIR/../.." 2>/dev/null && pwd -P || true)"
   if [ -n "$repo_candidate" ] && [ -d "$repo_candidate/src/cutpoint_lab" ]; then
     printf '%s\n' "$repo_candidate"
     return 0
@@ -45,7 +69,7 @@ except Exception:
   fi
 
   local sibling_talkcut
-  sibling_talkcut="$(cd "$SKILL_DIR/../talkcut/assets" 2>/dev/null && pwd || true)"
+  sibling_talkcut="$(cd -P "$SKILL_DIR/../talkcut/assets" 2>/dev/null && pwd -P || true)"
   if [ -n "$sibling_talkcut" ] && [ -d "$sibling_talkcut/src/cutpoint_lab" ]; then
     printf '%s\n' "$sibling_talkcut"
     return 0

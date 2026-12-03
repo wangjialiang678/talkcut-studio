@@ -481,11 +481,13 @@ class Sprint2IntegrationTests(unittest.TestCase):
             self.assertTrue(qc["true_peak_ok"], f"成片机器 QC 真峰值超限: {qc}")
             self.assertIn(qc["status"], {"pass", "warn"}, f"成片机器 QC 失败: {qc}")
 
-            # 5. cover_engine 修复验证：一次跑通产出 3:4 / 4:3 / 16:9 三画幅封面
+            # 5. cover_engine 智能画幅分流验证：9:16 竖屏默认仅出竖版封面（3:4 + 9:16 首帧母版），绝不浪费时间出横版封面
             covers = (manifest.get("outputs") or {}).get("covers") or []
-            self.assertEqual(len(covers), 3, f"应产出 3 画幅封面，实际: {covers}")
+            self.assertEqual(len(covers), 2, f"9:16 竖屏开首帧默认应仅产出 2 张竖版封面，实际: {covers}")
             cover_aspects = {str(c.get("aspect")) for c in covers}
-            self.assertEqual(cover_aspects, {"3:4", "4:3", "16:9"})
+            self.assertEqual(cover_aspects, {"3:4", "9:16"})
+            self.assertTrue((manifest.get("outputs") or {}).get("final_video", {}).get("cover_first_frame_embedded"))
+            self.assertTrue((manifest.get("qc") or {}).get("delivery_checklist", {}).get("cover_first_frame_ok"))
             for cov in covers:
                 img_file = polish_dir / cov["image_rel_path"]
                 self.assertTrue(img_file.is_file(), f"封面文件缺失: {img_file}")

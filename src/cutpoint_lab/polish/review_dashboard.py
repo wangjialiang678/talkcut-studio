@@ -1422,6 +1422,38 @@ def _dashboard_js() -> str:
     };
   }
 
+  document.getElementById("btn-download-video")?.addEventListener("click", () => {
+    const clip = clips.find((c) => c.clip_id === activeClipId) || clips[0];
+    const src = clip && (clip.video_rel_path || clip.preview_rel_path);
+    if (!src) {
+      showToast("当前切片暂无可下载的成片文件。");
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = src;
+    a.download = `${(clip.cut_name || clip.clip_id || "final")}.mp4`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast(`正在下载成片 <code>${esc(a.download)}</code>`);
+  });
+
+  document.getElementById("btn-download-cover")?.addEventListener("click", () => {
+    const clip = clips.find((c) => c.clip_id === activeClipId) || clips[0];
+    const src = clip && clip.covers && (clip.covers["3x4"] || clip.covers["16x9"] || clip.covers["4x3"]);
+    if (!src) {
+      showToast("当前切片暂无可下载的封面图。");
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = src;
+    a.download = `${(clip.cut_name || clip.clip_id || "cover")}_cover_3x4.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast(`正在下载封面 <code>${esc(a.download)}</code>`);
+  });
+
   document.getElementById("btn-export").addEventListener("click", () => {
     const payload = buildDecisionsPayload();
     const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], { type: "application/json" });
@@ -1534,6 +1566,8 @@ def render_dashboard_html(manifest: Mapping[str, Any]) -> str:
     <span class="brand-sub tc" id="header-progress">人工验收 0/0</span>
   </div>
   <div class="top-actions">
+    <button type="button" id="btn-download-video"><svg class="ic"><use href="#icon-download"/></svg><span>下载成片 MP4</span></button>
+    <button type="button" id="btn-download-cover"><svg class="ic"><use href="#icon-download"/></svg><span>下载封面 PNG</span></button>
     <button type="button" id="btn-theme"><svg class="ic"><use href="#icon-sun"/></svg><span>浅色校样</span></button>
     <button type="button" class="is-primary" id="btn-export"><svg class="ic"><use href="#icon-download"/></svg><span>导出 review_decisions.json</span></button>
   </div>

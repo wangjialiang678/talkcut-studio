@@ -38,7 +38,7 @@
 | `compose` | `<PROJECT> <SCRIPT> --cut <name> [--ai]` | 将外部定稿文案精准对齐回原视频词时间戳生成 Cut |
 | `content-map` | `<PROJECT> [--analyze]` | 提取 1h+ 实录的论点、背景与大主题结构地图 |
 | `quotes` | `<PROJECT> [--analyze]` | 按主题挖掘高密度金句候选 |
-| `plan` | `<PROJECT> [--duration 3-5] [--intent cut_fillers,hook_first]` | 端到端拆分多主题、挖掘金句并批量创建多个 Cut |
+| `plan` | `<PROJECT> [--duration 3-5] [--tightness standard\|tight] [--no-split] [--repeat-hook] [--intent cut_fillers,hook_first] [--brief "..."]` | 端到端拆分多主题（或 `--no-split` 单主题）、挖掘金句并批量创建 Cut |
 | `cuts` | `<PROJECT> [--create <name> --from blank\|copy:<c>\|topic:<id>]` | 管理同一母片下的多版本切片 Cut |
 | `budget` | `<PROJECT> --cut <name> [--fit strict\|complete\|keep_quotes]` | 时长预算核算与超长删减建议 |
 
@@ -59,6 +59,6 @@
 
 | 子命令 | 常用参数 | 职责说明 |
 |---|---|---|
-| `export` | `<PROJECT...> [--all] [--cut default] [--mode smartcut\|direct_copy\|reencode] [--normalize] [--target-lufs -16.0] [--true-peak -3.0] [--pcm-crossfade 6.0] [--speed 1.0] [--max-gap MS] [--max-intra-gap MS] [--qa fast\|full\|none] [--out DIR]` | 48kHz PCM 6ms 微淡 + 两遍 ebur128 静态增益 + 1.0–1.5× 保音高微加速，产出 `edited.mp4`、`edited.srt` 与 `handoff.json` (v1) |
+| `export` | `<PROJECT...> [--all] [--cut default] [--mode smartcut\|direct_copy\|reencode] [--denoise off\|auto\|deepfilter\|clearervoice\|ffmpeg] [--denoise-mix 0.90] [--normalize] [--target-lufs -16.0] [--true-peak -3.0] [--pcm-crossfade 6.0] [--speed 1.0] [--max-gap MS] [--max-intra-gap MS] [--qa fast\|full\|none] [--brand NAME] [--out DIR]` | 48kHz PCM 6ms 微淡 + 可选人声降噪 + 两遍 ebur128 静态增益 + 1.0–1.5× 保音高微加速，产出 `edited.mp4`、`edited.srt` 与 `handoff.json` (v1) |
 | `qa` | `<PROJECT> [--cut default] [--mode fast\|full] [--asr-mode cloud\|local\|auto] [--window-ms 1500] [--max-seams 60] [--strict]` | `-xerror` 空解码 + 响度核验 + 接缝 ±1.5s 防吃字/残音 ASR 回检与 `nudge` 建议 |
 | `run` | `<VIDEO...> [--asr-mode auto] [--brief "..."] [--redline] [--json]` | 一键串联 `prep探针 → transcribe → select → export → qa`（批量失败隔离） |

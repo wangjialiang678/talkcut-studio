@@ -96,6 +96,8 @@ _SLICE_GROUPS: dict[str, tuple[str, ...]] = {
     "watermark": ("watermark",),
     "audio_defaults": ("audio_defaults",),
     "copy_policy": ("copy_policy",),
+    "cover": ("cover",),
+    "cover_slice": ("cover",),
     "records": ("records",),
 }
 
@@ -237,6 +239,17 @@ def default_brand_profile(brand_id: str = "default") -> dict[str, Any]:
             "enforce_cold_reader_check": True,
             "zero_copy_when_redundant": True,
         },
+        "cover": {
+            "default_template": "scene-dual-blue",
+            "embed_first_frame": True,
+            "palette": {
+                "accent": "#4CE0FF",
+                "text_primary": "#FFFFFF",
+                "stroke": "#040912",
+                "bg_dark": "#070F1D",
+            },
+            "default_scene_prefix": "",
+        },
         "records": {},
     }
 
@@ -320,6 +333,25 @@ def _resolve_brands_dir(brands_dir: str | Path | None = None) -> Path:
     return DEFAULT_BRANDS_DIR
 
 
+def _sync_typography_size_aliases(merged: dict[str, Any], override: Mapping[str, Any]) -> None:
+    """兼容 subtitle_size_9_16 / subtitle_size_9x16 与 subtitle_size_16_9 / subtitle_size_16x9 键名别名。"""
+
+    ov_typo = override.get("typography")
+    cur_typo = merged.get("typography")
+    if not isinstance(ov_typo, Mapping) or not isinstance(cur_typo, dict):
+        return
+    for underscore_key, x_key in (
+        ("subtitle_size_9_16", "subtitle_size_9x16"),
+        ("subtitle_size_16_9", "subtitle_size_16x9"),
+    ):
+        has_u = underscore_key in ov_typo
+        has_x = x_key in ov_typo
+        if has_u and not has_x:
+            cur_typo[x_key] = copy.deepcopy(cur_typo[underscore_key])
+        elif has_x and not has_u and underscore_key in cur_typo:
+            cur_typo[underscore_key] = copy.deepcopy(cur_typo[x_key])
+
+
 def _resolve_active_brand_name(
     brand_name: str | None,
     *,
@@ -331,9 +363,11 @@ def _resolve_active_brand_name(
     if cfg_file.is_file():
         try:
             cfg = read_json(cfg_file)
-            active = cfg.get("active_brand")
-            if isinstance(active, str) and active.strip():
-                return active.strip()
+            if isinstance(cfg, Mapping):
+                for key in ("active_brand", "default_brand"):
+                    active = cfg.get(key)
+                    if isinstance(active, str) and active.strip():
+                        return active.strip()
         except (OSError, ValueError, TypeError):
             pass
     return "default"
@@ -376,6 +410,7 @@ def load_brand_profile(
         global_data = _load_json_dict(brand_file)
         assert_no_secrets(global_data)
         merged = deep_merge(merged, global_data)
+        _sync_typography_size_aliases(merged, global_data)
     elif is_file_spec:
         raise FileNotFoundError(f"指定的品牌配置文件不存在: {brand_file}")
 
@@ -388,11 +423,13 @@ def load_brand_profile(
                 proj_data = _load_json_dict(candidate)
                 assert_no_secrets(proj_data)
                 merged = deep_merge(merged, proj_data)
+                _sync_typography_size_aliases(merged, proj_data)
 
     # 层 4：CLI 显式覆盖
     if cli_overrides:
         assert_no_secrets(cli_overrides)
         merged = deep_merge(merged, cli_overrides)
+        _sync_typography_size_aliases(merged, cli_overrides)
 
     merged["schema_version"] = SCHEMA_BRAND_PROFILE
     if not merged.get("brand_id"):
@@ -439,6 +476,7 @@ def save_brand_profile(
             prev_revision = 0
 
     merged = deep_merge(base, profile)
+    _sync_typography_size_aliases(merged, profile)
     merged["schema_version"] = SCHEMA_BRAND_PROFILE
     merged["brand_id"] = resolved_id
     merged["updated_at"] = _utc_now_iso()

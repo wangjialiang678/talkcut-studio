@@ -3,9 +3,9 @@
 ## 1. 品牌配置体系与安全防火墙（`pe brand`）
 
 ```bash
-$PE brand init superbrain-org --confirm --json  # 初始化 ~/.talkcut/brands/*.json
+$PE brand init my-brand --confirm --json        # 初始化 ~/.talkcut/brands/*.json
 $PE brand list --json                           # 列出当前可用品牌配置
-$PE brand show superbrain-org --json            # 查看最终解析结果（6 层继承合并）
+$PE brand show my-brand --json                  # 查看最终解析结果（6 层继承合并）
 $PE brand set <key> <value> --confirm --json    # 必须显式 --confirm 才原子写回（自动触发密钥防火墙）
 ```
 

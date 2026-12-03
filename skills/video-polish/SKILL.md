@@ -33,11 +33,12 @@ metadata:
 4. **渲染前必做预演/静帧目检**：启用 Track B 透明动效、新风格或新封面时，先跑 `--preview-window 12` 或抽帧目检，确认无压脸、无越界（9:16 硬锁 `x∈[0.05, 0.85], y∈[0.08, 0.78]`）。
 5. **Gate 3 四态分离，绝不替人勾选**：`machine_qc` 通过绝不等于 `human_review` 通过；弹窗网页验收必须走 `HTTP/1.1` + `Cache-Control: no-cache` 服务或 `$PE studio`，防浏览器缓存旧成片。
 
-## 0. 入口、上下游交接与风格包初始化
+## 0. 入口、品牌偏好隔离与风格包初始化
 
-设 `PE="bash <本skill目录>/scripts/pe.sh"`（或全局 `pe`）。内置 4 套声明式风格包：`signature-interview-v1`（旗舰访谈）、`dense-knowledge-v2`（朝白高密口播）、`ceibs-cinema-restraint`（电影克制）、`supplier-talking-head-v1`（校准单人口播）；用户自建包放 `~/.talkcut/style-packs/` 即刻热加载。
+设 `PE="bash <本skill目录>/scripts/pe.sh"`（路径含空格请直接用 `bash "<本skill目录>/scripts/pe.sh" <子命令>`，或全局 `pe`）。内置 4 套声明式风格包：`signature-interview-v1`（旗舰访谈）、`dense-knowledge-v2`（朝白高密口播）、`ceibs-cinema-restraint`（电影克制）、`supplier-talking-head-v1`（校准单人口播）；用户自建包放 `~/.talkcut/style-packs/` 即刻热加载。
 
-- **当前 Cut / Gate 状态与上下游交接**：上游承接 `talkcut` 定稿 `handoff.json` 与可选 `video-broll` 已锁定 `broll_plan.json`（均可在 `$PE studio <id> --open` 统一核对当前 Cut、产物版本与 Gate 2/3 状态）；发现口播漏剪退回 `talkcut`，需补空镜交 `video-broll`。
+- **个人/团队风格偏好走 `pe brand`，绝不写死进提示词**：主播名、频道名、封面场景前缀、配色、安全区与默认风格包统一存放在 `~/.talkcut/brands/<name>.json`（严禁写入任何 API Key），用 `$PE brand init <name> --confirm --json` 与 `$PE brand set <key> <value> --confirm --json` 维护，渲染时通过 `--brand <name>` 加载。
+- **当前 Cut / Gate 状态与上下游交接**：上游承接 `talkcut` 定稿 `handoff.json` 与可选 `video-broll` 已锁定 `broll_plan.json`（若无空镜需求则直接跳过 `video-broll`）；均可在 `$PE studio <id> --open` 统一核对当前 Cut、产物版本与 Gate 2/3 状态；发现口播漏剪退回 `talkcut`，需补空镜交 `video-broll`。
 
 ```bash
 $PE brand show --json
@@ -61,15 +62,17 @@ $PE polish init <handoff_or_mp4> --aspect 9:16 --style signature-interview-v1 --
 ```bash
 $PE polish copy-sheet <dir> --json                        # 导出 画面文字编订.md
 # 推荐在 $PE studio <id> --open 的 Gate 2 同页完成：可视化选风格 + 改字锁版 + 5 秒带人声 BGM 混听
-# 改字应用时自动重算失效高亮，绝不残留旧 highlights
+# 用户确认编订表后，执行锁版回写（改字自动重算失效高亮，绝不残留旧 highlights）：
+$PE polish copy <dir> apply --approval "用户确认" --json
 ```
 
-### Step 4 · 极速预演、单遍合成与无字幕底片封面
+### Step 4 · 极速预演、单遍合成与按画幅智能封面（含第 1 帧压制）
 ```bash
 $PE polish render <dir> --style signature-interview-v1 --preview-window 12 --json
-$PE polish render <dir> --style signature-interview-v1 --subtitle-polish --cover --encoder auto --json
+$PE polish render <dir> --style signature-interview-v1 --subtitle-polish --cover --cover-aspects auto --encoder auto --json
 ```
-- `--cover` 强制从**无字幕干净底片**抽帧配合 macOS Vision 抠图生成 3:4 / 4:3 / 16:9 三画幅封面，杜绝封面残留字幕。
+- **按画幅智能出图**：`--cover` 强制从**无字幕干净底片**抽帧渲染封面，默认 `--cover-aspects auto` 跟随目标成片画幅只出对应封面（竖屏 `9:16` 只出竖版 `3:4` / `9:16`，横屏 `16:9` 只出横版 `16:9` / `4:3`，避免冗余出图拖慢效率）；需要覆写时可传 `--cover-aspects all` 或逗号列表（如 `34,916` / `169,43`）。
+- **继承 Gate 1 封面确认结果**：默认自动承接 Gate 1 锁定的 `cover_selection.json` / `cover_brief.md`（主标题、场景标题、模板与是否压首帧），不在命令里硬覆盖用户选择；确需显式覆写时再传 `--cover-template`（`scene-dual-blue` 实拍蓝白双行 / `poster-cutout-blue` 深蓝抠图海报，配色优先读 `brand_profile`）或 `--cover-first-frame` / `--no-cover-first-frame`（0.10s 无黑边 9:16 封面压入成片第 1 帧）。
 - 单遍 FFmpeg 直出 `bt709` + `+faststart` 成片并自动执行 `-xerror` 空解码与真峰值复测。
 
 ### Step 5 · Gate 3 离线四态看板与 NLE 工程导出

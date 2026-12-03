@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 480" width="360" height="480">
+  <defs>
+    <linearGradient id="bgA" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E3046"/>
+      <stop offset="55%" stop-color="#263B54"/>
+      <stop offset="100%" stop-color="#070F1D"/>
+    </linearGradient>
+    <linearGradient id="scrimA" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#070F1D" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#070F1D" stop-opacity="0.88"/>
+    </linearGradient>
+  </defs>
+  <rect width="360" height="480" rx="14" fill="url(#bgA)"/>
+  <!-- Stylized camera scene backdrop -->
+  <rect x="210" y="92" width="128" height="72" rx="8" fill="#13253B" opacity="0.65"/>
+  <circle cx="255" cy="145" r="14" fill="#324B68" opacity="0.55"/>
+  <circle cx="298" cy="150" r="12" fill="#324B68" opacity="0.45"/>
+  <!-- Stylized foreground speaker silhouette -->
+  <circle cx="152" cy="196" r="64" fill="#D5DEE8" opacity="0.22"/>
+  <path d="M46 410 C56 300, 108 266, 152 266 C198 266, 248 300, 260 410 Z" fill="#C93B3B" opacity="0.42"/>
+  <rect y="275" width="360" height="205" fill="url(#scrimA)"/>
+  <!-- Top-left Scene Title Card (2 lines) -->
+  <rect x="16" y="16" width="246" height="58" rx="9" fill="#070F1D" fill-opacity="0.86" stroke="#4CE0FF" stroke-width="1.8"/>
+  <rect x="25" y="25" width="4" height="40" rx="2" fill="#4CE0FF"/>
+  <text x="36" y="42" fill="#FFFFFF" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="13.5" font-weight="600">交大超级交子 AI Builder School</text>
+  <text x="36" y="62" fill="#80EBFF" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="12" font-weight="600">第四课 AI For Good（场景标题）</text>
+  <!-- Bottom tilted bold dual-line title -->
+  <g transform="rotate(-2 180 390)">
+    <text x="180" y="382" text-anchor="middle" fill="#4CE0FF" stroke="#040912" stroke-width="7" paint-order="stroke" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="44" font-weight="900">AI 这么强</text>
+    <text x="180" y="426" text-anchor="middle" fill="#FFFFFF" stroke="#040912" stroke-width="6" paint-order="stroke" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="27" font-weight="900">到底该解决什么问题</text>
+  </g>
+  <text x="16" y="466" fill="#9BB3CC" font-family="PingFang SC, sans-serif" font-size="11">默认模板 · scene-dual-blue（实拍双行）</text>
+</svg>

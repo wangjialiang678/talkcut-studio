@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 480" width="360" height="480">
+  <defs>
+    <linearGradient id="bgE" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#071224"/>
+      <stop offset="50%" stop-color="#0E2647"/>
+      <stop offset="100%" stop-color="#060E1C"/>
+    </linearGradient>
+    <radialGradient id="spotE" cx="70%" cy="74%" r="48%">
+      <stop offset="0%" stop-color="#229CE0" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#071224" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="360" height="480" rx="14" fill="url(#bgE)"/>
+  <rect width="360" height="480" rx="14" fill="url(#spotE)"/>
+  <!-- Top solid ice-blue Scene Title pill -->
+  <g transform="rotate(-2.2 110 34)">
+    <rect x="20" y="16" width="212" height="38" rx="8" fill="#4CE0FF"/>
+    <text x="32" y="33" fill="#051020" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="11.5" font-weight="700">交大超级交子 · AI Builder School</text>
+    <text x="32" y="48" fill="#051020" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="10.5" font-weight="700">第四课 AI For Good</text>
+  </g>
+  <!-- Asymmetric 3-line tilted bold headline -->
+  <g transform="rotate(-2.4 180 148)">
+    <text x="180" y="98" text-anchor="middle" fill="#FFFFFF" stroke="#040912" stroke-width="6" paint-order="stroke" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="29" font-weight="900">AI 时代最关键</text>
+    <text x="180" y="158" text-anchor="middle" fill="#4CE0FF" stroke="#040912" stroke-width="8" paint-order="stroke" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="56" font-weight="900">选对问题</text>
+    <text x="180" y="202" text-anchor="middle" fill="#FFFFFF" stroke="#040912" stroke-width="6" paint-order="stroke" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="31" font-weight="900">比解法更重要</text>
+  </g>
+  <!-- Tilted evidence card bottom-left -->
+  <g transform="rotate(-6.5 92 365)">
+    <rect x="22" y="312" width="144" height="104" rx="10" fill="#132A42" stroke="#4CE0FF" stroke-width="2.2"/>
+    <rect x="34" y="328" width="54" height="72" rx="6" fill="#2A4A6B"/>
+    <rect x="98" y="334" width="54" height="10" rx="3" fill="#4CE0FF" opacity="0.65"/>
+    <rect x="98" y="352" width="44" height="8" rx="3" fill="#9BB3CC" opacity="0.5"/>
+    <rect x="98" y="368" width="48" height="8" rx="3" fill="#9BB3CC" opacity="0.4"/>
+  </g>
+  <!-- Cutout speaker silhouette bottom-right -->
+  <circle cx="268" cy="316" r="48" fill="#E3EDF7" opacity="0.28" stroke="#54D7FF" stroke-width="2" stroke-opacity="0.45"/>
+  <path d="M188 468 C198 386, 232 364, 270 364 C308 364, 342 386, 352 468 Z" fill="#D93838" opacity="0.55"/>
+  <text x="16" y="466" fill="#9BB3CC" font-family="PingFang SC, sans-serif" font-size="11">备选模板 · poster-cutout-blue（手工川海报）</text>
+</svg>

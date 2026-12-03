@@ -4,6 +4,11 @@ import html
 import json
 from typing import Any
 
+from ..cover_brief import (
+    detect_source_orientation,
+    normalize_source_orientation,
+    normalize_target_aspect,
+)
 from ..models import Transcript, TranscriptSegment
 from ..studio.theme_assets import inline_tokens_style_tag, load_svg_sprite
 
@@ -44,6 +49,8 @@ def render_review_html(
     media_url: str | None = None,
     open_studio_url: str | None = None,
     pacing_speed: float = 1.0,
+    cover_brief: dict[str, Any] | None = None,
+    source_orientation: str | None = None,
 ) -> str:
     """把字幕、选择状态、语义反审与重读簇渲染为 Broadcast Editorial 风格的单文件交互确认页。"""
 
@@ -87,6 +94,28 @@ def render_review_html(
     except (TypeError, ValueError):
         safe_speed = 1.0
 
+    cover_brief_payload: dict[str, Any] | None = None
+    if isinstance(cover_brief, dict):
+        cover_brief_payload = dict(cover_brief)
+        explicit_orient = normalize_source_orientation(source_orientation)
+        brief_orient = normalize_source_orientation(cover_brief_payload.get("source_orientation"))
+        if explicit_orient is not None:
+            resolved_orient = explicit_orient
+        elif brief_orient is not None and (
+            cover_brief_payload.get("source_orientation_detected") is True
+            or "source_orientation_detected" not in cover_brief_payload
+        ):
+            resolved_orient = brief_orient
+        else:
+            probed_orient = detect_source_orientation(transcript.source_video)
+            resolved_orient = probed_orient or brief_orient or "portrait"
+        cover_brief_payload["source_orientation"] = resolved_orient
+        cover_brief_payload["needs_aspect_confirmation"] = resolved_orient == "landscape"
+        cover_brief_payload["target_aspect"] = normalize_target_aspect(
+            cover_brief_payload.get("target_aspect"),
+            source_orientation=resolved_orient,
+        )
+
     embedded = json.dumps(
         {
             "rows": rows,
@@ -98,6 +127,7 @@ def render_review_html(
             "source_duration_ms": source_duration_ms,
             "semantic_items": list(semantic_items) if isinstance(semantic_items, list) else [],
             "retake_clusters": list(retake_clusters) if isinstance(retake_clusters, list) else [],
+            "cover_brief": cover_brief_payload,
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -721,7 +751,137 @@ def render_review_html(
     .toast-warn { border-color: var(--warn-border); color: var(--warn); }
     .toast-ok { border-color: var(--ok-border); color: var(--ok); }
 
+    /* Gate 1 封面方案确认面板（主标题 · 场景标题 · 风格模板样图） */
+    .cover-panel {
+      margin: 0 0 16px;
+      border-radius: var(--r-lg);
+      background: var(--surface-2);
+      border: 1px solid var(--border-default);
+      overflow: hidden;
+    }
+    .cover-panel > summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      font-weight: 600;
+      font-size: var(--text-sm);
+      color: var(--ink-1);
+      user-select: none;
+    }
+    .cover-panel > summary::-webkit-details-marker { display: none; }
+    .cover-panel-summary-meta {
+      font-weight: 400;
+      font-size: var(--text-xs);
+      color: var(--ink-3);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cover-panel-body {
+      padding: 0 16px 16px;
+      border-top: 1px solid var(--border-subtle);
+      display: grid;
+      grid-template-columns: minmax(250px, 340px) minmax(0, 1fr);
+      gap: 18px;
+      padding-top: 14px;
+    }
+    .cover-tpl-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .cover-tpl-card {
+      border-radius: var(--r-md);
+      border: 1.5px solid var(--border-default);
+      background: var(--surface-1);
+      padding: 8px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      text-align: left;
+      color: var(--ink-2);
+      transition: border-color 0.15s ease, transform 0.12s ease;
+    }
+    .cover-tpl-card:hover { border-color: var(--border-strong); }
+    .cover-tpl-card.is-selected {
+      border-color: #4ce0ff;
+      box-shadow: 0 0 0 2px rgba(76, 224, 255, 0.22);
+      color: var(--ink-1);
+    }
+    .cover-tpl-card img {
+      width: 100%;
+      aspect-ratio: 3 / 4;
+      object-fit: cover;
+      border-radius: 7px;
+      background: #070f1d;
+      display: block;
+    }
+    .cover-tpl-name { font-size: 12px; font-weight: 600; line-height: 1.3; }
+    .cover-tpl-desc { font-size: 11px; color: var(--ink-3); line-height: 1.35; }
+    .cover-fields { display: flex; flex-direction: column; gap: 12px; }
+    .cover-field-group { display: flex; flex-direction: column; gap: 6px; }
+    .cover-field-label {
+      font-size: var(--text-xs);
+      font-weight: 600;
+      color: var(--ink-2);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .cover-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .cover-aspect-options { display: flex; flex-wrap: wrap; gap: 8px; }
+    .cover-chip {
+      padding: 4px 9px;
+      border-radius: var(--r-pill);
+      border: 1px solid var(--border-default);
+      background: var(--surface-1);
+      color: var(--ink-2);
+      font-size: 11.5px;
+      cursor: pointer;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cover-chip:hover { border-color: var(--border-strong); color: var(--ink-1); }
+    .cover-chip.is-active {
+      border-color: #4ce0ff;
+      background: rgba(76, 224, 255, 0.14);
+      color: var(--ink-1);
+    }
+    .cover-row-inputs { display: grid; grid-template-columns: 1fr 1.25fr; gap: 8px; }
+    .cover-input, .cover-textarea {
+      width: 100%;
+      box-sizing: border-box;
+      border-radius: var(--r-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-1);
+      color: var(--ink-1);
+      padding: 7px 10px;
+      font-size: var(--text-sm);
+      font-family: inherit;
+    }
+    .cover-textarea { resize: vertical; min-height: 54px; line-height: 1.45; }
+    .cover-toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: var(--text-xs);
+      color: var(--ink-2);
+    }
+    .cover-toggle-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+
     @media (max-width: 760px) {
+      .cover-panel-body { grid-template-columns: 1fr; }
+      .cover-row-inputs { grid-template-columns: 1fr; }
       .sentence-row {
         grid-template-columns: 18px 18px minmax(108px, auto) minmax(0, 1fr);
         gap: 8px;
@@ -765,6 +925,55 @@ def render_review_html(
   </header>
 
   <main>
+    <details class="cover-panel" id="cover-panel" open hidden>
+      <summary>
+        <span>封面方案确认 · 主标题 / 场景标题 / 风格模板</span>
+        <span class="cover-panel-summary-meta" id="cover-summary-meta"></span>
+      </summary>
+      <div class="cover-panel-body">
+        <div class="cover-field-group">
+          <div class="cover-field-label"><span>风格模板（点击样图切换）</span></div>
+          <div class="cover-tpl-grid" id="cover-tpl-grid"></div>
+        </div>
+        <div class="cover-fields">
+          <div class="cover-field-group">
+            <div class="cover-field-label">
+              <span>主标题（蓝白双行粗体）</span>
+              <span style="font-weight:400;color:var(--ink-3)">第 1 行亮冰蓝钩子 · 第 2 行纯白结论</span>
+            </div>
+            <div class="cover-chips" id="cover-title-chips"></div>
+            <div class="cover-row-inputs">
+              <input class="cover-input" id="cover-line1" type="text" placeholder="第 1 行冰蓝钩子（如：AI 这么强）">
+              <input class="cover-input" id="cover-line2" type="text" placeholder="第 2 行纯白答案（如：到底该解决什么问题）">
+            </div>
+          </div>
+          <div class="cover-field-group" id="cover-aspect-group" hidden>
+            <div class="cover-field-label">
+              <span>输出画幅确认（检测到横屏原片）</span>
+              <span style="font-weight:400;color:var(--ink-3)">决定正片输出方向与智能封面画幅</span>
+            </div>
+            <div class="cover-aspect-options" id="cover-aspect-options" role="radiogroup" aria-label="输出画幅确认">
+              <button class="cover-chip cover-aspect-btn" type="button" data-aspect="16:9">保持横屏 16:9（仅出横版封面）</button>
+              <button class="cover-chip cover-aspect-btn" type="button" data-aspect="9:16">导播改竖屏 9:16（仅出竖版封面）</button>
+            </div>
+          </div>
+          <div class="cover-field-group">
+            <div class="cover-field-label">
+              <span>场景标题（左上角背景 / 活动信息，回车换行）</span>
+            </div>
+            <div class="cover-chips" id="cover-scene-chips"></div>
+            <textarea class="cover-textarea" id="cover-scene-title" rows="2" placeholder="如：AI 实战公开课&#10;第四课 主题分享"></textarea>
+          </div>
+          <div class="cover-toggle-row">
+            <label>
+              <input type="checkbox" id="cover-first-frame" checked>
+              <span id="cover-first-frame-label">将定版封面压入视频第 1 帧（9:16 无黑边，居中 3:4 视频号安全窗）</span>
+            </label>
+            <span style="color:var(--ink-3)">已同步生成同目录 <code>cover_brief.md</code></span>
+          </div>
+        </div>
+      </div>
+    </details>
     <div class="filter-strip">
       <div class="filter-pills" id="filter-pills" role="tablist" aria-label="筛选句子"></div>
       <button class="btn btn-sm btn-ghost" id="toggle-reasons-btn" type="button">展开全部理由</button>
@@ -1528,6 +1737,193 @@ def render_review_html(
         mediaHint.textContent = mediaUrl ? "单句音频试听已就绪" : "使用 pe review --serve --open 可开启单句音频试听";
       }
 
+      const coverBrief = payload.cover_brief && typeof payload.cover_brief === "object" ? payload.cover_brief : null;
+      const coverState = coverBrief
+        ? {
+            template: String(coverBrief.template || "scene-dual-blue"),
+            line1: String(coverBrief.main_title_line1 || coverBrief.headline || ""),
+            line2: String(coverBrief.main_title_line2 || coverBrief.subhead || ""),
+            scene_title: String(coverBrief.scene_title || ""),
+            embed_first_frame: coverBrief.embed_first_frame !== false,
+            source_orientation: coverBrief.source_orientation === "landscape" ? "landscape" : "portrait",
+            target_aspect:
+              coverBrief.source_orientation === "landscape"
+                ? (coverBrief.target_aspect === "9:16" ? "9:16" : "16:9")
+                : "9:16",
+          }
+        : null;
+
+      function initCoverPanel() {
+        const panel = document.getElementById("cover-panel");
+        if (!panel || !coverBrief || !coverState) return;
+        panel.hidden = false;
+        const tplGrid = document.getElementById("cover-tpl-grid");
+        const titleChips = document.getElementById("cover-title-chips");
+        const sceneChips = document.getElementById("cover-scene-chips");
+        const aspectGroup = document.getElementById("cover-aspect-group");
+        const aspectOptions = document.getElementById("cover-aspect-options");
+        const inputL1 = document.getElementById("cover-line1");
+        const inputL2 = document.getElementById("cover-line2");
+        const inputScene = document.getElementById("cover-scene-title");
+        const chkFirst = document.getElementById("cover-first-frame");
+        const chkFirstLabel = document.getElementById("cover-first-frame-label");
+        const summaryMeta = document.getElementById("cover-summary-meta");
+        const sampleUris = coverBrief.sample_data_uris || {};
+
+        function refreshSummary() {
+          if (!summaryMeta) return;
+          const tObj = (coverBrief.templates || []).find((t) => t.id === coverState.template);
+          const tName = tObj ? (tObj.short_name || tObj.name || tObj.id) : coverState.template;
+          const mainText = [coverState.line1, coverState.line2].filter(Boolean).join(" / ") || "未填写主标题";
+          const aspectTag = coverState.source_orientation === "landscape" ? ` ｜ 输出 ${coverState.target_aspect}` : "";
+          summaryMeta.textContent = `${tName}${aspectTag} ｜ ${mainText}`;
+        }
+
+        function refreshFirstFrameLabel() {
+          if (!chkFirstLabel) return;
+          if (coverState.target_aspect === "16:9") {
+            chkFirstLabel.textContent = "将定版封面压入视频第 1 帧（16:9 横版母版）";
+          } else {
+            chkFirstLabel.textContent = "将定版封面压入视频第 1 帧（9:16 无黑边，居中 3:4 视频号安全窗）";
+          }
+        }
+
+        function syncChipHighlights() {
+          titleChips?.querySelectorAll(".cover-chip").forEach((btn) => {
+            btn.classList.toggle(
+              "is-active",
+              btn.dataset.l1 === coverState.line1 && btn.dataset.l2 === coverState.line2,
+            );
+          });
+          sceneChips?.querySelectorAll(".cover-chip").forEach((btn) => {
+            btn.classList.toggle("is-active", btn.dataset.scene === coverState.scene_title);
+          });
+          tplGrid?.querySelectorAll(".cover-tpl-card").forEach((card) => {
+            card.classList.toggle("is-selected", card.dataset.tpl === coverState.template);
+          });
+          aspectOptions?.querySelectorAll(".cover-aspect-btn").forEach((btn) => {
+            const selected = btn.dataset.aspect === coverState.target_aspect;
+            btn.classList.toggle("is-active", selected);
+            btn.setAttribute("aria-pressed", selected ? "true" : "false");
+          });
+          refreshFirstFrameLabel();
+          refreshSummary();
+        }
+
+        if (aspectGroup) {
+          if (coverState.source_orientation === "landscape") {
+            aspectGroup.hidden = false;
+            aspectOptions?.querySelectorAll(".cover-aspect-btn").forEach((btn) => {
+              btn.addEventListener("click", () => {
+                coverState.target_aspect = btn.dataset.aspect === "9:16" ? "9:16" : "16:9";
+                syncChipHighlights();
+              });
+            });
+          } else {
+            aspectGroup.hidden = true;
+            coverState.target_aspect = "9:16";
+          }
+        }
+
+        if (tplGrid) {
+          tplGrid.innerHTML = "";
+          (coverBrief.templates || []).forEach((tpl) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "cover-tpl-card";
+            btn.dataset.tpl = tpl.id;
+            const imgSrc = sampleUris[tpl.id] || "";
+            if (imgSrc) {
+              const imgEl = document.createElement("img");
+              imgEl.src = imgSrc;
+              imgEl.alt = String(tpl.short_name || tpl.name || tpl.id);
+              btn.appendChild(imgEl);
+            }
+            const nameEl = document.createElement("div");
+            nameEl.className = "cover-tpl-name";
+            nameEl.textContent = String(tpl.short_name || tpl.name || tpl.id);
+            const descEl = document.createElement("div");
+            descEl.className = "cover-tpl-desc";
+            descEl.textContent = String(tpl.recommended_for || tpl.tagline || "");
+            btn.append(nameEl, descEl);
+            btn.addEventListener("click", () => {
+              coverState.template = tpl.id;
+              syncChipHighlights();
+            });
+            tplGrid.appendChild(btn);
+          });
+        }
+
+        if (titleChips) {
+          titleChips.innerHTML = "";
+          (coverBrief.main_title_options || []).forEach((opt) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "cover-chip";
+            btn.dataset.l1 = String(opt.line1 || "");
+            btn.dataset.l2 = String(opt.line2 || "");
+            btn.title = String(opt.rationale || "");
+            btn.textContent = [opt.line1, opt.line2].filter(Boolean).join(" / ");
+            btn.addEventListener("click", () => {
+              coverState.line1 = btn.dataset.l1;
+              coverState.line2 = btn.dataset.l2;
+              if (inputL1) inputL1.value = coverState.line1;
+              if (inputL2) inputL2.value = coverState.line2;
+              syncChipHighlights();
+            });
+            titleChips.appendChild(btn);
+          });
+        }
+
+        if (sceneChips) {
+          sceneChips.innerHTML = "";
+          (coverBrief.scene_title_options || []).forEach((opt) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "cover-chip";
+            btn.dataset.scene = String(opt.text || "");
+            btn.title = String(opt.rationale || "");
+            btn.textContent = String(opt.text || "").split("\\n").join(" / ");
+            btn.addEventListener("click", () => {
+              coverState.scene_title = btn.dataset.scene;
+              if (inputScene) inputScene.value = coverState.scene_title;
+              syncChipHighlights();
+            });
+            sceneChips.appendChild(btn);
+          });
+        }
+
+        if (inputL1) {
+          inputL1.value = coverState.line1;
+          inputL1.addEventListener("input", () => {
+            coverState.line1 = inputL1.value.trim();
+            syncChipHighlights();
+          });
+        }
+        if (inputL2) {
+          inputL2.value = coverState.line2;
+          inputL2.addEventListener("input", () => {
+            coverState.line2 = inputL2.value.trim();
+            syncChipHighlights();
+          });
+        }
+        if (inputScene) {
+          inputScene.value = coverState.scene_title;
+          inputScene.addEventListener("input", () => {
+            coverState.scene_title = inputScene.value.trim();
+            syncChipHighlights();
+          });
+        }
+        if (chkFirst) {
+          chkFirst.checked = Boolean(coverState.embed_first_frame);
+          chkFirst.addEventListener("change", () => {
+            coverState.embed_first_frame = Boolean(chkFirst.checked);
+          });
+        }
+        syncChipHighlights();
+      }
+
+      initCoverPanel();
       renderAll();
 
       function selectionPayload() {
@@ -1552,6 +1948,19 @@ def render_review_html(
           base.semantic_resolutions = semanticItems
             .filter((s) => s.status !== "open")
             .map((s) => ({ id: s.id, action: s.status === "restored" ? "restore" : "dismiss" }));
+        }
+        if (coverState) {
+          base.cover_selection = {
+            template: coverState.template,
+            headline: coverState.line1,
+            subhead: coverState.line2,
+            main_title_line1: coverState.line1,
+            main_title_line2: coverState.line2,
+            scene_title: coverState.scene_title,
+            embed_first_frame: Boolean(coverState.embed_first_frame),
+            source_orientation: coverState.source_orientation,
+            target_aspect: coverState.target_aspect,
+          };
         }
         return base;
       }

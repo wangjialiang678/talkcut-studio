@@ -463,14 +463,26 @@ def _extract_rows_for_clip(
                         )
                     )
 
-    # 5. 封面文案
+    # 5. 封面文案（含风格模板、主副标题与左上角场景标题）
     cover = clip_spec.get("cover") if isinstance(clip_spec.get("cover"), Mapping) else {}
+    cover_template = str(cover.get("template") or "scene-dual-blue")
     cover_headline = str(cover.get("headline") or clip_spec.get("title") or "")
-    cover_subhead = str(cover.get("subhead") or clip_spec.get("subtitle") or "")
+    cover_subhead = str(
+        (cover.get("subhead") or "")
+        if "subhead" in cover
+        else (clip_spec.get("subtitle") or "")
+    )
+    cover_scene_title = str(
+        (cover.get("scene_title") or "")
+        if "scene_title" in cover
+        else (cover.get("badge") or "")
+    )
     cover_badge = str(cover.get("badge") or "")
-    rows.append(("cover.headline", "封面主标题（必填）", cover_headline))
-    rows.append(("cover.subhead", "封面副标题", cover_subhead))
-    rows.append(("cover.badge", "封面角标", cover_badge))
+    rows.append(("cover.template", "封面风格模板（scene-dual-blue 默认 / poster-cutout-blue 抠图海报）", cover_template))
+    rows.append(("cover.headline", "封面主标题第 1 行（必填，强调色钩子）", cover_headline))
+    rows.append(("cover.subhead", "封面主标题第 2 行（主色结论，可填 [留空] 省略）", cover_subhead))
+    rows.append(("cover.scene_title", "封面场景标题（左上角背景/活动，支持多行换行，可填 [留空] 省略）", cover_scene_title))
+    rows.append(("cover.badge", "封面角标（旧版兼容，留空自动沿用场景标题）", cover_badge))
 
     # 6. 强调色、选色依据与各层字号
     palette = clip_spec.get("palette") if isinstance(clip_spec.get("palette"), Mapping) else {}
@@ -1000,9 +1012,22 @@ def _apply_clip_edits(
     cover = dict(compiled.get("cover") or {}) if isinstance(compiled.get("cover"), Mapping) else {}
     if not cover_headline:
         errors.append(f"[{clip_label}] cover.headline: 封面主标题不能为空")
+    if "cover.template" in edited_fields:
+        tpl_val = edited_fields.get("cover.template", "").strip().lower()
+        if tpl_val:
+            cover["template"] = tpl_val
     cover["headline"] = cover_headline
-    cover["subhead"] = edited_fields.get("cover.subhead", "").strip()
-    cover["badge"] = edited_fields.get("cover.badge", "").strip()
+    raw_subhead = edited_fields.get("cover.subhead", "").strip()
+    cover["subhead"] = "" if raw_subhead == EXPLICIT_EMPTY_MARKER else raw_subhead
+    if "cover.scene_title" in edited_fields:
+        raw_scene = edited_fields.get("cover.scene_title", "").strip()
+        cover["scene_title"] = (
+            ""
+            if raw_scene == EXPLICIT_EMPTY_MARKER
+            else raw_scene.replace("<br/>", "\n").replace("<br />", "\n").replace("<br>", "\n")
+        )
+    raw_badge = edited_fields.get("cover.badge", "").strip()
+    cover["badge"] = "" if raw_badge == EXPLICIT_EMPTY_MARKER else raw_badge
     compiled["cover"] = cover
 
     # 7. 强调色、选色依据与各层字号
